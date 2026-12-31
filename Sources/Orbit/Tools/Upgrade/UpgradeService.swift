@@ -323,7 +323,7 @@ final class UpgradeService: ObservableObject {
         }
 
         // Run auto-download AFTER check completes (avoids isRunning re-entrancy deadlock!)
-        if shouldAutoDownloadMacOS {
+        if shouldAutoDownloadMacOS && isEnabled && activeConfig.checkMacOSUpdates && activeConfig.autoInitiateMacOSUpdate {
             await performMacOSUpdateDownload()
         }
 
