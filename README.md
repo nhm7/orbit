@@ -1,2 +1,89 @@
-# orbit
-Orbit is a collection of Tools, which are useful for all kind of macOS users
+<p align="center">
+  <img src="docs/assets/orbit-banner.png" alt="Orbit Banner" width="100%" />
+</p>
+
+<h1 align="center">
+  <img src="docs/assets/orbit-icon.png" alt="Orbit Icon" width="44" align="absmiddle" />&nbsp; Orbit
+</h1>
+
+<p align="center">
+  Minimal, native macOS utilities engineered for low CPU, memory, and energy consumption.
+</p>
+
+<p align="center">
+  <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-0f172a?style=flat-square" />
+  <img alt="Swift 5.9+" src="https://img.shields.io/badge/Swift-5.9%2B-3b82f6?style=flat-square" />
+  <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-0-10b981?style=flat-square" />
+  <img alt="License MIT" src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" />
+</p>
+
+---
+
+Orbit is a calm, Apple HIG-inspired macOS utility suite built with **pure SwiftUI + AppKit** — no Electron, no WebViews, and zero external dependencies. Background tasks are event-driven (`FSEvents`) and coalesced through `NSBackgroundActivityScheduler` so idle energy draw stays near zero.
+
+## Features
+
+| Tool | Description | Default Placement |
+| :--- | :--- | :---: |
+| **Cloud Sync** | Event-driven Google Drive ↔ iCloud Drive sync with debounced `FSEvents`, ignore patterns, conflict-safe copies, dry-run preview, and Trash-safe deletion. | Menu Bar + Window |
+| **Keep Awake** | Native IOKit power assertions (`Normal`, `Display Awake`, `24×7 Server` for Mac mini, `Custom`), timed mode, Google Drive watchdog, and an advanced `pmset` helper. | Menu Bar + Window |
+| **Upgrades** | Updates Homebrew formulae/casks, Claude Code CLI, global npm packages, and `uv` tools **only to releases older than 24 hours** (configurable cooldown). Also monitors forgotten macOS updates. | Window only (pinnable) |
+| **Cleaner** | Background cleanup for unused caches (`uv`, `npm`, Homebrew, Claude Code debug/snapshots, optional `pip`/`pnpm`/`cargo`/Xcode). Skips active tools automatically and supports dry-run scans. | Window only (pinnable) |
+
+### Designed Around Configurability
+- **Menu Bar Footprint Control** — pin only the tools you need for quick access; everything else runs quietly in the main Orbit window.
+- **Basic vs. Advanced Modes** — progressive disclosure keeps simple setups effortless while giving power users full control over retention, cooldowns, exclusions, and `pmset` profiles.
+- **AC Power Awareness** — defers heavy scheduled tasks on battery power while running seamlessly 24×7 on a Mac mini.
+
+## Installation
+
+### Homebrew (Recommended)
+
+After a release tag (e.g., `v0.1.0`) is published by GitHub Actions:
+
+```bash
+brew tap nhm7/orbit https://github.com/nhm7/orbit
+brew install --cask orbit
+```
+
+### Build from Source
+
+Requires macOS 14+ and Xcode Command Line Tools:
+
+```bash
+./Scripts/build_app.sh
+```
+
+For a universal binary (`arm64` + `x86_64`):
+
+```bash
+UNIVERSAL=true VERSION=0.1.0 ./Scripts/build_app.sh
+```
+
+## Testing & Verification
+
+Run the local validation and test script:
+
+```bash
+./Scripts/test_local.sh
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) automatically runs:
+1. Manifest, script, asset, Cask, YAML, and static hygiene checks on `ubuntu-latest`
+2. Full `swift test` (`OrbitCoreTests`) and `swift build -c release` on `macos-15`
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md) — Module layout, energy efficiency design, and HIG tokens
+- [Configuration](docs/CONFIGURATION.md) — Every setting, default value, `pmset` Mac mini profile, and safety rules
+- [Development & Releases](docs/DEVELOPMENT.md) — Local tests, universal builds, CI/CD, and Homebrew Cask updates
+
+## Privacy & Data
+
+- Config: `~/Library/Application Support/Orbit/config.json`
+- Logs (1 MB rolling cap): `~/Library/Logs/Orbit/orbit.log`
+- No telemetry, no cloud accounts, no persistent root daemon.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

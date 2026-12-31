@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  validate:
+    name: Validate manifests & scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run local validation suite
+        run: |
+          chmod +x Scripts/test_local.sh
+          ./Scripts/test_local.sh
+
+  build-and-test-macos:
+    name: Build & Test (macOS)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run XCTest suite (OrbitCoreTests)
+        run: swift test
+
+      - name: Build release binary
+        run: swift build -c release
