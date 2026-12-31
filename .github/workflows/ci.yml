@@ -34,8 +34,8 @@ jobs:
           chmod +x Scripts/test_local.sh
           ./Scripts/test_local.sh
 
-  build-and-test-macos:
-    name: Build & Test (macOS)
+  macos:
+    name: Test, Build & Release (macOS)
     needs: validate
     runs-on: macos-26
     steps:
@@ -54,29 +54,17 @@ jobs:
       - name: Run XCTest suite (OrbitCoreTests)
         run: swift test
 
-      - name: Build release binary
-        run: swift build -c release
-
-  release:
-    name: Publish Release & Cask
-    needs: [validate, build-and-test-macos]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: macos-26
-    steps:
-      - name: Checkout repository (SHA-256 compatible)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          rm -rf ./* ./.??* 2>/dev/null || true
-          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" \
-            clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://github.com/${{ github.repository }}.git" .
+      - name: Build release binary (PR check)
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        run: swift build -c release --arch arm64
 
       - name: Determine version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: ver
         run: echo "version=0.1.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
       - name: Build Apple Silicon Orbit.app & DMG
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
@@ -84,12 +72,14 @@ jobs:
           ./Scripts/build_app.sh
 
       - name: Read SHA256
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: sha
         run: |
           HASH=$(awk '{print $1}' "dist/Orbit-${{ steps.ver.outputs.version }}-arm64-macos.zip.sha256")
           echo "sha256=${HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}
@@ -104,6 +94,7 @@ jobs:
             dist/Orbit-${{ steps.ver.outputs.version }}-arm64-macos.zip.sha256
 
       - name: Update Homebrew Cask
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
