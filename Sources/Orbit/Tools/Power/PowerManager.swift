@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import IOKit.pwr_mgt
 import OrbitCore
 
@@ -41,21 +42,18 @@ struct PowerConfig: Codable, Equatable {
     var preventDisplaySleep: Bool
     var preventSystemSleep: Bool
     var durationMinutes: Int // 0 = until turned off
+    var activeUntil: Date?
 
     static var `default`: PowerConfig {
-        PowerConfig(
-            preset: .macOnly,
-            preventDisplaySleep: false,
-            preventSystemSleep: true,
-            durationMinutes: 0
-        )
+        PowerConfig(preset: .macOnly, preventDisplaySleep: false, preventSystemSleep: true, durationMinutes: 0, activeUntil: nil)
     }
 
-    init(preset: PowerPreset, preventDisplaySleep: Bool, preventSystemSleep: Bool, durationMinutes: Int) {
+    init(preset: PowerPreset, preventDisplaySleep: Bool, preventSystemSleep: Bool, durationMinutes: Int, activeUntil: Date? = nil) {
         self.preset = preset
         self.preventDisplaySleep = preventDisplaySleep
         self.preventSystemSleep = preventSystemSleep
         self.durationMinutes = durationMinutes
+        self.activeUntil = activeUntil
     }
 
     init(from decoder: Decoder) throws {
@@ -64,44 +62,60 @@ struct PowerConfig: Codable, Equatable {
         preventDisplaySleep = try c.decodeIfPresent(Bool.self, forKey: .preventDisplaySleep) ?? false
         preventSystemSleep = try c.decodeIfPresent(Bool.self, forKey: .preventSystemSleep) ?? true
         durationMinutes = try c.decodeIfPresent(Int.self, forKey: .durationMinutes) ?? 0
+        activeUntil = try c.decodeIfPresent(Date.self, forKey: .activeUntil)
     }
 }
 
-struct PmsetSnapshot: Equatable {
-    var sleepMinutes: String = "—"
-    var displaySleepMinutes: String = "—"
-    var wakeOnNetwork: String = "—"
-    var autoRestartOnPowerLoss: String = "—"
-}
-
 /// Native IOKit power assertion manager (zero child caffeinate processes needed).
-/// Keeps your Mac and/or screen awake while Orbit is running, releasing cleanly on quit.
+/// Persists timer end times across relaunches and checks expiration after system wake.
 @MainActor
 final class PowerManager: ObservableObject {
     @Published private(set) var health: ToolHealth = .off
     @Published private(set) var isAsserting = false
-    @Published private(set) var activeSummary: String = "Off — normal macOS sleep."
+    @Published private(set) var activeSummary: String = "Off — your Mac sleeps normally."
     @Published private(set) var activeUntil: Date?
-    @Published private(set) var lastTimerEndedAt: Date?
-    @Published private(set) var pmsetSnapshot = PmsetSnapshot()
+    @Published private(set) var pmsetSnapshot = ParsedPmset()
+    @Published private(set) var isRefreshingSnapshot = false
     @Published private(set) var isApplyingSystemProfile = false
     @Published var systemProfileFeedback: String?
 
     var onTimerExpired: (() -> Void)?
+    var onActiveUntilChanged: ((Date?) -> Void)?
 
     private var displayAssertionID: IOPMAssertionID = 0
     private var systemAssertionID: IOPMAssertionID = 0
     private var hasDisplayAssertion = false
     private var hasSystemAssertion = false
     private var expirationTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
 
-    func apply(enabled: Bool, config: PowerConfig) {
+    init() {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkExpirationOnWake()
+            }
+        }
+    }
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+    }
+
+    func apply(enabled: Bool, config: PowerConfig, preserveExistingDeadline: Bool = false) {
         releaseAssertions()
-        lastTimerEndedAt = nil
 
         guard enabled else {
-            activeSummary = "Off — normal macOS sleep."
+            activeSummary = "Off — your Mac sleeps normally."
             health = .off
+            if config.activeUntil != nil {
+                onActiveUntilChanged?(nil)
+            }
             return
         }
 
@@ -123,6 +137,23 @@ final class PowerManager: ObservableObject {
             activeSummary = "Choose at least one option below to keep awake."
             health = .warning("Select an option")
             return
+        }
+
+        // Respect persisted timer end time on relaunch instead of silently restarting the timer.
+        var targetDeadline: Date?
+        if config.durationMinutes > 0 {
+            if preserveExistingDeadline, let existing = config.activeUntil {
+                if existing <= Date() {
+                    expireTimer()
+                    return
+                }
+                targetDeadline = existing
+            } else {
+                targetDeadline = Date().addingTimeInterval(TimeInterval(config.durationMinutes * 60))
+                onActiveUntilChanged?(targetDeadline)
+            }
+        } else if config.activeUntil != nil {
+            onActiveUntilChanged?(nil)
         }
 
         var acquiredAny = false
@@ -160,35 +191,17 @@ final class PowerManager: ObservableObject {
 
         isAsserting = acquiredAny
         if acquiredAny {
-            if config.durationMinutes > 0 {
-                let seconds = TimeInterval(config.durationMinutes * 60)
-                let target = Date().addingTimeInterval(seconds)
-                activeUntil = target
-                let timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
-                    Task { @MainActor in
-                        guard let self else { return }
-                        self.releaseAssertions()
-                        self.lastTimerEndedAt = Date()
-                        self.activeSummary = "Timer finished — normal sleep resumed."
-                        self.health = .off
-                        self.onTimerExpired?()
-                        OrbitLogger.shared.log(.info, category: "Keep Awake", "Timer finished; normal sleep resumed")
-                    }
-                }
-                timer.tolerance = min(30, seconds * 0.05)
-                expirationTimer = timer
-            } else {
-                activeUntil = nil
+            if let deadline = targetDeadline {
+                scheduleExpiration(at: deadline)
             }
-
             if hasSystemAssertion && hasDisplayAssertion {
-                activeSummary = "Keeping your Mac and screen awake."
+                activeSummary = "Active — keeping your Mac and screen awake."
                 health = .active("Mac & screen awake")
             } else if hasSystemAssertion {
-                activeSummary = "Keeping your Mac awake while the screen can sleep."
+                activeSummary = "Active — keeping your Mac awake while the screen sleeps."
                 health = .active("Mac awake")
             } else {
-                activeSummary = "Keeping your screen awake."
+                activeSummary = "Active — keeping your screen awake."
                 health = .active("Screen awake")
             }
             OrbitLogger.shared.log(.info, category: "Keep Awake", activeSummary)
@@ -202,7 +215,7 @@ final class PowerManager: ObservableObject {
 
     func stop() {
         releaseAssertions()
-        activeSummary = "Off — normal macOS sleep."
+        activeSummary = "Off — your Mac sleeps normally."
         health = .off
     }
 
@@ -224,43 +237,63 @@ final class PowerManager: ObservableObject {
         isAsserting = false
     }
 
+    private func scheduleExpiration(at deadline: Date) {
+        activeUntil = deadline
+        let remaining = max(1, deadline.timeIntervalSinceNow)
+        let timer = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.expireTimer()
+            }
+        }
+        timer.tolerance = min(15, remaining * 0.05)
+        expirationTimer = timer
+    }
+
+    private func checkExpirationOnWake() {
+        guard let until = activeUntil, until <= Date() else { return }
+        expireTimer()
+    }
+
+    private func expireTimer() {
+        releaseAssertions()
+        activeSummary = "Timer finished — normal sleep resumed."
+        health = .off
+        onActiveUntilChanged?(nil)
+        onTimerExpired?()
+        OrbitLogger.shared.log(.info, category: "Keep Awake", "Timer finished; normal sleep resumed")
+    }
+
     func refreshSystemPowerSnapshot() async {
-        // Prefer `pmset -g custom` so we always read the AC Power (plugged-in) profile accurately.
+        isRefreshingSnapshot = true
+        defer { isRefreshingSnapshot = false }
         let result = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"])
         let output = result.succeeded && !result.stdout.isEmpty
             ? result.stdout
             : (await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g"])).stdout
-        let parsed = ParsedPmset.parse(output)
-        pmsetSnapshot = PmsetSnapshot(
-            sleepMinutes: parsed.sleepMinutes,
-            displaySleepMinutes: parsed.displaySleepMinutes,
-            wakeOnNetwork: parsed.wakeOnNetwork,
-            autoRestartOnPowerLoss: parsed.autoRestartOnPowerLoss
-        )
+        pmsetSnapshot = ParsedPmset.parse(output)
     }
 
-    static let recommendedAlwaysOnCommand = "sudo pmset -c sleep 0 disksleep 0 womp 1 autorestart 1 displaysleep 10"
-    static let suggestedDefaultsCommand = "sudo pmset -c sleep 10 disksleep 10 womp 0 autorestart 0 displaysleep 10"
+    private static let alwaysOnArgs = "pmset -c sleep 0 disksleep 0 womp 1 autorestart 1 displaysleep 10"
+    private static let normalArgs = "pmset -c sleep 10 disksleep 10 womp 0 autorestart 0 displaysleep 10"
+    static let recommendedAlwaysOnCommand = "sudo \(alwaysOnArgs)"
 
     func applySystemProfile(alwaysOn: Bool) async {
         isApplyingSystemProfile = true
         systemProfileFeedback = nil
         defer { isApplyingSystemProfile = false }
 
-        let args = alwaysOn
-            ? "/usr/bin/pmset -c sleep 0 disksleep 0 womp 1 autorestart 1 displaysleep 10"
-            : "/usr/bin/pmset -c sleep 10 disksleep 10 womp 0 autorestart 0 displaysleep 10"
-        let script = "do shell script \"\(args)\" with administrator privileges"
+        let args = alwaysOn ? Self.alwaysOnArgs : Self.normalArgs
+        let script = "do shell script \"/usr/bin/\(args)\" with administrator privileges"
         let result = await ProcessRunner.run("/usr/bin/osascript", arguments: ["-e", script], timeout: 180)
         await refreshSystemPowerSnapshot()
 
         if result.succeeded {
             systemProfileFeedback = alwaysOn
-                ? "Always-on settings applied for plugged-in power."
-                : "Suggested default sleep settings restored."
+                ? "24×7 settings turned on for plugged-in power."
+                : "Power settings reset to normal."
             OrbitLogger.shared.log(.info, category: "Keep Awake", systemProfileFeedback!)
         } else if result.stderr.localizedCaseInsensitiveContains("cancel") || result.stderr.contains("-128") {
-            systemProfileFeedback = "Cancelled — no system settings were changed."
+            systemProfileFeedback = "Cancelled — no settings were changed."
         } else {
             systemProfileFeedback = "Couldn't update macOS power settings: \(result.stderr)"
             OrbitLogger.shared.log(.warning, category: "Keep Awake", systemProfileFeedback!)

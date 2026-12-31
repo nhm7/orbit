@@ -23,12 +23,17 @@ Orbit brings together four Mac utilities in one window. The menu bar provides qu
 
 ## What Orbit can do
 
-- **Cloud Sync** copies files between Google Drive and a folder in iCloud Drive. Setup requires a Google Cloud project and OAuth client; see the [setup guide](docs/CONFIGURATION.md#setting-up-google-drive-sign-in). Sync can overwrite files and is not a backup. Deletions are not synced; in both-way mode a deleted file can return from the other drive.
-- **Keep Awake** temporarily prevents your Mac or screen from sleeping. You can also change the Mac's plugged-in power settings; those changes remain after Orbit quits.
-- **Upgrades** checks supported installed command-line tools and macOS for updates. Automatic installation is optional.
-- **Cleaner** scans supported tools' caches and removes old files. Turning it on schedules automatic cleanup. Files go to Trash by default; detected running tools are skipped.
+| Tool | Description | Default Placement |
+| :--- | :--- | :---: |
+| **Cloud Sync** | Syncs **directly via the Google Drive API v3** (OAuth 2.0 + PKCE in macOS Keychain — no Google Drive Desktop app required) with a local iCloud Drive folder using `FSEvents` and Google's lightweight Changes API. | Menu Bar + Window |
+| **Keep Awake** | Stops your Mac or screen from sleeping while Orbit is running (`Mac Only`, `Mac & Screen`, `Custom`, optional timer), plus optional 24×7 plugged-in system power settings. | Menu Bar + Window |
+| **Upgrades** | Checks only installed tools (Homebrew, Claude Code CLI, global npm, `uv`) plus macOS updates, waiting before installing new releases to skip early buggy versions. | Window only (pinnable) |
+| **Cleaner** | Frees space from old, unused temporary caches (only shows tools found on this Mac). Moves files to Trash by default and skips running apps. | Window only (pinnable) |
 
-All tools start off. Open a tool in the sidebar to review its settings before turning it on. Closing the window leaves Orbit running in the menu bar; choose **Quit Orbit** there to stop it.
+### Simple by Design
+- **One clean page per tool** — everyday options are front and center, and rare tweaks sit quietly in a collapsed **More options** row.
+- **Customizable Orbit Menu Bar** — pin only the tools you want quick access to; hiding a tool keeps it working.
+- **Only shows installed tools** — never clutters Upgrades or Cleaner with tools you don't use.
 
 ## Installation
 
@@ -77,7 +82,7 @@ Outputs `dist/Orbit-<version>-arm64-macos.zip` and `dist/Orbit-<version>-arm64.d
 ./Scripts/test_local.sh
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs a single sequential pipeline (`validate` → `macos` test, build, release, and Homebrew Cask update) with `cancel-in-progress: true` so older runs cancel automatically.
+GitHub Actions (`.github/workflows/ci.yml`) runs a sequential pipeline (`validate` → `macos` test, build, release, and Homebrew Cask update). Outdated PR runs cancel automatically, while `main` release runs run to completion.
 
 ## Documentation
 

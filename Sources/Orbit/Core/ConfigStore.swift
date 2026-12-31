@@ -22,11 +22,14 @@ enum ConfigStore {
             decoder.dateDecodingStrategy = .iso8601
             return try decoder.decode(OrbitConfig.self, from: data)
         } catch {
-            // Preserve unreadable config before falling back to defaults so users never lose settings silently.
-            let backupURL = supportDirectory.appendingPathComponent("config.json.bak")
-            try? fm.removeItem(at: backupURL)
+            // Preserve unreadable config without overwriting an earlier backup.
+            var backupURL = supportDirectory.appendingPathComponent("config.json.bak")
+            if fm.fileExists(atPath: backupURL.path) {
+                let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+                backupURL = supportDirectory.appendingPathComponent("config.json.\(stamp).bak")
+            }
             try? fm.copyItem(at: configURL, to: backupURL)
-            OrbitLogger.shared.log(.warning, category: "Config", "Could not read config.json (backed up to config.json.bak): \(error.localizedDescription)")
+            OrbitLogger.shared.log(.warning, category: "Config", "Could not read config.json (backed up to \(backupURL.lastPathComponent)): \(error.localizedDescription)")
             return OrbitConfig()
         }
     }

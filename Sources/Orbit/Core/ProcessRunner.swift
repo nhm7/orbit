@@ -83,21 +83,22 @@ enum ProcessRunner {
                     return
                 }
 
-                let state = OSAllocatedUnfairLock(initialState: false) // timedOut
+                let state = OSAllocatedUnfairLock(initialState: (timedOut: false, exited: false))
                 let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
                 timer.schedule(deadline: .now() + timeout)
                 timer.setEventHandler {
-                    let alreadyTimedOut = state.withLock { flag -> Bool in
-                        if flag { return true }
-                        flag = true
-                        return false
+                    let shouldTerminate = state.withLock { s -> Bool in
+                        if s.timedOut || s.exited { return false }
+                        s.timedOut = true
+                        return true
                     }
-                    guard !alreadyTimedOut, process.isRunning else { return }
+                    guard shouldTerminate, process.isRunning else { return }
                     let pid = process.processIdentifier
                     process.terminate()
-                    // Escalate to SIGKILL if the process ignores SIGTERM.
+                    // Escalate to SIGKILL only if the exact child has not exited yet.
                     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
-                        if process.isRunning && pid > 0 {
+                        let stillRunning = state.withLock { !$0.exited }
+                        if stillRunning && process.isRunning && pid > 0 {
                             kill(pid, SIGKILL)
                         }
                     }
@@ -125,9 +126,10 @@ enum ProcessRunner {
 
                 group.wait()
                 process.waitUntilExit()
+                state.withLock { $0.exited = true }
                 timer.cancel()
 
-                let timedOut = state.withLock { $0 }
+                let timedOut = state.withLock { $0.timedOut }
                 let stdout = String(data: outBox.withLock { $0 }, encoding: .utf8) ?? ""
                 let stderr = timedOut
                     ? "Command timed out after \(Int(timeout))s"

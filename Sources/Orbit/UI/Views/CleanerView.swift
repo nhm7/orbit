@@ -13,6 +13,21 @@ struct CleanerView: View {
         detectedTargets.filter { store.config.cleaner.isTargetEnabled($0) }.count
     }
 
+    private var selectedReclaimableBytes: Int64 {
+        store.cleaner.reports
+            .filter { store.config.cleaner.isTargetEnabled($0.id) }
+            .reduce(Int64(0)) { $0 + $1.eligibleBytes }
+    }
+
+    private var isScanStale: Bool {
+        guard let lastMin = store.cleaner.lastScannedMinDays else { return false }
+        return lastMin != store.config.cleaner.minUnusedDays
+    }
+
+    private var isBusy: Bool {
+        store.isBusy(for: .cleaner)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
@@ -45,10 +60,17 @@ struct CleanerView: View {
                     }
 
                     if detectedTargets.isEmpty {
-                        Text("No supported tool caches were found on this Mac.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 8)
+                        HStack {
+                            Text("No supported tool caches were found on this Mac.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Re-detect") {
+                                Task { await store.cleaner.detectAvailableTargets() }
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(.vertical, 8)
                     } else {
                         ForEach(detectedTargets) { target in
                             let isChecked = store.config.cleaner.isTargetEnabled(target)
@@ -178,8 +200,8 @@ struct CleanerView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            let sizeText = store.cleaner.totalReclaimableBytes > 0
-                ? ByteCountFormatter.string(fromByteCount: store.cleaner.totalReclaimableBytes, countStyle: .file)
+            let sizeText = selectedReclaimableBytes > 0
+                ? ByteCountFormatter.string(fromByteCount: selectedReclaimableBytes, countStyle: .file)
                 : "old unused files"
             let action = store.config.cleaner.moveToTrash ? "moved to Trash" : "permanently deleted"
             Text("\(sizeText) from \(enabledDetectedCount) selected item\(enabledDetectedCount == 1 ? "" : "s") (older than \(store.config.cleaner.minUnusedDays) days) will be \(action). Detected running apps are skipped.")
@@ -190,22 +212,47 @@ struct CleanerView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(headlineText)
                 .font(.headline)
-            Text(store.config.cleaner.moveToTrash
-                 ? "Removed files go to Trash first."
-                 : "Removed files are deleted immediately.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            if isScanStale {
+                Text("Age filter changed — click Scan to refresh estimates.")
+                    .font(.caption)
+                    .foregroundStyle(OrbitTheme.statusAmber)
+            } else if let lastRun = store.cleaner.lastRunAt {
+                let verb = store.cleaner.lastActionWasClean ? "Last cleaned" : "Last scanned"
+                Text("\(verb) \(lastRun.formatted(date: .abbreviated, time: .shortened)) · \(store.config.cleaner.moveToTrash ? "moves to Trash first" : "deletes immediately").")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(store.config.cleaner.moveToTrash
+                     ? "Removed files go to Trash first."
+                     : "Removed files are deleted immediately.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
     private var actionButtons: some View {
         HStack(spacing: 8) {
+            if isBusy {
+                Button("Cancel") {
+                    store.cleaner.cancelActiveRun()
+                }
+                .controlSize(.small)
+            }
+
             Button {
                 Task { await store.cleaner.scan(config: store.config.cleaner) }
             } label: {
-                Label("Scan", systemImage: "magnifyingglass")
+                if isBusy {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Working…")
+                    }
+                } else {
+                    Label("Scan", systemImage: "magnifyingglass")
+                }
             }
-            .disabled(store.cleaner.health.isBusy || enabledDetectedCount == 0)
+            .disabled(isBusy || enabledDetectedCount == 0)
 
             Button {
                 showCleanConfirm = true
@@ -214,44 +261,55 @@ struct CleanerView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(OrbitTheme.cleanerTeal)
-            .disabled(store.cleaner.health.isBusy || enabledDetectedCount == 0)
+            .disabled(isBusy || enabledDetectedCount == 0 || selectedReclaimableBytes == 0 || isScanStale)
         }
     }
 
     @ViewBuilder
     private func reportLabel(_ report: CacheTargetReport) -> some View {
-        if report.skippedBecauseBusy {
-            Text("In use — skipped")
-                .font(.caption)
-                .foregroundStyle(OrbitTheme.statusAmber)
-        } else if store.cleaner.lastActionWasClean {
-            if report.cleanedBytes > 0 {
-                Text("Cleaned \(ByteCountFormatter.string(fromByteCount: report.cleanedBytes, countStyle: .file))")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(OrbitTheme.statusGreen)
-            } else {
-                Text("Nothing old")
+        VStack(alignment: .trailing, spacing: 1) {
+            if report.skippedBecauseBusy {
+                Text("In use — skipped")
                     .font(.caption)
+                    .foregroundStyle(OrbitTheme.statusAmber)
+            } else if store.cleaner.lastActionWasClean {
+                if report.cleanedBytes > 0 {
+                    Text("Cleaned \(ByteCountFormatter.string(fromByteCount: report.cleanedBytes, countStyle: .file))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(OrbitTheme.statusGreen)
+                } else {
+                    Text("Nothing old")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(ByteCountFormatter.string(fromByteCount: report.eligibleBytes, countStyle: .file))
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-        } else {
-            Text(ByteCountFormatter.string(fromByteCount: report.eligibleBytes, countStyle: .file))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+
+            if report.errorCount > 0 {
+                Text("\(report.errorCount) error\(report.errorCount == 1 ? "" : "s")")
+                    .font(.caption2)
+                    .foregroundStyle(OrbitTheme.alertCoral)
+            }
         }
     }
 
     private var headlineText: String {
-        if store.cleaner.lastActionWasClean && store.cleaner.totalReclaimableBytes == 0 {
+        if store.cleaner.lastActionWasClean && selectedReclaimableBytes == 0 {
             if store.cleaner.lastCleanedBytes > 0 {
                 let formatted = ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file)
                 return "Cleaned \(formatted)"
             }
             return "Everything is already clean"
         }
-        if store.cleaner.totalReclaimableBytes > 0 {
-            let formatted = ByteCountFormatter.string(fromByteCount: store.cleaner.totalReclaimableBytes, countStyle: .file)
+        if selectedReclaimableBytes > 0 {
+            let formatted = ByteCountFormatter.string(fromByteCount: selectedReclaimableBytes, countStyle: .file)
             return "\(formatted) ready to remove"
+        }
+        if store.cleaner.lastRunAt != nil {
+            return "Nothing old to remove"
         }
         return "Ready to scan"
     }

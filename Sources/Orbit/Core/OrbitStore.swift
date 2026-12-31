@@ -15,6 +15,7 @@ final class OrbitStore: ObservableObject {
     let logger = OrbitLogger.shared
 
     private var cancellables: Set<AnyCancellable> = []
+    nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
 
     init() {
         self.config = ConfigStore.load()
@@ -41,13 +42,19 @@ final class OrbitStore: ObservableObject {
             var prefs = self.preferences(for: .power)
             prefs.enabled = false
             self.config.setPreferences(prefs, for: .power)
+            self.config.power.activeUntil = nil
             ConfigStore.save(self.config)
         }
 
-        upgrade.onMacOSUpdateSeenChange = { [weak self] label, firstSeen in
+        power.onActiveUntilChanged = { [weak self] deadline in
             guard let self else { return }
-            self.config.upgrade.firstSeenMacOSUpdateLabel = label
-            self.config.upgrade.firstSeenMacOSUpdate = firstSeen
+            self.config.power.activeUntil = deadline
+            ConfigStore.save(self.config)
+        }
+
+        upgrade.onConfigPersist = { [weak self] updated in
+            guard let self else { return }
+            self.config.upgrade = updated
             ConfigStore.save(self.config)
         }
 
@@ -55,15 +62,31 @@ final class OrbitStore: ObservableObject {
             self?.config.notificationsEnabled ?? false
         }
 
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshPowerSource()
+            }
+        }
+
         if config.notificationsEnabled {
             NotificationService.shared.requestAuthorizationIfNeeded()
         }
 
-        applyAllServices()
+        applyAllServices(preservePowerDeadline: true)
 
         Task {
             await upgrade.detectInstalledSources()
             await cleaner.detectAvailableTargets()
+        }
+    }
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
     }
 
@@ -88,19 +111,19 @@ final class OrbitStore: ObservableObject {
         }
     }
 
-    func applyAllServices() {
+    func applyAllServices(preservePowerDeadline: Bool = false) {
         for id in ToolID.allCases {
-            applyService(id)
+            applyService(id, preservePowerDeadline: preservePowerDeadline)
         }
     }
 
-    func applyService(_ id: ToolID) {
+    func applyService(_ id: ToolID, preservePowerDeadline: Bool = false) {
         let prefs = preferences(for: id)
         switch id {
         case .cloudSync:
             cloudSync.apply(enabled: prefs.enabled, config: config.cloudSync)
         case .power:
-            power.apply(enabled: prefs.enabled, config: config.power)
+            power.apply(enabled: prefs.enabled, config: config.power, preserveExistingDeadline: preservePowerDeadline)
         case .upgrade:
             upgrade.apply(enabled: prefs.enabled, config: config.upgrade)
         case .cleaner:
@@ -134,8 +157,8 @@ final class OrbitStore: ObservableObject {
         ConfigStore.save(config)
     }
 
-    func health(for id: ToolID) -> ToolHealth {
-        guard isEnabled(id) else { return .off }
+    /// Raw service health, including manual runs triggered while automatic mode is Off.
+    func serviceHealth(for id: ToolID) -> ToolHealth {
         switch id {
         case .cloudSync: return cloudSync.health
         case .power: return power.health
@@ -144,8 +167,36 @@ final class OrbitStore: ObservableObject {
         }
     }
 
+    func isBusy(for id: ToolID) -> Bool {
+        serviceHealth(for: id).isBusy
+    }
+
+    func health(for id: ToolID) -> ToolHealth {
+        let raw = serviceHealth(for: id)
+        if isEnabled(id) { return raw }
+        switch raw {
+        case .working, .warning, .error:
+            return raw
+        case .off, .idle, .active:
+            return .off
+        }
+    }
+
+    var needsAttention: Bool {
+        ToolID.allCases.contains {
+            switch health(for: $0) {
+            case .warning, .error: return true
+            default: return false
+            }
+        }
+    }
+
     var hasAnyActiveTool: Bool {
         ToolID.allCases.contains { isEnabled($0) }
+    }
+
+    var hasAnyBusyTool: Bool {
+        ToolID.allCases.contains { isBusy(for: $0) }
     }
 
     var pinnedMenuBarTools: [ToolID] {

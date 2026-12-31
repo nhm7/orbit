@@ -66,16 +66,16 @@ struct ToolHeaderView: View {
                 ToolIconBadge(symbolName: tool.symbolName, color: tool.accentColor, size: 42)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(tool.title)
-                        .font(.title2.weight(.semibold))
-                        .layoutPriority(1)
                     HStack(spacing: 8) {
+                        Text(tool.title)
+                            .font(.title2.weight(.semibold))
+                            .layoutPriority(1)
                         StatusPill(health: store.health(for: tool))
-                        Text(tool.subtitle)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
                     }
+                    Text(tool.subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
 
                 Spacer(minLength: 12)
@@ -126,20 +126,20 @@ struct MenuBarPinToggle: View {
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Label("Show in Orbit menu bar icon", systemImage: "menubar.rectangle")
+                Label("Show in Orbit Menu Bar", systemImage: "menubar.rectangle")
                     .font(.subheadline.weight(.medium))
-                Text("Adds a quick switch when you click Orbit in the menu bar. Hiding it keeps the tool working.")
+                Text("Adds a quick switch in Orbit Menu Bar. Hiding it keeps the tool working.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 12)
-            Toggle("Show in Orbit menu bar icon", isOn: Binding(
+            Toggle("Show in Orbit Menu Bar", isOn: Binding(
                 get: { store.isShownInMenuBar(tool) },
                 set: { store.setShowInMenuBar($0, for: tool) }
             ))
             .toggleStyle(.switch)
             .labelsHidden()
-            .accessibilityLabel("Show \(tool.title) in Orbit menu bar icon")
+            .accessibilityLabel("Show \(tool.title) in Orbit Menu Bar")
         }
     }
 }

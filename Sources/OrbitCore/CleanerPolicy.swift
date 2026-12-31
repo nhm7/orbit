@@ -8,7 +8,7 @@ public enum CleanerPolicy {
         now: Date = Date()
     ) -> Bool {
         let days = max(1, minUnusedDays)
-        let cutoff = now.addingTimeInterval(-TimeInterval(days * 86_400))
+        let cutoff = now.addingTimeInterval(-(Double(days) * 86_400.0))
         return lastUsed < cutoff
     }
 }

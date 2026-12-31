@@ -36,8 +36,8 @@ swift test
 
 Outputs:
 - `dist/Orbit.app`
-- `dist/Orbit-<version>-arm64-macos.zip`
-- `dist/Orbit-<version>-arm64-macos.zip.sha256`
+- `dist/Orbit-<version>-arm64-macos.zip` (+ `.sha256`)
+- `dist/Orbit-<version>-arm64.dmg` (+ `.sha256`)
 
 To sign with a Developer ID certificate instead of ad-hoc signing:
 
@@ -47,11 +47,10 @@ CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./Scripts/build
 
 ## CI/CD Pipelines
 
-- **`.github/workflows/ci.yml`** (`CI & Release`) runs sequentially under a shared concurrency group (`orbit-<ref>`, `cancel-in-progress: true`) so older runs are cancelled and nothing races in parallel:
+- **`.github/workflows/ci.yml`** (`CI & Release`) runs sequentially under a shared concurrency group (`orbit-<ref>`). Outdated pull request runs are cancelled automatically (`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`), while `main` release runs run to completion:
   1. `validate` (`ubuntu-latest`): runs `./Scripts/test_local.sh`
-  2. `build-and-test-macos` (`macos-26`, needs `validate`): runs `swift test` and `swift build -c release`
-  3. `release` (`macos-26`, needs `validate` + `build-and-test-macos`, `main` pushes only): builds `Orbit.app` & `.dmg` (`arm64`, macOS 26+), publishes the GitHub Release, and updates `Casks/orbit.rb` (`[skip ci]`)
-- **`.github/workflows/release.yml`** (`Manual Release`) is a `workflow_dispatch` override that shares the `orbit-refs/heads/main` concurrency group so it never collides with automatic releases.
+  2. `macos` (`macos-26`, needs `validate`): runs `swift test`, builds `arm64`, and on `main` pushes packages `Orbit.app` + `.dmg`, publishes the GitHub Release via `gh release create`, and updates `Casks/orbit.rb` (`[skip ci]`)
+- **`.github/workflows/release.yml`** (`Manual Release`) is a `workflow_dispatch` override that validates the semver version input, runs `swift test`, and shares the `orbit-refs/heads/main` concurrency group so it never collides with automatic releases.
 
 ## Manual Release Override
 

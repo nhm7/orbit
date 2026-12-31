@@ -3,13 +3,16 @@ import CryptoKit
 import Network
 import AppKit
 import os
+import OrbitCore
 
 enum GoogleAuthError: LocalizedError {
     case missingClientID
     case listenerFailed(String)
+    case browserOpenFailed
     case cancelled
     case missingCode
     case tokenExchangeFailed(String)
+    case keychainWriteFailed
     case notSignedIn
 
     var errorDescription: String? {
@@ -18,12 +21,16 @@ enum GoogleAuthError: LocalizedError {
             return "Enter your Google OAuth Client ID first."
         case .listenerFailed(let msg):
             return "Could not start local sign-in callback: \(msg)"
+        case .browserOpenFailed:
+            return "Couldn't open your browser to sign in to Google."
         case .cancelled:
             return "Sign-in was cancelled or timed out."
         case .missingCode:
-            return "Google didn't return an authorization code."
+            return "Google didn't return a sign-in code."
         case .tokenExchangeFailed(let msg):
             return "Google sign-in failed: \(msg)"
+        case .keychainWriteFailed:
+            return "Couldn't save your Google sign-in token to macOS Keychain."
         case .notSignedIn:
             return "Sign in to Google Drive first."
         }
@@ -31,7 +38,8 @@ enum GoogleAuthError: LocalizedError {
 }
 
 /// Zero-dependency Google OAuth 2.0 + PKCE (RFC 8252 loopback) manager.
-/// Stores all credentials and tokens exclusively in macOS Keychain.
+/// Coalesces token refreshes, ignores non-callback requests (e.g. /favicon.ico),
+/// escapes loopback HTML, and stores credentials/tokens exclusively in macOS Keychain.
 @MainActor
 final class GoogleDriveAuth: ObservableObject {
     @Published private(set) var isSignedIn = false
@@ -49,11 +57,27 @@ final class GoogleDriveAuth: ObservableObject {
 
     private let scope = "https://www.googleapis.com/auth/drive"
     private var activeListener: NWListener?
+    private var activeTimeoutWork: DispatchWorkItem?
+    private var refreshTask: Task<String, Error>?
+    private var sessionGeneration: UInt64 = 0
+
+    private static let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 60
+        return URLSession(configuration: cfg)
+    }()
 
     init() {
         accountEmail = KeychainStore.load(account: Keys.email)
-        isSignedIn = KeychainStore.load(account: Keys.refreshToken) != nil
-            || KeychainStore.load(account: Keys.accessToken) != nil
+        let hasRefresh = KeychainStore.load(account: Keys.refreshToken) != nil
+        let hasUnexpiredAccess: Bool = {
+            guard KeychainStore.load(account: Keys.accessToken) != nil,
+                  let expiresStr = KeychainStore.load(account: Keys.expiresAt),
+                  let expiresEpoch = TimeInterval(expiresStr) else { return false }
+            return Date().timeIntervalSince1970 < expiresEpoch - 60
+        }()
+        isSignedIn = hasRefresh || hasUnexpiredAccess
     }
 
     var savedClientID: String {
@@ -79,12 +103,17 @@ final class GoogleDriveAuth: ObservableObject {
         }
     }
 
+    func cancelSignIn() {
+        stopListener()
+        isSigningIn = false
+    }
+
     func signIn(clientID: String, clientSecret: String) async throws {
         let trimmedID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else { throw GoogleAuthError.missingClientID }
 
-        saveClientCredentials(clientID: trimmedID, clientSecret: trimmedSecret)
+        let generation = sessionGeneration
         isSigningIn = true
         defer {
             stopListener()
@@ -109,22 +138,31 @@ final class GoogleDriveAuth: ObservableObject {
                 URLQueryItem(name: "code_challenge_method", value: "S256"),
                 URLQueryItem(name: "state", value: state)
             ]
-            if let authURL = components.url {
-                NSWorkspace.shared.open(authURL)
+            guard let authURL = components.url, NSWorkspace.shared.open(authURL) else {
+                return false
             }
+            return true
         }
 
-        try await exchangeCode(
-            code.code,
-            redirectURI: "http://127.0.0.1:\(code.port)/callback",
-            verifier: verifier,
-            clientID: trimmedID,
-            clientSecret: trimmedSecret
-        )
+        guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
 
+        let token = try await requestToken(params: {
+            var p: [String: String] = [
+                "code": code.code,
+                "client_id": trimmedID,
+                "redirect_uri": "http://127.0.0.1:\(code.port)/callback",
+                "grant_type": "authorization_code",
+                "code_verifier": verifier
+            ]
+            if !trimmedSecret.isEmpty { p["client_secret"] = trimmedSecret }
+            return p
+        }(), generation: generation, clearOnInvalidGrant: false)
+
+        guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
+        saveClientCredentials(clientID: trimmedID, clientSecret: trimmedSecret)
         isSignedIn = true
-        if let token = try? await validAccessToken(),
-           let email = await Self.fetchUserEmail(accessToken: token) {
+
+        if let email = await Self.fetchUserEmail(accessToken: token), generation == sessionGeneration {
             accountEmail = email
             KeychainStore.save(email, account: Keys.email)
         }
@@ -132,93 +170,109 @@ final class GoogleDriveAuth: ObservableObject {
     }
 
     func signOut() {
+        sessionGeneration &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
         stopListener()
-        KeychainStore.delete(account: Keys.accessToken)
-        KeychainStore.delete(account: Keys.refreshToken)
-        KeychainStore.delete(account: Keys.expiresAt)
-        KeychainStore.delete(account: Keys.email)
-        accountEmail = nil
-        isSignedIn = false
+        clearTokensOnly()
         OrbitLogger.shared.log(.info, category: "Cloud Sync", "Signed out of Google Drive")
     }
 
-    func validAccessToken() async throws -> String {
-        if let token = KeychainStore.load(account: Keys.accessToken),
+    func validAccessToken(forceRefresh: Bool = false) async throws -> String {
+        if !forceRefresh,
+           let token = KeychainStore.load(account: Keys.accessToken),
            let expiresStr = KeychainStore.load(account: Keys.expiresAt),
            let expiresEpoch = TimeInterval(expiresStr),
            Date().timeIntervalSince1970 < expiresEpoch - 60 {
             return token
         }
 
+        if let existing = refreshTask {
+            return try await existing.value
+        }
+
         guard let refreshToken = KeychainStore.load(account: Keys.refreshToken),
               !refreshToken.isEmpty else {
+            clearTokensOnly()
             throw GoogleAuthError.notSignedIn
         }
 
         let clientID = savedClientID
-        guard !clientID.isEmpty else { throw GoogleAuthError.missingClientID }
+        guard !clientID.isEmpty else {
+            throw GoogleAuthError.missingClientID
+        }
         let clientSecret = savedClientSecret
+        let generation = sessionGeneration
 
-        var params: [String: String] = [
-            "client_id": clientID,
-            "refresh_token": refreshToken,
-            "grant_type": "refresh_token"
-        ]
-        if !clientSecret.isEmpty {
-            params["client_secret"] = clientSecret
+        let task = Task<String, Error> { @MainActor [weak self] in
+            defer { self?.refreshTask = nil }
+            guard let self else { throw GoogleAuthError.cancelled }
+            var params: [String: String] = [
+                "client_id": clientID,
+                "refresh_token": refreshToken,
+                "grant_type": "refresh_token"
+            ]
+            if !clientSecret.isEmpty {
+                params["client_secret"] = clientSecret
+            }
+            return try await self.requestToken(params: params, generation: generation, clearOnInvalidGrant: true)
         }
-        return try await requestToken(params: params)
+        refreshTask = task
+        return try await task.value
     }
 
-    // MARK: - Token Exchange
+    // MARK: - Token Management
 
-    private func exchangeCode(
-        _ code: String,
-        redirectURI: String,
-        verifier: String,
-        clientID: String,
-        clientSecret: String
-    ) async throws {
-        var params: [String: String] = [
-            "code": code,
-            "client_id": clientID,
-            "redirect_uri": redirectURI,
-            "grant_type": "authorization_code",
-            "code_verifier": verifier
-        ]
-        if !clientSecret.isEmpty {
-            params["client_secret"] = clientSecret
-        }
-        _ = try await requestToken(params: params)
+    private func clearTokensOnly() {
+        KeychainStore.delete(account: Keys.accessToken)
+        KeychainStore.delete(account: Keys.refreshToken)
+        KeychainStore.delete(account: Keys.expiresAt)
+        KeychainStore.delete(account: Keys.email)
+        accountEmail = nil
+        isSignedIn = false
     }
 
-    private func requestToken(params: [String: String]) async throws -> String {
+    private func requestToken(
+        params: [String: String],
+        generation: UInt64,
+        clearOnInvalidGrant: Bool
+    ) async throws -> String {
         let url = URL(string: "https://oauth2.googleapis.com/token")!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = DriveHelpers.encodeFormURLEncoded(params).data(using: .utf8)
 
-        var comps = URLComponents()
-        comps.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
-        request.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
-
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.session.data(for: request)
+        guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
         guard let http = response as? HTTPURLResponse else {
             throw GoogleAuthError.tokenExchangeFailed("No response from Google.")
         }
-        guard http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let accessToken = json["access_token"] as? String else {
-            let errBody = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
-            let msg = (errBody?["error_description"] as? String) ?? (errBody?["error"] as? String) ?? "HTTP \(http.statusCode)"
+
+        if http.statusCode != 200 {
+            let errBody = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let errorCode = errBody?["error"] as? String
+            if clearOnInvalidGrant && errorCode == "invalid_grant" {
+                clearTokensOnly()
+            }
+            let msg = (errBody?["error_description"] as? String) ?? errorCode ?? "HTTP \(http.statusCode)"
             throw GoogleAuthError.tokenExchangeFailed(msg)
         }
 
-        KeychainStore.save(accessToken, account: Keys.accessToken)
-        if let refreshToken = json["refresh_token"] as? String, !refreshToken.isEmpty {
-            KeychainStore.save(refreshToken, account: Keys.refreshToken)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let accessToken = json["access_token"] as? String else {
+            throw GoogleAuthError.tokenExchangeFailed("Malformed token response.")
         }
-        let expiresIn = (json["expires_in"] as? TimeInterval) ?? 3600
+
+        guard KeychainStore.save(accessToken, account: Keys.accessToken) else {
+            throw GoogleAuthError.keychainWriteFailed
+        }
+        if let refreshToken = json["refresh_token"] as? String, !refreshToken.isEmpty {
+            guard KeychainStore.save(refreshToken, account: Keys.refreshToken) else {
+                throw GoogleAuthError.keychainWriteFailed
+            }
+        }
+        let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue ?? 3600
         KeychainStore.save(String(Date().timeIntervalSince1970 + expiresIn), account: Keys.expiresAt)
         return accessToken
     }
@@ -229,7 +283,7 @@ final class GoogleDriveAuth: ObservableObject {
         }
         var request = URLRequest(url: url)
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await session.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let user = json["user"] as? [String: Any],
@@ -243,7 +297,7 @@ final class GoogleDriveAuth: ObservableObject {
 
     private func awaitLoopbackCode(
         expectedState: String,
-        onReady: @escaping @MainActor (UInt16) -> Void
+        onReady: @escaping @MainActor (UInt16) -> Bool
     ) async throws -> (code: String, port: UInt16) {
         stopListener()
 
@@ -255,6 +309,7 @@ final class GoogleDriveAuth: ObservableObject {
         let queue = DispatchQueue(label: "dev.nhm7.orbit.oauth.loopback")
         let portBox = OSAllocatedUnfairLock<UInt16>(initialState: 0)
         let finishedBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let timeoutWork = OSAllocatedUnfairLock<DispatchWorkItem?>(initialState: nil)
 
         return try await withCheckedThrowingContinuation { continuation in
             let finish: (Result<(code: String, port: UInt16), Error>) -> Void = { result in
@@ -264,6 +319,10 @@ final class GoogleDriveAuth: ObservableObject {
                     return true
                 }
                 guard shouldFinish else { return }
+                timeoutWork.withLock { work in
+                    work?.cancel()
+                    work = nil
+                }
                 continuation.resume(with: result)
             }
 
@@ -272,10 +331,16 @@ final class GoogleDriveAuth: ObservableObject {
                 case .ready:
                     if let port = listener.port?.rawValue {
                         portBox.withLock { $0 = port }
-                        Task { @MainActor in onReady(port) }
+                        Task { @MainActor in
+                            if !onReady(port) {
+                                finish(.failure(GoogleAuthError.browserOpenFailed))
+                            }
+                        }
                     }
                 case .failed(let error):
                     finish(.failure(GoogleAuthError.listenerFailed(error.localizedDescription)))
+                case .cancelled:
+                    finish(.failure(GoogleAuthError.cancelled))
                 default:
                     break
                 }
@@ -283,21 +348,20 @@ final class GoogleDriveAuth: ObservableObject {
 
             listener.newConnectionHandler = { connection in
                 connection.start(queue: queue)
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
-                    guard let data, let raw = String(data: data, encoding: .utf8),
-                          let firstLine = raw.split(separator: "\r\n").first else {
-                        connection.cancel()
+                Self.receiveRequestLine(on: connection, buffer: Data()) { requestLine in
+                    guard let requestLine,
+                          let parsed = DriveHelpers.parseHTTPRequestLine(requestLine) else {
+                        Self.sendHTTPResponse(connection: connection, status: "400 Bad Request", html: Self.callbackHTML(title: "Bad request", message: "Invalid callback request."))
                         return
                     }
-                    let parts = firstLine.split(separator: " ")
-                    guard parts.count >= 2 else {
-                        connection.cancel()
-                        return
-                    }
-                    let target = String(parts[1])
-                    let url = URL(string: "http://127.0.0.1\(target)")
-                    let queryItems = url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
 
+                    // Ignore browser favicon/preflight requests without cancelling OAuth sign-in.
+                    guard parsed.path == "/callback" else {
+                        Self.sendHTTPResponse(connection: connection, status: "204 No Content", html: "")
+                        return
+                    }
+
+                    let queryItems = parsed.queryItems
                     let returnedError = queryItems.first(where: { $0.name == "error" })?.value
                     let returnedState = queryItems.first(where: { $0.name == "state" })?.value
                     let code = queryItems.first(where: { $0.name == "code" })?.value
@@ -318,35 +382,73 @@ final class GoogleDriveAuth: ObservableObject {
                         finish(.failure(GoogleAuthError.missingCode))
                     }
 
-                    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: \(html.utf8.count)\r\n\r\n\(html)"
-                    connection.send(content: response.data(using: .utf8), completion: .contentProcessed { _ in
-                        connection.cancel()
-                    })
+                    Self.sendHTTPResponse(connection: connection, status: "200 OK", html: html)
                 }
             }
 
-            listener.start(queue: queue)
-
-            // Timeout after 3 minutes so a forgotten browser tab never waits forever
-            queue.asyncAfter(deadline: .now() + 180) {
+            let work = DispatchWorkItem {
                 finish(.failure(GoogleAuthError.cancelled))
+            }
+            timeoutWork.withLock { $0 = work }
+            activeTimeoutWork = work
+            queue.asyncAfter(deadline: .now() + 180, execute: work)
+
+            listener.start(queue: queue)
+        }
+    }
+
+    private nonisolated static func receiveRequestLine(
+        on connection: NWConnection,
+        buffer: Data,
+        completion: @escaping (String?) -> Void
+    ) {
+        if let crlf = buffer.range(of: Data("\r\n".utf8)) {
+            let lineData = buffer[..<crlf.lowerBound]
+            completion(String(data: lineData, encoding: .utf8))
+            return
+        }
+        guard buffer.count < 8192 else {
+            completion(nil)
+            return
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, isComplete, error in
+            if let data, !data.isEmpty {
+                var next = buffer
+                next.append(data)
+                receiveRequestLine(on: connection, buffer: next, completion: completion)
+            } else if isComplete || error != nil {
+                completion(nil)
             }
         }
     }
 
+    private nonisolated static func sendHTTPResponse(connection: NWConnection, status: String, html: String) {
+        let bodyData = Data(html.utf8)
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\nContent-Length: \(bodyData.count)\r\n\r\n"
+        var payload = Data(header.utf8)
+        payload.append(bodyData)
+        connection.send(content: payload, completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+
     private func stopListener() {
+        activeTimeoutWork?.cancel()
+        activeTimeoutWork = nil
         activeListener?.cancel()
         activeListener = nil
     }
 
     private nonisolated static func callbackHTML(title: String, message: String) -> String {
-        """
+        let safeTitle = DriveHelpers.escapeHTML(title)
+        let safeMessage = DriveHelpers.escapeHTML(message)
+        return """
         <!doctype html>
-        <html><head><meta charset="utf-8"><title>\(title)</title>
+        <html><head><meta charset="utf-8"><title>\(safeTitle)</title>
         <style>body{font-family:-apple-system,system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f5f5f7;color:#1d1d1f;}
         .card{background:#fff;padding:32px 40px;border-radius:16px;box-shadow:0 4px 24px rgba(0,0,0,.08);text-align:center;max-width:380px;}
         h1{font-size:20px;margin:0 0 8px;}p{font-size:14px;color:#6e6e73;margin:0;}</style></head>
-        <body><div class="card"><h1>\(title)</h1><p>\(message)</p></div></body></html>
+        <body><div class="card"><h1>\(safeTitle)</h1><p>\(safeMessage)</p></div></body></html>
         """
     }
 
