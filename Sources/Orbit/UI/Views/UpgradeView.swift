@@ -3,10 +3,7 @@ import SwiftUI
 struct UpgradeView: View {
     @EnvironmentObject private var store: OrbitStore
     @State private var showUpgradeConfirm = false
-
-    private var isAdvanced: Bool {
-        store.configMode(for: .upgrade) == .advanced
-    }
+    @State private var showMoreOptions = false
 
     private var eligibleItems: [UpgradeItem] {
         store.upgrade.items.filter {
@@ -27,7 +24,7 @@ struct UpgradeView: View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .upgrade,
-                explanation: "Checks the tools installed on this Mac and installs updates only after they've been out for a while, helping you avoid brand-new broken releases."
+                explanation: "Checks the apps and tools installed on this Mac and waits a bit before updating them, so newly released buggy versions are skipped."
             )
 
             OrbitCard {
@@ -101,7 +98,7 @@ struct UpgradeView: View {
 
                     if store.upgrade.items.isEmpty {
                         Text(store.upgrade.lastCheckedAt == nil
-                             ? "Haven't checked for updates yet. Click Check Now to look for updates across the tools installed on this Mac."
+                             ? "Haven't checked yet. Click Check Now to see available updates."
                              : "Everything is up to date.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -142,9 +139,9 @@ struct UpgradeView: View {
             OrbitCard {
                 VStack(alignment: .leading, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Detected Tools on This Mac")
+                        Text("What to check")
                             .font(.headline)
-                        Text("Orbit only shows update sources that are installed here.")
+                        Text("Only tools installed on this Mac are shown.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -166,27 +163,32 @@ struct UpgradeView: View {
 
                     Divider()
 
-                    Toggle("Install ready updates automatically in the background", isOn: binding(\.autoUpgradeEnabled))
-                        .font(.subheadline)
+                    Toggle(isOn: binding(\.autoUpgradeEnabled)) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Install updates automatically")
+                                .font(.subheadline)
+                            Text("If off, Orbit only checks and waits for you to click Update.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
 
-            if isAdvanced {
-                OrbitCard {
+            OrbitCard {
+                DisclosureGroup("More options", isExpanded: $showMoreOptions) {
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("Advanced Schedule & Safety")
-                            .font(.headline)
-
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("Wait before installing new releases")
+                                Text("Wait before installing new updates")
                                     .font(.subheadline.weight(.medium))
-                                Text("Gives new updates time to catch early bugs or bad releases")
+                                Text("Skips brand-new releases until they've been out for a while")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
                             Picker("Wait period", selection: bindingInt(\.cooldownHours)) {
+                                Text("No wait").tag(0)
                                 Text("12 hours").tag(12)
                                 Text("24 hours").tag(24)
                                 Text("48 hours").tag(48)
@@ -198,21 +200,21 @@ struct UpgradeView: View {
                         }
 
                         HStack {
-                            Text("Check for updates")
+                            Text("Check automatically")
                                 .font(.subheadline.weight(.medium))
                             Spacer()
                             Picker("Check interval", selection: bindingInt(\.checkIntervalHours)) {
                                 Text("Every 6 hours").tag(6)
-                                Text("Twice daily").tag(12)
-                                Text("Daily").tag(24)
-                                Text("Weekly").tag(168)
+                                Text("Twice a day").tag(12)
+                                Text("Once a day").tag(24)
+                                Text("Once a week").tag(168)
                             }
                             .labelsHidden()
                             .fixedSize()
                         }
 
                         HStack {
-                            Text("Remind about macOS update after")
+                            Text("Remind about macOS updates after")
                                 .font(.subheadline.weight(.medium))
                             Spacer()
                             Picker("Reminder days", selection: bindingInt(\.macOSReminderDays)) {
@@ -227,10 +229,12 @@ struct UpgradeView: View {
 
                         Divider()
 
-                        Toggle("Only run scheduled checks when plugged in", isOn: binding(\.onlyOnACPower))
-                        Toggle("Automatically download waiting macOS updates after reminder period", isOn: binding(\.autoInitiateMacOSUpdate))
+                        Toggle("Only check when plugged into power", isOn: binding(\.onlyOnACPower))
+                        Toggle("Download waiting macOS updates automatically after reminder", isOn: binding(\.autoInitiateMacOSUpdate))
                     }
+                    .padding(.top, 12)
                 }
+                .font(.subheadline.weight(.medium))
             }
 
             OrbitCard {
@@ -252,17 +256,19 @@ struct UpgradeView: View {
         } message: {
             Text(hasCaskUpdates
                  ? "Some updates are desktop apps and may briefly close and reopen while updating."
-                 : "Orbit will update the \(eligibleItems.count) ready command-line tool\(eligibleItems.count == 1 ? "" : "s").")
+                 : "Orbit will update the \(eligibleItems.count) ready tool\(eligibleItems.count == 1 ? "" : "s").")
         }
     }
 
     private var summaryBlock: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("Wait \(store.config.upgrade.cooldownHours)h before installing new updates")
+            Text(store.config.upgrade.cooldownHours == 0
+                 ? "Installs updates right away"
+                 : "Waits \(store.config.upgrade.cooldownHours) hours before installing new updates")
                 .font(.headline)
             Text(store.config.upgrade.autoUpgradeEnabled
-                 ? "Ready updates install automatically in the background."
-                 : "Orbit checks and lets you approve updates manually.")
+                 ? "Ready updates install automatically."
+                 : "Orbit checks and waits for you to approve.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -280,7 +286,7 @@ struct UpgradeView: View {
             Button {
                 showUpgradeConfirm = true
             } label: {
-                Label("Update Ready (\(eligibleItems.count))", systemImage: "arrow.down.circle.fill")
+                Label("Update (\(eligibleItems.count))", systemImage: "arrow.down.circle.fill")
             }
             .buttonStyle(.borderedProminent)
             .tint(OrbitTheme.upgradeIndigo)

@@ -19,10 +19,10 @@ enum ToolID: String, CaseIterable, Identifiable, Codable {
 
     var subtitle: String {
         switch self {
-        case .cloudSync: return "Keep Google Drive & iCloud Drive matching"
-        case .power: return "Prevent your Mac or screen from sleeping"
-        case .upgrade: return "Update apps & tools after a safety wait"
-        case .cleaner: return "Remove old, unused temporary caches"
+        case .cloudSync: return "Keep Google Drive & iCloud Drive in sync"
+        case .power: return "Stop your Mac or screen from sleeping"
+        case .upgrade: return "Update apps & tools after a short wait"
+        case .cleaner: return "Remove old, unused temporary files"
         }
     }
 
@@ -51,27 +51,6 @@ enum ToolID: String, CaseIterable, Identifiable, Codable {
         case .power: return true
         case .upgrade: return false
         case .cleaner: return false
-        }
-    }
-}
-
-enum ConfigMode: String, CaseIterable, Codable, Identifiable {
-    case basic
-    case advanced
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .basic: return "Basic"
-        case .advanced: return "Advanced"
-        }
-    }
-
-    var helpText: String {
-        switch self {
-        case .basic: return "Shows everyday settings only"
-        case .advanced: return "Shows schedules, filters, and system options"
         }
     }
 }
@@ -115,13 +94,27 @@ enum ToolHealth: Equatable {
 struct ToolPreferences: Codable, Equatable {
     var enabled: Bool
     var showInMenuBar: Bool
-    var configMode: ConfigMode
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case showInMenuBar
+    }
+
+    init(enabled: Bool, showInMenuBar: Bool) {
+        self.enabled = enabled
+        self.showInMenuBar = showInMenuBar
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        showInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? false
+    }
 
     static func defaults(for id: ToolID) -> ToolPreferences {
         ToolPreferences(
             enabled: false,
-            showInMenuBar: id.defaultShowInMenuBar,
-            configMode: .basic
+            showInMenuBar: id.defaultShowInMenuBar
         )
     }
 }

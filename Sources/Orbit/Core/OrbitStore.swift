@@ -24,10 +24,17 @@ final class OrbitStore: ObservableObject {
             self?.objectWillChange.send()
         }
         cloudSync.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
+        cloudSync.auth.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
         power.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
         upgrade.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
         cleaner.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
         logger.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
+
+        cloudSync.onChangePageTokenUpdate = { [weak self] token in
+            guard let self else { return }
+            self.config.cloudSync.lastChangePageToken = token
+            ConfigStore.save(self.config)
+        }
 
         power.onTimerExpired = { [weak self] in
             guard let self else { return }
@@ -123,17 +130,6 @@ final class OrbitStore: ObservableObject {
     func setShowInMenuBar(_ show: Bool, for id: ToolID) {
         var prefs = preferences(for: id)
         prefs.showInMenuBar = show
-        config.setPreferences(prefs, for: id)
-        ConfigStore.save(config)
-    }
-
-    func configMode(for id: ToolID) -> ConfigMode {
-        preferences(for: id).configMode
-    }
-
-    func setConfigMode(_ mode: ConfigMode, for id: ToolID) {
-        var prefs = preferences(for: id)
-        prefs.configMode = mode
         config.setPreferences(prefs, for: id)
         ConfigStore.save(config)
     }

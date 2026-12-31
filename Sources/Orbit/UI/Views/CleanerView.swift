@@ -3,10 +3,7 @@ import SwiftUI
 struct CleanerView: View {
     @EnvironmentObject private var store: OrbitStore
     @State private var showCleanConfirm = false
-
-    private var isAdvanced: Bool {
-        store.configMode(for: .cleaner) == .advanced
-    }
+    @State private var showMoreOptions = false
 
     private var detectedTargets: [CacheTargetID] {
         store.cleaner.availableTargets
@@ -20,7 +17,7 @@ struct CleanerView: View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .cleaner,
-                explanation: "Frees disk space by removing old, unused download and temporary files. Running apps and account sign-ins are never touched."
+                explanation: "Frees space by removing old, unused temporary files from tools on this Mac. Running apps and account sign-ins are never touched."
             )
 
             OrbitCard {
@@ -40,15 +37,15 @@ struct CleanerView: View {
             OrbitCard {
                 VStack(alignment: .leading, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Detected Caches on This Mac")
+                        Text("What to clean")
                             .font(.headline)
-                        Text("Only tools installed on this Mac are listed below. Selected items only remove files unused for at least \(store.config.cleaner.minUnusedDays) days.")
+                        Text("Only tools installed on this Mac are shown. Files used in the last \(store.config.cleaner.minUnusedDays) days are kept.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
 
                     if detectedTargets.isEmpty {
-                        Text("No supported developer tool caches were found on this Mac.")
+                        Text("No supported tool caches were found on this Mac.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 8)
@@ -93,23 +90,27 @@ struct CleanerView: View {
 
                     Divider()
 
-                    Toggle("Move removed files to Trash (safer, lets you recover them)", isOn: Binding(
+                    Toggle(isOn: Binding(
                         get: { store.config.cleaner.moveToTrash },
                         set: { store.config.cleaner.moveToTrash = $0; store.saveAndApply(.cleaner) }
-                    ))
-                    .font(.subheadline)
+                    )) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Move files to Trash instead of deleting right away")
+                                .font(.subheadline)
+                            Text("Safer — lets you recover files if you ever need them.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
 
-            if isAdvanced {
-                OrbitCard {
+            OrbitCard {
+                DisclosureGroup("More options", isExpanded: $showMoreOptions) {
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("Advanced Schedule & Age")
-                            .font(.headline)
-
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("Only remove files unused for")
+                                Text("Only clean files older than")
                                     .font(.subheadline.weight(.medium))
                                 Text("Newer files are always left alone")
                                     .font(.caption)
@@ -131,28 +132,30 @@ struct CleanerView: View {
                         }
 
                         HStack {
-                            Text("Run automatic cleanup")
+                            Text("Clean automatically")
                                 .font(.subheadline.weight(.medium))
                             Spacer()
                             Picker("Interval", selection: Binding(
                                 get: { store.config.cleaner.intervalHours },
                                 set: { store.config.cleaner.intervalHours = $0; store.saveAndApply(.cleaner) }
                             )) {
-                                Text("Daily").tag(24)
-                                Text("Weekly").tag(168)
+                                Text("Once a day").tag(24)
+                                Text("Once a week").tag(168)
                                 Text("Every 2 weeks").tag(336)
-                                Text("Monthly").tag(720)
+                                Text("Once a month").tag(720)
                             }
                             .labelsHidden()
                             .fixedSize()
                         }
 
-                        Toggle("Only run scheduled cleanup when plugged in", isOn: Binding(
+                        Toggle("Only clean when plugged into power", isOn: Binding(
                             get: { store.config.cleaner.onlyOnACPower },
                             set: { store.config.cleaner.onlyOnACPower = $0; store.saveAndApply(.cleaner) }
                         ))
                     }
+                    .padding(.top, 12)
                 }
+                .font(.subheadline.weight(.medium))
             }
 
             OrbitCard {
@@ -163,7 +166,7 @@ struct CleanerView: View {
             await store.cleaner.detectAvailableTargets()
         }
         .confirmationDialog(
-            store.config.cleaner.moveToTrash ? "Move Unused Caches to Trash?" : "Permanently Delete Unused Caches?",
+            store.config.cleaner.moveToTrash ? "Move Old Files to Trash?" : "Delete Old Files Permanently?",
             isPresented: $showCleanConfirm,
             titleVisibility: .visible
         ) {
@@ -179,7 +182,7 @@ struct CleanerView: View {
                 ? ByteCountFormatter.string(fromByteCount: store.cleaner.totalReclaimableBytes, countStyle: .file)
                 : "old unused files"
             let action = store.config.cleaner.moveToTrash ? "moved to Trash" : "permanently deleted"
-            Text("\(sizeText) across \(enabledDetectedCount) selected target\(enabledDetectedCount == 1 ? "" : "s") (unused for \(store.config.cleaner.minUnusedDays)+ days) will be \(action). Running apps are skipped.")
+            Text("\(sizeText) from \(enabledDetectedCount) selected item\(enabledDetectedCount == 1 ? "" : "s") (older than \(store.config.cleaner.minUnusedDays) days) will be \(action). Running apps are skipped.")
         }
     }
 
@@ -188,7 +191,7 @@ struct CleanerView: View {
             Text(headlineText)
                 .font(.headline)
             Text(store.config.cleaner.moveToTrash
-                 ? "Removed files go to your Trash first."
+                 ? "Removed files go to Trash first."
                  : "Removed files are deleted immediately.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -207,7 +210,7 @@ struct CleanerView: View {
             Button {
                 showCleanConfirm = true
             } label: {
-                Label("Clean Unused", systemImage: "trash")
+                Label("Clean Old Files", systemImage: "trash")
             }
             .buttonStyle(.borderedProminent)
             .tint(OrbitTheme.cleanerTeal)
@@ -250,6 +253,6 @@ struct CleanerView: View {
             let formatted = ByteCountFormatter.string(fromByteCount: store.cleaner.totalReclaimableBytes, countStyle: .file)
             return "\(formatted) ready to remove"
         }
-        return "Ready to scan unused caches"
+        return "Ready to scan"
     }
 }

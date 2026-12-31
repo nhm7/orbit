@@ -25,25 +25,29 @@ Orbit is a collection of small, focused macOS utilities that quietly **orbit** a
 
 | Tool | Description | Default Placement |
 | :--- | :--- | :---: |
-| **Cloud Sync** | Event-driven Google Drive ↔ iCloud Drive sync with debounced `FSEvents`, ignore patterns, conflict-safe copies, dry-run preview, and Trash-safe deletion. | Menu Bar + Window |
-| **Keep Awake** | Native IOKit power assertions (`Normal`, `Display Awake`, `24×7 Server` for Mac mini, `Custom`), timed mode, Google Drive watchdog, and an advanced `pmset` helper. | Menu Bar + Window |
-| **Upgrades** | Updates Homebrew formulae/casks, Claude Code CLI, global npm packages, and `uv` tools **only to releases older than 24 hours** (configurable cooldown). Also monitors forgotten macOS updates. | Window only (pinnable) |
-| **Cleaner** | Background cleanup for unused caches (`uv`, `npm`, Homebrew, Claude Code debug/snapshots, optional `pip`/`pnpm`/`cargo`/Xcode). Skips active tools automatically and supports dry-run scans. | Window only (pinnable) |
+| **Cloud Sync** | Syncs **directly via the Google Drive API v3** (OAuth 2.0 + PKCE in macOS Keychain — no Google Drive Desktop app required) with a local iCloud Drive folder using `FSEvents` and Google's lightweight Changes API. | Menu Bar + Window |
+| **Keep Awake** | Stops your Mac or screen from sleeping while Orbit is open (`Mac Only`, `Mac & Screen`, `Custom`, optional timer), plus optional 24×7 plugged-in system power settings. | Menu Bar + Window |
+| **Upgrades** | Checks only installed tools (Homebrew, Claude Code CLI, global npm, `uv`) plus macOS updates, waiting before installing new releases to skip early buggy versions. | Window only (pinnable) |
+| **Cleaner** | Frees space from old, unused temporary caches (only shows tools found on this Mac). Moves files to Trash by default and skips running apps. | Window only (pinnable) |
 
-### Designed Around Configurability
-- **Menu Bar Footprint Control** — pin only the tools you need for quick access; everything else runs quietly in the main Orbit window.
-- **Basic vs. Advanced Modes** — progressive disclosure keeps simple setups effortless while giving power users full control over retention, cooldowns, exclusions, and `pmset` profiles.
-- **AC Power Awareness** — defers heavy scheduled tasks on battery power while running seamlessly 24×7 on a Mac mini.
+### Simple by Design
+- **One clean page per tool** — no confusing Basic/Advanced mode switch; everyday options are front and center, and rare tweaks sit quietly in a collapsed **More options** row.
+- **Customizable Menu Bar popover** — pin only the tools you want quick access to; hiding a tool keeps it working.
+- **Only shows installed tools** — never clutters Upgrades or Cleaner with tools you don't use.
 
 ## Installation
 
 ### Homebrew (Recommended)
 
-After a release tag (e.g., `v0.1.0`) is published by GitHub Actions:
-
 ```bash
 brew tap nhm7/orbit https://github.com/nhm7/orbit
 brew install --cask nhm7/orbit/orbit
+```
+
+Upgrade later with:
+
+```bash
+brew update && brew upgrade --cask nhm7/orbit/orbit
 ```
 
 > Always include `nhm7/orbit/orbit` — running `brew install --cask orbit` without the tap prefix may install an unrelated app from `homebrew/cask`.
@@ -60,31 +64,28 @@ Requires **macOS 26+ (Tahoe)** on **Apple Silicon (`arm64`)** and Xcode Command 
 ./Scripts/build_app.sh
 ```
 
-Outputs `dist/Orbit-<version>-arm64-macos.zip`.
+Outputs `dist/Orbit-<version>-arm64-macos.zip` and `dist/Orbit-<version>-arm64.dmg`.
 
 ## Testing & Verification
-
-Run the local validation and test script:
 
 ```bash
 ./Scripts/test_local.sh
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) automatically runs:
-1. Manifest, script, asset, Cask, YAML, and static hygiene checks on `ubuntu-latest`
-2. Full `swift test` (`OrbitCoreTests`) and `swift build -c release` on `macos-15`
+GitHub Actions (`.github/workflows/ci.yml`) runs a single sequential pipeline (`validate` → `macos` test, build, release, and Homebrew Cask update) with `cancel-in-progress: true` so older runs cancel automatically.
 
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md) — Module layout, energy efficiency design, and HIG tokens
-- [Configuration](docs/CONFIGURATION.md) — Every setting, default value, `pmset` Mac mini profile, and safety rules
-- [Development & Releases](docs/DEVELOPMENT.md) — Local tests, universal builds, CI/CD, and Homebrew Cask updates
+- [Configuration](docs/CONFIGURATION.md) — Settings reference, Google Drive API setup, and safety rules
+- [Development & Releases](docs/DEVELOPMENT.md) — Local tests, builds, CI/CD, and Homebrew Cask updates
 
 ## Privacy & Data
 
-- Config: `~/Library/Application Support/Orbit/config.json`
-- Logs (1 MB rolling cap): `~/Library/Logs/Orbit/orbit.log`
-- No telemetry, no cloud accounts, no persistent root daemon.
+- Settings: `~/Library/Application Support/Orbit/config.json`
+- Google Drive OAuth credentials & tokens: **macOS Keychain** (`dev.nhm7.orbit.gdrive`) — never written in plaintext
+- Logs (1 MB rolling cap + `.1` backup): `~/Library/Logs/Orbit/orbit.log`
+- No telemetry, no Orbit cloud backend, no persistent root daemon.
 
 ## License
 

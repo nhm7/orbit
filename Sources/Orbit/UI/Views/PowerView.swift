@@ -6,21 +6,18 @@ struct PowerView: View {
     @State private var copiedCommand = false
     @State private var showAlwaysOnConfirm = false
     @State private var showRestoreConfirm = false
+    @State private var showPermanentSettings = false
     @State private var showTerminalCommand = false
-
-    private var isAdvanced: Bool {
-        store.configMode(for: .power) == .advanced
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .power,
-                explanation: "Temporarily stops macOS from going to sleep while Orbit is open — useful for long tasks or keeping a desktop Mac reachable 24×7."
+                explanation: "Stops your Mac from falling asleep while Orbit is open — handy for long downloads or keeping a Mac reachable all day."
             )
 
             OrbitCard {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 8) {
                         Image(systemName: store.power.isAsserting ? "checkmark.circle.fill" : "moon.zzz")
                             .foregroundStyle(store.power.isAsserting ? OrbitTheme.statusGreen : .secondary)
@@ -28,11 +25,11 @@ struct PowerView: View {
                             Text(store.power.activeSummary)
                                 .font(.subheadline.weight(.medium))
                             if let until = store.power.activeUntil {
-                                Text("Turns off automatically in \(until, style: .relative) (\(until.formatted(date: .abbreviated, time: .shortened))).")
+                                Text("Turns off in \(until, style: .relative) (\(until.formatted(date: .abbreviated, time: .shortened))).")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else if store.power.isAsserting {
-                                Text("Orbit must stay open for Keep Awake to remain active.")
+                                Text("Works as long as Orbit stays open.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -42,7 +39,7 @@ struct PowerView: View {
                     Divider()
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("What should stay awake?")
+                        Text("What stays awake?")
                             .font(.headline)
 
                         Picker("Mode", selection: Binding(
@@ -65,7 +62,7 @@ struct PowerView: View {
                             .foregroundStyle(.secondary)
 
                         if store.config.power.preset == .custom {
-                            Toggle("Keep Mac awake (background tasks keep running)", isOn: Binding(
+                            Toggle("Keep Mac awake (apps keep running in the background)", isOn: Binding(
                                 get: { store.config.power.preventSystemSleep },
                                 set: { store.config.power.preventSystemSleep = $0; store.saveAndApply(.power) }
                             ))
@@ -79,9 +76,9 @@ struct PowerView: View {
 
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("Stop automatically after")
+                                Text("Keep awake for")
                                     .font(.subheadline.weight(.medium))
-                                Text("Keep Awake turns itself off when the timer ends.")
+                                Text("Automatically goes back to normal sleep afterward.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -91,7 +88,7 @@ struct PowerView: View {
                                 set: { store.config.power.durationMinutes = $0; store.saveAndApply(.power) }
                             )) {
                                 Text("Until turned off").tag(0)
-                                Text("30 minutes").tag(30)
+                                Text("30 min").tag(30)
                                 Text("1 hour").tag(60)
                                 Text("2 hours").tag(120)
                                 Text("4 hours").tag(240)
@@ -106,17 +103,13 @@ struct PowerView: View {
                 }
             }
 
-            if isAdvanced {
-                OrbitCard {
+            OrbitCard {
+                DisclosureGroup("Keep Mac awake even when Orbit is closed", isExpanded: $showPermanentSettings) {
                     VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Always-On Mac Settings (Plugged In)")
-                                    .font(.headline)
-                                Text("macOS system defaults saved when your Mac is plugged into power. These persist even if Orbit quits.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
+                        HStack(alignment: .top) {
+                            Text("Changes your Mac's built-in power settings for when it's plugged in. Useful for a Mac mini that should run 24×7.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                             Spacer()
                             Button("Refresh") {
                                 Task { await store.power.refreshSystemPowerSnapshot() }
@@ -125,10 +118,10 @@ struct PowerView: View {
                         }
 
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 10)], spacing: 10) {
-                            metricBox("Mac Sleep", store.power.pmsetSnapshot.sleepMinutes)
-                            metricBox("Screen Sleep", store.power.pmsetSnapshot.displaySleepMinutes)
-                            metricBox("Wake for Network", store.power.pmsetSnapshot.wakeOnNetwork)
-                            metricBox("Start After Power Loss", store.power.pmsetSnapshot.autoRestartOnPowerLoss)
+                            metricBox("Mac sleeps", store.power.pmsetSnapshot.sleepMinutes)
+                            metricBox("Screen sleeps", store.power.pmsetSnapshot.displaySleepMinutes)
+                            metricBox("Wake over network", store.power.pmsetSnapshot.wakeOnNetwork)
+                            metricBox("Restart after power cut", store.power.pmsetSnapshot.autoRestartOnPowerLoss)
                         }
 
                         HStack(spacing: 10) {
@@ -138,14 +131,14 @@ struct PowerView: View {
                                 if store.power.isApplyingSystemProfile {
                                     ProgressView().controlSize(.small)
                                 } else {
-                                    Text("Apply Always-On Profile…")
+                                    Text("Turn On 24×7 Mode…")
                                 }
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(OrbitTheme.powerOrange)
                             .disabled(store.power.isApplyingSystemProfile)
 
-                            Button("Restore Suggested Defaults…") {
+                            Button("Reset to Normal…") {
                                 showRestoreConfirm = true
                             }
                             .disabled(store.power.isApplyingSystemProfile)
@@ -157,7 +150,7 @@ struct PowerView: View {
                                 .foregroundStyle(.secondary)
                         }
 
-                        DisclosureGroup("Show Terminal Command", isExpanded: $showTerminalCommand) {
+                        DisclosureGroup("Show Terminal command", isExpanded: $showTerminalCommand) {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(PowerManager.recommendedAlwaysOnCommand)
                                     .font(.system(.caption, design: .monospaced))
@@ -166,7 +159,7 @@ struct PowerView: View {
                                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
                                     .textSelection(.enabled)
 
-                                Button(copiedCommand ? "Copied!" : "Copy Command") {
+                                Button(copiedCommand ? "Copied!" : "Copy") {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(PowerManager.recommendedAlwaysOnCommand, forType: .string)
                                     copiedCommand = true
@@ -179,9 +172,13 @@ struct PowerView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     }
+                    .padding(.top, 12)
                 }
-                .task {
-                    await store.power.refreshSystemPowerSnapshot()
+                .font(.subheadline.weight(.medium))
+                .onChange(of: showPermanentSettings) { _, expanded in
+                    if expanded {
+                        Task { await store.power.refreshSystemPowerSnapshot() }
+                    }
                 }
             }
 
@@ -190,7 +187,7 @@ struct PowerView: View {
             }
         }
         .confirmationDialog(
-            "Apply Always-On Power Settings?",
+            "Turn On 24×7 Mode?",
             isPresented: $showAlwaysOnConfirm,
             titleVisibility: .visible
         ) {
@@ -199,19 +196,19 @@ struct PowerView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("When plugged into power, macOS will be set to:\n• Never sleep\n• Turn screen off after 10 minutes\n• Wake for network access\n• Restart automatically after a power outage")
+            Text("When plugged in, your Mac will:\n• Never go to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut")
         }
         .confirmationDialog(
-            "Restore Suggested Default Settings?",
+            "Reset Power Settings to Normal?",
             isPresented: $showRestoreConfirm,
             titleVisibility: .visible
         ) {
-            Button("Restore Defaults (Requires Password)") {
+            Button("Reset (Requires Password)") {
                 Task { await store.power.applySystemProfile(alwaysOn: false) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("When plugged into power, macOS will be set to sleep after 10 minutes and disable network wake and automatic restart.")
+            Text("When plugged in, your Mac will sleep after 10 minutes, and wake-over-network and auto-restart will be turned off.")
         }
     }
 

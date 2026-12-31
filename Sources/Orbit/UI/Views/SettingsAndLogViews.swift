@@ -16,7 +16,7 @@ struct ActivityLogView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Reveal in Finder") {
+                Button("Show in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([store.logger.logFileURL])
                 }
                 .controlSize(.small)
@@ -35,9 +35,9 @@ struct ActivityLogView: View {
                         Image(systemName: "clock")
                             .font(.title2)
                             .foregroundStyle(.secondary)
-                        Text("No events recorded yet")
+                        Text("No events yet")
                             .font(.subheadline.weight(.medium))
-                        Text("Events appear here once tools run in the background or when you trigger an action.")
+                        Text("Events appear here when tools run or when you click an action.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -76,7 +76,7 @@ struct ActivityLogView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This clears the in-app log list. The saved log file on disk is kept.")
+            Text("This clears the list shown here. The saved log file stays on your Mac.")
         }
     }
 
@@ -98,7 +98,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Settings")
                     .font(.title2.weight(.semibold))
-                Text("Manage startup, notifications, Orbit's menu bar popover, and tool detail levels.")
+                Text("Startup, notifications, and which tools appear in Orbit's menu bar icon.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -123,8 +123,8 @@ struct SettingsView: View {
                             }
                         )) {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("Open Orbit when you log in")
-                                Text("Starts quietly in the menu bar.")
+                                Text("Start Orbit when you log in")
+                                Text("Opens quietly in the menu bar.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -145,8 +145,8 @@ struct SettingsView: View {
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("Show Dock icon while Orbit window is open")
-                            Text("Lets you switch to Orbit with Cmd+Tab when configuring tools.")
+                            Text("Show Dock icon while this window is open")
+                            Text("Lets you switch back to Orbit with Cmd+Tab.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -161,8 +161,8 @@ struct SettingsView: View {
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("Show notifications")
-                            Text("Notifies you about waiting macOS updates or sync problems.")
+                            Text("Notifications")
+                            Text("Alerts you about waiting macOS updates or sync errors.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -175,7 +175,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Orbit Menu Bar Popover")
                             .font(.headline)
-                        Text("Choose which tools appear inside Orbit's single menu bar popover. Hiding a tool here does not turn it off.")
+                        Text("Choose which tools get a quick switch when you click Orbit in the menu bar. Hiding a tool keeps it working.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -191,50 +191,14 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Toggle("Show in Orbit Menu", isOn: Binding(
+                            Toggle("Show in Orbit menu bar icon", isOn: Binding(
                                 get: { store.isShownInMenuBar(tool) },
                                 set: { store.setShowInMenuBar($0, for: tool) }
                             ))
                             .toggleStyle(.switch)
                             .controlSize(.small)
                             .labelsHidden()
-                            .accessibilityLabel("Show \(tool.title) in Orbit Menu")
-                        }
-                        if tool != ToolID.allCases.last {
-                            Divider()
-                        }
-                    }
-                }
-            }
-
-            OrbitCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Tool Detail Level")
-                            .font(.headline)
-                        Text("Basic keeps tool pages simple. Advanced reveals schedules, filters, and system options.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    ForEach(ToolID.allCases) { tool in
-                        HStack {
-                            ToolIconBadge(symbolName: tool.symbolName, color: tool.accentColor, size: 28)
-                            Text(tool.title)
-                                .font(.subheadline.weight(.medium))
-                            Spacer()
-                            Picker("Detail level", selection: Binding(
-                                get: { store.configMode(for: tool) },
-                                set: { store.setConfigMode($0, for: tool) }
-                            )) {
-                                ForEach(ConfigMode.allCases) { mode in
-                                    Text(mode.label).tag(mode)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .fixedSize()
-                            .accessibilityLabel("\(tool.title) detail level")
+                            .accessibilityLabel("Show \(tool.title) in Orbit menu bar icon")
                         }
                         if tool != ToolID.allCases.last {
                             Divider()
@@ -246,9 +210,9 @@ struct SettingsView: View {
             OrbitCard {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Configuration File")
+                        Text("Settings File")
                             .font(.subheadline.weight(.medium))
-                        Text("Saved locally as JSON for backup or editing.")
+                        Text("Saved locally on your Mac.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Text(ConfigStore.configURL.path)
@@ -259,7 +223,7 @@ struct SettingsView: View {
                             .help(ConfigStore.configURL.path)
                     }
                     Spacer()
-                    Button("Reveal in Finder") {
+                    Button("Show in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([ConfigStore.configURL])
                     }
                     .controlSize(.small)

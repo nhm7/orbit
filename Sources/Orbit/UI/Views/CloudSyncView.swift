@@ -4,38 +4,30 @@ import OrbitCore
 
 struct CloudSyncView: View {
     @EnvironmentObject private var store: OrbitStore
-    @State private var exclusionsDraft: String = ""
+    @State private var clientIDDraft = ""
+    @State private var clientSecretDraft = ""
+    @State private var authError: String?
+    @State private var showOAuthSetup = false
+    @State private var showFolderPicker = false
+    @State private var exclusionsDraft = ""
     @State private var exclusionsDirty = false
     @State private var detectFeedback: String?
-
-    private var isAdvanced: Bool {
-        store.configMode(for: .cloudSync) == .advanced
-    }
-
-    private var googleExists: Bool {
-        !store.config.cloudSync.googleDrivePath.isEmpty && FileManager.default.fileExists(atPath: store.config.cloudSync.googleDrivePath)
-    }
+    @State private var showMoreOptions = false
 
     private var iCloudExists: Bool {
-        !store.config.cloudSync.iCloudDrivePath.isEmpty && FileManager.default.fileExists(atPath: store.config.cloudSync.iCloudDrivePath)
-    }
-
-    private var foldersOverlap: Bool {
-        googleExists && iCloudExists && !SyncRules.areFoldersSafeToSync(
-            first: store.config.cloudSync.googleDrivePath,
-            second: store.config.cloudSync.iCloudDrivePath
-        )
+        !store.config.cloudSync.iCloudDrivePath.isEmpty
+            && FileManager.default.fileExists(atPath: store.config.cloudSync.iCloudDrivePath)
     }
 
     private var canSync: Bool {
-        googleExists && iCloudExists && !foldersOverlap && !store.cloudSync.health.isBusy
+        store.cloudSync.auth.isSignedIn && iCloudExists && !store.cloudSync.health.isBusy
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .cloudSync,
-                explanation: "Automatically keeps a Google Drive folder and an iCloud Drive folder in sync. Watches for changes in the background with minimal energy use."
+                explanation: "Connects directly to Google Drive using Google's API — no Google Drive Desktop app needed. Keeps a Google Drive folder matching your iCloud Drive folder."
             )
 
             if store.config.cloudSync.dryRun {
@@ -43,7 +35,7 @@ struct CloudSyncView: View {
                     HStack(spacing: 10) {
                         Image(systemName: "eye")
                             .foregroundStyle(OrbitTheme.statusAmber)
-                        Text("Preview mode is on — Orbit will report what would change without modifying any files.")
+                        Text("Test mode is on — Orbit only shows what would happen and won't change any files.")
                             .font(.subheadline)
                         Spacer()
                         Button("Turn Off") {
@@ -55,72 +47,162 @@ struct CloudSyncView: View {
                 }
             }
 
+            // MARK: Google Drive Account & Folder
             OrbitCard {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Folders")
-                        .font(.headline)
-
-                    folderRow(
-                        label: "Google Drive Folder",
-                        friendlyName: friendlyFolderName(store.config.cloudSync.googleDrivePath, defaultLabel: "Google Drive"),
-                        path: store.config.cloudSync.googleDrivePath,
-                        exists: googleExists,
-                        onChoose: {
-                            detectFeedback = nil
-                            pickFolder {
-                                store.config.cloudSync.googleDrivePath = $0
-                                store.saveAndApply(.cloudSync)
-                            }
-                        },
-                        onDetect: {
-                            if let path = CloudSyncService.detectGoogleDrivePath() {
-                                store.config.cloudSync.googleDrivePath = path
-                                detectFeedback = nil
-                                store.saveAndApply(.cloudSync)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Google Drive")
+                                .font(.headline)
+                            if store.cloudSync.auth.isSignedIn {
+                                Text(store.cloudSync.auth.accountEmail.map { "Signed in as \($0)" } ?? "Connected")
+                                    .font(.caption)
+                                    .foregroundStyle(OrbitTheme.statusGreen)
                             } else {
-                                detectFeedback = "Google Drive folder wasn't found automatically. Make sure Google Drive is installed, or choose the folder manually."
+                                Text("Sign in with your Google account to sync directly via the Drive API.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
-                    )
+                        Spacer()
 
-                    Divider()
-
-                    folderRow(
-                        label: "iCloud Drive Folder",
-                        friendlyName: friendlyFolderName(store.config.cloudSync.iCloudDrivePath, defaultLabel: "iCloud Drive"),
-                        path: store.config.cloudSync.iCloudDrivePath,
-                        exists: iCloudExists,
-                        onChoose: {
-                            detectFeedback = nil
-                            pickFolder {
-                                store.config.cloudSync.iCloudDrivePath = $0
+                        if store.cloudSync.auth.isSignedIn {
+                            Button("Sign Out") {
+                                store.cloudSync.auth.signOut()
                                 store.saveAndApply(.cloudSync)
                             }
-                        },
-                        onDetect: {
-                            if let path = CloudSyncService.detectICloudDrivePath() {
-                                store.config.cloudSync.iCloudDrivePath = path
-                                detectFeedback = nil
-                                store.saveAndApply(.cloudSync)
-                            } else {
-                                detectFeedback = "iCloud Drive folder wasn't found automatically. Check that iCloud Drive is signed in, or choose a folder manually."
+                            .controlSize(.small)
+                        } else {
+                            Button {
+                                startGoogleSignIn()
+                            } label: {
+                                if store.cloudSync.auth.isSigningIn {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Label("Sign in with Google", systemImage: "person.badge.key")
+                                }
                             }
+                            .buttonStyle(.borderedProminent)
+                            .tint(OrbitTheme.syncBlue)
+                            .disabled(store.cloudSync.auth.isSigningIn || clientIDDraft.trimmingCharacters(in: .whitespaces).isEmpty)
                         }
-                    )
-
-                    if let detectFeedback {
-                        Text(detectFeedback)
-                            .font(.caption)
-                            .foregroundStyle(OrbitTheme.statusAmber)
                     }
-                    if foldersOverlap {
-                        Text("These folders overlap or are inside each other. Please pick two separate folders.")
+
+                    if !store.cloudSync.auth.isSignedIn {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Google OAuth Client ID (Desktop app)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            TextField("123456-abc.apps.googleusercontent.com", text: $clientIDDraft)
+                                .textFieldStyle(.roundedBorder)
+
+                            DisclosureGroup("Optional Client Secret & setup help", isExpanded: $showOAuthSetup) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    SecureField("Client Secret (only if Google gave you one)", text: $clientSecretDraft)
+                                        .textFieldStyle(.roundedBorder)
+                                    Text("To create one: open Google Cloud Console → enable Google Drive API → Credentials → Create OAuth client ID (Desktop app). Stored safely in your macOS Keychain.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.top, 6)
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Divider()
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Google Drive Folder")
+                                    .font(.subheadline.weight(.medium))
+                                Text(store.config.cloudSync.googleDriveFolderName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Use My Drive Root") {
+                                store.config.cloudSync.googleDriveFolderID = "root"
+                                store.config.cloudSync.googleDriveFolderName = "My Drive"
+                                store.config.cloudSync.lastChangePageToken = nil
+                                store.saveAndApply(.cloudSync)
+                            }
+                            .controlSize(.small)
+                            .disabled(store.config.cloudSync.googleDriveFolderID == "root")
+
+                            Button("Choose Folder…") {
+                                showFolderPicker = true
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    if let authError {
+                        Text(authError)
                             .font(.caption)
                             .foregroundStyle(OrbitTheme.alertCoral)
                     }
                 }
             }
 
+            // MARK: iCloud Drive Folder
+            OrbitCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("iCloud Drive Folder")
+                        .font(.headline)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(store.config.cloudSync.iCloudDrivePath.isEmpty
+                                 ? "Not chosen yet"
+                                 : friendlyICloudName(store.config.cloudSync.iCloudDrivePath))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(iCloudExists ? .primary : OrbitTheme.statusAmber)
+                                .help(store.config.cloudSync.iCloudDrivePath)
+                            Text(iCloudExists ? "Watched automatically for changes." : "Pick your iCloud Drive folder or click Find Automatically.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if iCloudExists {
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: store.config.cloudSync.iCloudDrivePath)])
+                            } label: {
+                                Image(systemName: "folder")
+                            }
+                            .controlSize(.small)
+                            .help("Show in Finder")
+                            .accessibilityLabel("Show iCloud Drive folder in Finder")
+                        }
+                        Button("Find Automatically") {
+                            if let path = CloudSyncService.detectICloudDrivePath() {
+                                store.config.cloudSync.iCloudDrivePath = path
+                                detectFeedback = nil
+                                store.saveAndApply(.cloudSync)
+                            } else {
+                                detectFeedback = "iCloud Drive folder wasn't found. Make sure you're signed into iCloud, or choose a folder manually."
+                            }
+                        }
+                        .controlSize(.small)
+
+                        Button("Choose…") {
+                            detectFeedback = nil
+                            pickLocalFolder {
+                                store.config.cloudSync.iCloudDrivePath = $0
+                                store.saveAndApply(.cloudSync)
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+
+                    if let detectFeedback {
+                        Text(detectFeedback)
+                            .font(.caption)
+                            .foregroundStyle(OrbitTheme.statusAmber)
+                    }
+                }
+            }
+
+            // MARK: Sync Controls
             OrbitCard {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
@@ -145,11 +227,31 @@ struct CloudSyncView: View {
                     }
 
                     if store.config.cloudSync.direction == .bidirectional {
-                        Toggle("Keep both copies if the same file changes on both sides within 2 minutes", isOn: Binding(
+                        Toggle(isOn: Binding(
                             get: { store.config.cloudSync.moveConflictsAside },
                             set: { store.config.cloudSync.moveConflictsAside = $0; store.saveAndApply(.cloudSync) }
-                        ))
-                        .font(.subheadline)
+                        )) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Save both versions if a file changes on both drives")
+                                    .font(.subheadline)
+                                Text("Prevents accidental overwrites when the same file is edited on both sides within 2 minutes.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    } else {
+                        Toggle(isOn: Binding(
+                            get: { store.config.cloudSync.propagateDeletions },
+                            set: { store.config.cloudSync.propagateDeletions = $0; store.saveAndApply(.cloudSync) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Also delete removed files")
+                                    .font(.subheadline)
+                                Text("Moves files to Trash on the destination side when they aren't on the source side.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
 
                     Divider()
@@ -165,8 +267,8 @@ struct CloudSyncView: View {
                             }
                         } else {
                             Text(store.isEnabled(.cloudSync)
-                                 ? "Watching both folders automatically for changes."
-                                 : "Turn on Cloud Sync above to watch automatically, or run a manual sync.")
+                                 ? "Checks Google Drive quietly and watches iCloud Drive automatically."
+                                 : "Turn on Cloud Sync above to run automatically, or click Sync Now.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -178,7 +280,7 @@ struct CloudSyncView: View {
                             Task { await store.cloudSync.syncNow(overrideConfig: store.config.cloudSync) }
                         } label: {
                             Label(
-                                store.config.cloudSync.dryRun ? "Preview Sync" : "Sync Now",
+                                store.config.cloudSync.dryRun ? "Run Test" : "Sync Now",
                                 systemImage: store.config.cloudSync.dryRun ? "eye" : "arrow.triangle.2.circlepath"
                             )
                         }
@@ -189,79 +291,84 @@ struct CloudSyncView: View {
                 }
             }
 
-            if isAdvanced {
-                OrbitCard {
+            // MARK: More Options
+            OrbitCard {
+                DisclosureGroup("More options", isExpanded: $showMoreOptions) {
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("Advanced Options")
-                            .font(.headline)
-
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("Full folder check")
+                                Text("Check Google Drive every")
                                     .font(.subheadline.weight(.medium))
-                                Text("Extra safety scan in case a cloud app missed a file event")
+                                Text("Uses Google's lightweight changes check so idle traffic stays tiny.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Stepper("\(store.config.cloudSync.sweepIntervalMinutes) min", value: Binding(
+                            Picker("Check interval", selection: Binding(
                                 get: { store.config.cloudSync.sweepIntervalMinutes },
                                 set: { store.config.cloudSync.sweepIntervalMinutes = $0; store.saveAndApply(.cloudSync) }
-                            ), in: 5...240, step: 5)
+                            )) {
+                                Text("15 min").tag(15)
+                                Text("30 min").tag(30)
+                                Text("1 hour").tag(60)
+                                Text("2 hours").tag(120)
+                            }
+                            .labelsHidden()
                             .fixedSize()
                         }
 
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("Wait after edits before syncing")
+                                Text("Wait after saving a file")
                                     .font(.subheadline.weight(.medium))
-                                Text("Groups rapid saves together so Orbit doesn't sync half-written files")
+                                Text("Gives apps a moment to finish writing before uploading.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Stepper("\(store.config.cloudSync.debounceSeconds) sec", value: Binding(
+                            Picker("Wait after saving", selection: Binding(
                                 get: { store.config.cloudSync.debounceSeconds },
                                 set: { store.config.cloudSync.debounceSeconds = $0; store.saveAndApply(.cloudSync) }
-                            ), in: 2...60)
+                            )) {
+                                Text("5 sec").tag(5)
+                                Text("8 sec").tag(8)
+                                Text("15 sec").tag(15)
+                                Text("30 sec").tag(30)
+                            }
+                            .labelsHidden()
                             .fixedSize()
                         }
 
                         Divider()
 
-                        Toggle("Preview mode (show changes without modifying files)", isOn: Binding(
+                        Toggle(isOn: Binding(
                             get: { store.config.cloudSync.dryRun },
                             set: { store.config.cloudSync.dryRun = $0; store.saveAndApply(.cloudSync) }
-                        ))
-
-                        Toggle("Move deleted files to Trash in the destination folder (one-way only)", isOn: Binding(
-                            get: { store.config.cloudSync.propagateDeletions },
-                            set: { store.config.cloudSync.propagateDeletions = $0; store.saveAndApply(.cloudSync) }
-                        ))
-                        .disabled(store.config.cloudSync.direction == .bidirectional)
-
-                        if CloudSyncService.isGoogleDriveAppInstalled() {
-                            Toggle("Open Google Drive before syncing if it's closed", isOn: Binding(
-                                get: { store.config.cloudSync.autoRelaunchGoogleDrive },
-                                set: { store.config.cloudSync.autoRelaunchGoogleDrive = $0; store.saveAndApply(.cloudSync) }
-                            ))
+                        )) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Test mode")
+                                    .font(.subheadline)
+                                Text("Checks what would copy without changing any files.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
 
                         Divider()
 
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text("Skip these files or extensions")
+                                Text("Ignore files")
                                     .font(.subheadline.weight(.medium))
                                 Spacer()
                                 if exclusionsDirty {
-                                    Button("Save List") {
+                                    Button("Save") {
                                         applyExclusionsIfDirty()
                                     }
                                     .controlSize(.small)
                                 }
                             }
-                            Text("Use exact names (like node_modules) or file endings (like *.tmp). Separate with commas.")
+                            Text("Names like node_modules or endings like *.tmp, separated by commas.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             TextField(".DS_Store, *.tmp, node_modules", text: $exclusionsDraft)
@@ -280,15 +387,46 @@ struct CloudSyncView: View {
                                 }
                         }
                     }
+                    .padding(.top, 12)
                 }
+                .font(.subheadline.weight(.medium))
             }
 
             OrbitCard {
                 MenuBarPinToggle(tool: .cloudSync)
             }
         }
+        .onAppear {
+            clientIDDraft = store.cloudSync.auth.savedClientID
+            clientSecretDraft = store.cloudSync.auth.savedClientSecret
+            if store.config.cloudSync.iCloudDrivePath.isEmpty,
+               let auto = CloudSyncService.detectICloudDrivePath() {
+                store.config.cloudSync.iCloudDrivePath = auto
+                store.saveAndApply(.cloudSync)
+            }
+        }
         .onDisappear {
             applyExclusionsIfDirty()
+        }
+        .sheet(isPresented: $showFolderPicker) {
+            GoogleDriveFolderPickerSheet(auth: store.cloudSync.auth) { folder in
+                store.config.cloudSync.googleDriveFolderID = folder.id
+                store.config.cloudSync.googleDriveFolderName = folder.name
+                store.config.cloudSync.lastChangePageToken = nil
+                store.saveAndApply(.cloudSync)
+            }
+        }
+    }
+
+    private func startGoogleSignIn() {
+        authError = nil
+        Task {
+            do {
+                try await store.cloudSync.auth.signIn(clientID: clientIDDraft, clientSecret: clientSecretDraft)
+                store.saveAndApply(.cloudSync)
+            } catch {
+                authError = error.localizedDescription
+            }
         }
     }
 
@@ -302,63 +440,15 @@ struct CloudSyncView: View {
         store.saveAndApply(.cloudSync)
     }
 
-    private func friendlyFolderName(_ path: String, defaultLabel: String) -> String {
-        if path.isEmpty { return "Not chosen yet" }
+    private func friendlyICloudName(_ path: String) -> String {
         if path.contains("com~apple~CloudDocs") {
             let last = URL(fileURLWithPath: path).lastPathComponent
             return last == "com~apple~CloudDocs" ? "iCloud Drive" : "iCloud Drive / \(last)"
         }
-        if path.contains("GoogleDrive-") {
-            return "Google Drive / \(URL(fileURLWithPath: path).lastPathComponent)"
-        }
-        return URL(fileURLWithPath: path).lastPathComponent.isEmpty ? defaultLabel : URL(fileURLWithPath: path).lastPathComponent
+        return URL(fileURLWithPath: path).lastPathComponent
     }
 
-    private func folderRow(
-        label: String,
-        friendlyName: String,
-        path: String,
-        exists: Bool,
-        onChoose: @escaping () -> Void,
-        onDetect: @escaping () -> Void
-    ) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(label)
-                        .font(.subheadline.weight(.medium))
-                    if !path.isEmpty && !exists {
-                        Text("Folder missing")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(OrbitTheme.statusAmber)
-                    }
-                }
-                Text(path.isEmpty ? "Not chosen yet" : friendlyName)
-                    .font(.caption)
-                    .foregroundStyle(path.isEmpty || !exists ? OrbitTheme.statusAmber : .secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(path.isEmpty ? "No folder chosen" : path)
-            }
-            Spacer()
-            if !path.isEmpty && exists {
-                Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-                } label: {
-                    Image(systemName: "folder")
-                }
-                .controlSize(.small)
-                .help("Reveal in Finder")
-                .accessibilityLabel("Reveal \(label) in Finder")
-            }
-            Button("Auto-Detect", action: onDetect)
-                .controlSize(.small)
-            Button("Choose…", action: onChoose)
-                .controlSize(.small)
-        }
-    }
-
-    private func pickFolder(completion: @escaping (String) -> Void) {
+    private func pickLocalFolder(completion: @escaping (String) -> Void) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -366,5 +456,100 @@ struct CloudSyncView: View {
         if panel.runModal() == .OK, let url = panel.url {
             completion(url.path)
         }
+    }
+}
+
+private struct GoogleDriveFolderPickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let auth: GoogleDriveAuth
+    let onSelect: (RemoteDriveFolder) -> Void
+
+    @State private var folders: [RemoteDriveFolder] = []
+    @State private var stack: [RemoteDriveFolder] = [RemoteDriveFolder(id: "root", name: "My Drive")]
+    @State private var isLoading = true
+    @State private var errorMessage: String?
+
+    private var currentFolder: RemoteDriveFolder {
+        stack.last ?? RemoteDriveFolder(id: "root", name: "My Drive")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                if stack.count > 1 {
+                    Button {
+                        stack.removeLast()
+                        Task { await loadFolders() }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    .buttonStyle(.borderless)
+                }
+                Text(currentFolder.name)
+                    .font(.headline)
+                Spacer()
+                Button("Cancel") { dismiss() }
+            }
+
+            if isLoading {
+                ProgressView("Loading folders…")
+                    .frame(maxWidth: .infinity, minHeight: 200)
+            } else if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(OrbitTheme.alertCoral)
+                    .frame(maxWidth: .infinity, minHeight: 200)
+            } else if folders.isEmpty {
+                Text("No subfolders inside \(currentFolder.name).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 200)
+            } else {
+                List(folders) { folder in
+                    HStack {
+                        Image(systemName: "folder")
+                            .foregroundStyle(OrbitTheme.syncBlue)
+                        Text(folder.name)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        stack.append(folder)
+                        Task { await loadFolders() }
+                    }
+                }
+                .frame(minHeight: 220)
+            }
+
+            HStack {
+                Spacer()
+                Button("Use \"\(currentFolder.name)\"") {
+                    onSelect(currentFolder)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(OrbitTheme.syncBlue)
+            }
+        }
+        .padding(18)
+        .frame(width: 420, height: 360)
+        .task {
+            await loadFolders()
+        }
+    }
+
+    private func loadFolders() async {
+        isLoading = true
+        errorMessage = nil
+        do {
+            let token = try await auth.validAccessToken()
+            folders = try await GoogleDriveClient.listFolders(parentID: currentFolder.id, accessToken: token)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoading = false
     }
 }

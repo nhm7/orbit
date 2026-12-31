@@ -31,7 +31,9 @@ targets.append(
             .linkedFramework("IOKit"),
             .linkedFramework("CoreServices"),
             .linkedFramework("UserNotifications"),
-            .linkedFramework("ServiceManagement")
+            .linkedFramework("ServiceManagement"),
+            .linkedFramework("Security"),
+            .linkedFramework("Network")
         ]
     )
 )

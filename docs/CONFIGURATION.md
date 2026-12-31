@@ -1,73 +1,73 @@
 # Configuration Guide
 
-Orbit stores all preferences in a single atomic JSON file:
+Orbit stores settings in a single local JSON file:
 
 ```text
 ~/Library/Application Support/Orbit/config.json
 ```
 
-Logs are written to a rolling file (1 MB cap):
+Google Drive OAuth credentials and tokens are stored in **macOS Keychain** under service `dev.nhm7.orbit.gdrive` — never in `config.json`.
+
+Logs are written to a rolling file (1 MB cap, rotates to `orbit.log.1`):
 
 ```text
 ~/Library/Logs/Orbit/orbit.log
 ```
 
-## Per-Tool UI Controls
+## Cloud Sync (Google Drive API v3 ↔ iCloud Drive)
 
-Every tool independently supports:
-- **Enabled / Disabled** switch
-- **Show in Menu Bar** pin toggle (`Cloud Sync` and `Keep Awake` are pinned by default; `Upgrades` and `Cleaner` stay quiet inside the main window)
-- **Basic / Advanced** mode switch to keep everyday screens clean while exposing full controls for power users
+Orbit connects **directly to Google Drive's REST API v3** — no Google Drive Desktop app is required.
 
-## Cloud Sync
+### Setting up Google Drive sign-in
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a project.
+2. Enable the **Google Drive API**.
+3. Go to **APIs & Services → Credentials → Create Credentials → OAuth client ID** and choose **Desktop app**.
+4. Copy the **Client ID** (and optional **Client Secret**) into Orbit → **Cloud Sync**, then click **Sign in with Google**.
+
+Orbit uses an ephemeral `127.0.0.1` loopback callback with OAuth 2.0 + PKCE, shuts the listener down immediately after sign-in, and polls Google's lightweight Changes API (`startPageToken` + `/drive/v3/changes`) on your chosen interval.
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
-| `googleDrivePath` | Auto-detected | Usually `~/Library/CloudStorage/GoogleDrive-*/My Drive` |
+| `googleDriveFolderID` | `root` | Remote Drive folder ID (`My Drive` by default) |
 | `iCloudDrivePath` | Auto-detected | `~/Library/Mobile Documents/com~apple~CloudDocs` |
-| `direction` | `bidirectional` | `bidirectional`, `googleToICloud`, or `iCloudToGoogle` |
-| `sweepIntervalMinutes` | `30` | Periodic background safety sweep |
-| `debounceSeconds` | `8` | Coalesces rapid `FSEvents` bursts |
-| `dryRun` | `false` | Logs planned sync actions without writing files |
-| `moveConflictsAside` | `true` | Keeps conflict copies when both sides changed recently |
-| `propagateDeletions` | `false` | Moves deleted items to Trash in one-way sync modes only |
-| `excludePatterns` | `.DS_Store`, `*.tmp`, `*.gdoc`, ... | Exact names or case-insensitive `*.ext` suffix patterns |
+| `direction` | `bidirectional` | `Both ways`, `Google Drive → iCloud Drive`, or `iCloud Drive → Google Drive` |
+| `moveConflictsAside` | `true` | Saves both copies when a file changes on both drives within 2 minutes |
+| `propagateDeletions` | `false` | Moves deleted items to Trash on the destination side (one-way modes only) |
+| `sweepIntervalMinutes` | `30` | How often to check Google Drive's Changes API |
+| `debounceSeconds` | `8` | Wait time after saving a local file before uploading |
+| `dryRun` | `false` | Test mode — reports actions without modifying files |
+| `excludePatterns` | `.DS_Store`, `*.tmp`, `*.gdoc`, ... | Exact names or case-insensitive `*.ext` endings |
 
-## Keep Awake & Mac mini 24×7 Mode
+## Keep Awake
 
-| Preset | System Sleep | Display Sleep | Best For |
-| :--- | :--- | :--- | :--- |
-| `Normal` | Default | Default | Regular desktop/laptop behavior |
-| `Display Awake` | Prevented | Prevented | Presentations, monitoring, downloads |
-| `24×7 Server` | Prevented | Allowed | Mac mini running Google Drive / background services 24×7 |
-| `Custom` | Configurable | Configurable | Fine-grained control |
+| Mode | What stays awake | Best For |
+| :--- | :--- | :--- |
+| `Mac Only` | Mac stays awake; screen sleeps normally | Mac mini / background jobs |
+| `Mac & Screen` | Both Mac and screen stay awake | Presentations, dashboards |
+| `Custom` | Choose individually | Fine-grained control |
 
-In **Advanced** mode, Orbit inspects `pmset -g` and provides the recommended Mac mini server command:
+Under **Keep Mac awake even when Orbit is closed**, Orbit can inspect and apply plugged-in `pmset -c` power settings (never sleep, screen sleep 10 min, wake over network, restart after power cut).
 
-```bash
-sudo pmset -c sleep 0 disksleep 0 womp 1 autorestart 1 displaysleep 10
-```
+## Upgrades
 
-## Upgrades (Security Cooldown)
+Only tools detected on this Mac are shown.
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
-| `cooldownHours` | `24` | Only installs releases published older than this many hours |
-| `checkIntervalHours` | `12` | Background check interval |
-| `autoUpgradeEnabled` | `false` | Automatically apply eligible upgrades in background |
-| `onlyOnACPower` | `true` | Defer scheduled checks/upgrades on battery |
-| `macOSReminderDays` | `5` | Days before notifying about a forgotten macOS update |
-| `autoInitiateMacOSUpdate` | `false` | Automatically run `softwareupdate --download --recommended` after reminder threshold |
+| `cooldownHours` | `24` | Waits this long after a release is published before installing (`0` = no wait) |
+| `checkIntervalHours` | `12` | Background check frequency |
+| `autoUpgradeEnabled` | `false` | Automatically install ready updates |
+| `onlyOnACPower` | `true` | Defer scheduled checks on battery |
+| `macOSReminderDays` | `5` | Days before notifying about a waiting macOS update |
+| `autoInitiateMacOSUpdate` | `false` | Auto-download waiting macOS updates after reminder threshold |
 
-Supported sources: Homebrew formulae, Homebrew casks, Claude Code CLI (`@anthropic-ai/claude-code`), global npm packages, `uv` tools, and macOS Software Updates.
+## Cleaner
 
-## Cleaner (Unused Caches Only)
+Only tools detected on this Mac (or with existing cache folders) are shown.
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
-| `minUnusedDays` | `14` | Only files untouched longer than this threshold are eligible |
-| `intervalHours` | `168` (weekly) | Background sweep cadence |
-| `onlyOnACPower` | `true` | Skip scheduled cleanup on battery |
-| `moveToTrash` | `false` | Send removed cache files to Trash instead of deleting directly |
-
-Default enabled targets: `uv`, `npm`, `Homebrew Downloads`, and `Claude Code Temp & Debug` (`~/.claude/debug` and `~/.claude/shell-snapshots` — never credentials or settings). Optional targets: `pip`, `pnpm`, `cargo`, and `Xcode DerivedData`. Any target whose owning process is currently running is skipped automatically.
+| `moveToTrash` | `true` | Moves removed files to Trash so they can be recovered |
+| `minUnusedDays` | `14` | Only cleans files older than this threshold |
+| `intervalHours` | `168` (weekly) | Automatic cleanup schedule |
+| `onlyOnACPower` | `true` | Defer scheduled cleanup on battery |

@@ -80,20 +80,6 @@ struct ToolHeaderView: View {
 
                 Spacer(minLength: 12)
 
-                Picker("Mode", selection: Binding(
-                    get: { store.configMode(for: tool) },
-                    set: { store.setConfigMode($0, for: tool) }
-                )) {
-                    ForEach(ConfigMode.allCases) { mode in
-                        Text(mode.label).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .help("Switch between Basic everyday controls and Advanced settings")
-                .accessibilityLabel("\(tool.title) detail level")
-
                 Toggle(store.isEnabled(tool) ? "On" : "Off", isOn: Binding(
                     get: { store.isEnabled(tool) },
                     set: { store.setEnabled($0, for: tool) }
@@ -140,20 +126,20 @@ struct MenuBarPinToggle: View {
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Label("Show in Orbit Menu", systemImage: "menubar.rectangle")
+                Label("Show in Orbit menu bar icon", systemImage: "menubar.rectangle")
                     .font(.subheadline.weight(.medium))
-                Text("Shows a quick toggle inside Orbit's menu bar popover. Hiding it doesn't turn the tool off.")
+                Text("Adds a quick switch when you click Orbit in the menu bar. Hiding it keeps the tool working.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 12)
-            Toggle("Show in Orbit Menu", isOn: Binding(
+            Toggle("Show in Orbit menu bar icon", isOn: Binding(
                 get: { store.isShownInMenuBar(tool) },
                 set: { store.setShowInMenuBar($0, for: tool) }
             ))
             .toggleStyle(.switch)
             .labelsHidden()
-            .accessibilityLabel("Show \(tool.title) in Orbit Menu")
+            .accessibilityLabel("Show \(tool.title) in Orbit menu bar icon")
         }
     }
 }
