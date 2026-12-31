@@ -27,7 +27,7 @@ struct CloudSyncView: View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .cloudSync,
-                explanation: "Connects directly to Google Drive using Google's API — no Google Drive Desktop app needed. Keeps a Google Drive folder matching your iCloud Drive folder."
+                explanation: "Copies files between a Google Drive folder and an iCloud Drive folder. Review the direction and folders before syncing."
             )
 
             if store.config.cloudSync.dryRun {
@@ -59,7 +59,7 @@ struct CloudSyncView: View {
                                     .font(.caption)
                                     .foregroundStyle(OrbitTheme.statusGreen)
                             } else {
-                                Text("Sign in with your Google account to sync directly via the Drive API.")
+                                Text("Google sign-in gives Orbit access to your entire Google Drive, not just the selected folder.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -232,26 +232,17 @@ struct CloudSyncView: View {
                             set: { store.config.cloudSync.moveConflictsAside = $0; store.saveAndApply(.cloudSync) }
                         )) {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("Save both versions if a file changes on both drives")
+                                Text("Keep a copy of some conflicting files")
                                     .font(.subheadline)
-                                Text("Prevents accidental overwrites when the same file is edited on both sides within 2 minutes.")
+                                Text("Keeps a copy when versions differ in size and their modification times are within 2 minutes. Other changes may overwrite a file; keep a separate backup.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                         }
                     } else {
-                        Toggle(isOn: Binding(
-                            get: { store.config.cloudSync.propagateDeletions },
-                            set: { store.config.cloudSync.propagateDeletions = $0; store.saveAndApply(.cloudSync) }
-                        )) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("Also delete removed files")
-                                    .font(.subheadline)
-                                Text("Moves files to Trash on the destination side when they aren't on the source side.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+                        Text("Files that exist only in the destination are left in place. Deletions are not synced.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
 
                     Divider()

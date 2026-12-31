@@ -21,6 +21,11 @@ public enum SyncRules {
         return false
     }
 
+    /// Drive names must be a single safe local path component.
+    public static func isSafePathComponent(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
+    }
+
     /// Returns true if a filename looks like an Orbit conflict backup copy.
     public static func isConflictCopy(name: String) -> Bool {
         name.contains(" (conflict ")

@@ -173,9 +173,9 @@ struct SettingsView: View {
             OrbitCard {
                 VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Orbit Menu Bar Popover")
+                        Text("Menu Bar")
                             .font(.headline)
-                        Text("Choose which tools get a quick switch when you click Orbit in the menu bar. Hiding a tool keeps it working.")
+                        Text("Choose which tools appear in the Orbit menu. Hiding a tool does not turn it off.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

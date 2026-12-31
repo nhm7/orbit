@@ -15,11 +15,6 @@ struct MenuBarView: View {
                         .font(.headline)
                 }
                 Spacer()
-                if !store.pinnedMenuBarTools.isEmpty {
-                    Text("\(store.pinnedMenuBarTools.count) shown")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
             .padding(.horizontal, 4)
 
@@ -27,7 +22,7 @@ struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("No tools selected for quick access")
                         .font(.subheadline.weight(.medium))
-                    Text("Pick the tools you want right here inside Orbit's menu bar popover.")
+                    Text("Choose which tools appear in this menu.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button("Choose Tools…") {

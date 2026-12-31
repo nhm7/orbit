@@ -41,12 +41,7 @@ struct OrbitApp: App {
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: true))
         .commands {
-            CommandGroup(replacing: .appSettings) {
-                Button("Settings…") {
-                    store.selectedSidebarItem = .settings
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
+            OrbitCommands(store: store)
         }
 
         MenuBarExtra {
@@ -57,5 +52,22 @@ struct OrbitApp: App {
                 .accessibilityLabel(store.hasAnyActiveTool ? "Orbit — Tools active" : "Orbit")
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+
+private struct OrbitCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+    @ObservedObject var store: OrbitStore
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button("Settings…") {
+                store.selectedSidebarItem = .settings
+                openWindow(id: "main")
+                NSApp.activate()
+            }
+            .keyboardShortcut(",", modifiers: .command)
+        }
     }
 }

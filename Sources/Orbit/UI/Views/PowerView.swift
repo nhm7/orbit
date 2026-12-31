@@ -138,7 +138,7 @@ struct PowerView: View {
                             .tint(OrbitTheme.powerOrange)
                             .disabled(store.power.isApplyingSystemProfile)
 
-                            Button("Reset to Normal…") {
+                            Button("Set Suggested Defaults…") {
                                 showRestoreConfirm = true
                             }
                             .disabled(store.power.isApplyingSystemProfile)
@@ -199,16 +199,16 @@ struct PowerView: View {
             Text("When plugged in, your Mac will:\n• Never go to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut")
         }
         .confirmationDialog(
-            "Reset Power Settings to Normal?",
+            "Set Suggested Power Defaults?",
             isPresented: $showRestoreConfirm,
             titleVisibility: .visible
         ) {
-            Button("Reset (Requires Password)") {
+            Button("Apply (Requires Password)") {
                 Task { await store.power.applySystemProfile(alwaysOn: false) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("When plugged in, your Mac will sleep after 10 minutes, and wake-over-network and auto-restart will be turned off.")
+            Text("This sets sleep to 10 minutes and turns off wake over network and automatic restart when plugged in. It does not restore your previous settings.")
         }
     }
 

@@ -13,7 +13,7 @@ struct OverviewView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Overview")
                         .font(.largeTitle.weight(.bold))
-                    Text("Small tools that run quietly around your Mac. Click any card to configure it.")
+                    Text("Choose a tool to see its settings and actions.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -62,7 +62,6 @@ struct OverviewView: View {
 private struct OverviewToolCard: View {
     @EnvironmentObject private var store: OrbitStore
     let tool: ToolID
-    @State private var isHovered = false
 
     var body: some View {
         OrbitCard {
@@ -93,18 +92,6 @@ private struct OverviewToolCard: View {
                 HStack {
                     StatusPill(health: store.health(for: tool))
                     Spacer()
-                    Button {
-                        store.setShowInMenuBar(!store.isShownInMenuBar(tool), for: tool)
-                    } label: {
-                        Image(systemName: store.isShownInMenuBar(tool) ? "menubar.rectangle" : "menubar.arrow.up.rectangle")
-                            .font(.caption)
-                            .foregroundStyle(store.isShownInMenuBar(tool) ? tool.accentColor : .secondary)
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.borderless)
-                    .help(store.isShownInMenuBar(tool) ? "Hide from Orbit Menu" : "Show in Orbit Menu")
-                    .accessibilityLabel(store.isShownInMenuBar(tool) ? "Hide \(tool.title) from Orbit Menu" : "Show \(tool.title) in Orbit Menu")
-
                     Button("Open") {
                         store.selectedSidebarItem = .tool(tool)
                     }
@@ -112,11 +99,5 @@ private struct OverviewToolCard: View {
                 }
             }
         }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            store.selectedSidebarItem = .tool(tool)
-        }
-        .onHover { isHovered = $0 }
-        .brightness(isHovered ? 0.015 : 0)
     }
 }

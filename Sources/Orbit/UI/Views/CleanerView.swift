@@ -17,7 +17,7 @@ struct CleanerView: View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .cleaner,
-                explanation: "Frees space by removing old, unused temporary files from tools on this Mac. Running apps and account sign-ins are never touched."
+                explanation: "Finds old cache files from supported tools. Orbit skips tools it detects as running. Turning Cleaner on also schedules automatic cleanup."
             )
 
             OrbitCard {
@@ -112,7 +112,7 @@ struct CleanerView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Only clean files older than")
                                     .font(.subheadline.weight(.medium))
-                                Text("Newer files are always left alone")
+                                Text("Based on the last access or modification date")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -132,7 +132,7 @@ struct CleanerView: View {
                         }
 
                         HStack {
-                            Text("Clean automatically")
+                            Text("Automatic cleanup interval")
                                 .font(.subheadline.weight(.medium))
                             Spacer()
                             Picker("Interval", selection: Binding(
@@ -182,7 +182,7 @@ struct CleanerView: View {
                 ? ByteCountFormatter.string(fromByteCount: store.cleaner.totalReclaimableBytes, countStyle: .file)
                 : "old unused files"
             let action = store.config.cleaner.moveToTrash ? "moved to Trash" : "permanently deleted"
-            Text("\(sizeText) from \(enabledDetectedCount) selected item\(enabledDetectedCount == 1 ? "" : "s") (older than \(store.config.cleaner.minUnusedDays) days) will be \(action). Running apps are skipped.")
+            Text("\(sizeText) from \(enabledDetectedCount) selected item\(enabledDetectedCount == 1 ? "" : "s") (older than \(store.config.cleaner.minUnusedDays) days) will be \(action). Detected running apps are skipped.")
         }
     }
 

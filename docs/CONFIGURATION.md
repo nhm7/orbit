@@ -31,8 +31,8 @@ Orbit uses an ephemeral `127.0.0.1` loopback callback with OAuth 2.0 + PKCE, shu
 | `googleDriveFolderID` | `root` | Remote Drive folder ID (`My Drive` by default) |
 | `iCloudDrivePath` | Auto-detected | `~/Library/Mobile Documents/com~apple~CloudDocs` |
 | `direction` | `bidirectional` | `Both ways`, `Google Drive → iCloud Drive`, or `iCloud Drive → Google Drive` |
-| `moveConflictsAside` | `true` | Saves both copies when a file changes on both drives within 2 minutes |
-| `propagateDeletions` | `false` | Moves deleted items to Trash on the destination side (one-way modes only) |
+| `moveConflictsAside` | `true` | Keeps a copy when versions differ in size and modification times are within 2 minutes; this is not a backup |
+| `propagateDeletions` | `false` | Retained for compatibility with older settings; ignored. Deletions are not synced. |
 | `sweepIntervalMinutes` | `30` | How often to check Google Drive's Changes API |
 | `debounceSeconds` | `8` | Wait time after saving a local file before uploading |
 | `dryRun` | `false` | Test mode — reports actions without modifying files |
@@ -46,7 +46,7 @@ Orbit uses an ephemeral `127.0.0.1` loopback callback with OAuth 2.0 + PKCE, shu
 | `Mac & Screen` | Both Mac and screen stay awake | Presentations, dashboards |
 | `Custom` | Choose individually | Fine-grained control |
 
-Under **Keep Mac awake even when Orbit is closed**, Orbit can inspect and apply plugged-in `pmset -c` power settings (never sleep, screen sleep 10 min, wake over network, restart after power cut).
+Under **Keep Mac awake even when Orbit is closed**, Orbit can inspect and apply plugged-in `pmset -c` power settings (never sleep, screen sleep 10 min, wake over network, restart after power cut). The suggested defaults set fixed values; they do not restore the settings previously in use.
 
 ## Upgrades
 
@@ -63,7 +63,7 @@ Only tools detected on this Mac are shown.
 
 ## Cleaner
 
-Only tools detected on this Mac (or with existing cache folders) are shown.
+Only tools detected on this Mac (or with existing cache folders) are shown. Turning Cleaner on schedules automatic cleanup using these settings. Manual scans and cleanup also work while it is off.
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |

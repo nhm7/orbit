@@ -15,6 +15,13 @@ final class SyncRulesTests: XCTestCase {
         XCTAssertFalse(SyncRules.shouldExclude(name: "report.pdf", patterns: ["*.gdoc", "*.tmp"]))
     }
 
+    func testDriveNamesCannotEscapeTheirFolder() {
+        for name in ["", ".", "..", "../outside", "a/b", "a\0b"] {
+            XCTAssertFalse(SyncRules.isSafePathComponent(name))
+        }
+        XCTAssertTrue(SyncRules.isSafePathComponent("Quarterly report.pdf"))
+    }
+
     func testConflictCopyURLPreservesExtensionAndTimestamp() {
         let date = Date(timeIntervalSince1970: 1_700_000_000) // 2023-11-14 22:13:20 UTC
         let original = URL(fileURLWithPath: "/tmp/Documents/Report.pdf")

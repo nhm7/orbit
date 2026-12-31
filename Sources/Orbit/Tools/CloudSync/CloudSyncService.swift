@@ -230,12 +230,11 @@ final class CloudSyncService: ObservableObject {
             let token = try await auth.validAccessToken()
             if let pageToken = activeConfig.lastChangePageToken, !pageToken.isEmpty {
                 let result = try await GoogleDriveClient.checkForChanges(since: pageToken, accessToken: token)
-                if result.newPageToken != pageToken {
-                    activeConfig.lastChangePageToken = result.newPageToken
-                    onChangePageTokenUpdate?(result.newPageToken)
-                }
                 if result.hasChanges {
                     await syncNow(overrideConfig: activeConfig)
+                } else if result.newPageToken != pageToken {
+                    activeConfig.lastChangePageToken = result.newPageToken
+                    onChangePageTokenUpdate?(result.newPageToken)
                 }
             } else {
                 await syncNow(overrideConfig: activeConfig)
@@ -277,9 +276,12 @@ final class CloudSyncService: ObservableObject {
             return
         }
 
+        // Capture the cursor before scanning so changes made during a sync are checked next time.
+        let startingPageToken = try? await GoogleDriveClient.getStartPageToken(accessToken: token)
         let summary = await Self.performAPISync(config: cfg, accessToken: token)
 
-        if let newPageToken = try? await GoogleDriveClient.getStartPageToken(accessToken: token) {
+        if !cfg.dryRun, summary.abortedMessage == nil, summary.errors == 0,
+           let newPageToken = startingPageToken {
             activeConfig.lastChangePageToken = newPageToken
             onChangePageTokenUpdate?(newPageToken)
         }
@@ -368,7 +370,7 @@ final class CloudSyncService: ObservableObject {
 
         let localScan = scanLocalDirectory(root: localRoot, excludes: config.excludePatterns)
         if localScan.hadError {
-            summary.abortedMessage = "Skipped sync because the iCloud Drive folder couldn't be read."
+            summary.abortedMessage = "Couldn't read all files in the iCloud Drive folder. Make them available on this Mac and try again."
             return summary
         }
 
@@ -400,20 +402,7 @@ final class CloudSyncService: ObservableObject {
             switch (remote, local) {
             case let (r?, nil):
                 if config.direction == .iCloudToGoogle {
-                    if config.propagateDeletions && !SyncRules.isConflictCopy(name: r.name) {
-                        if config.dryRun {
-                            summary.deletedCount += 1
-                        } else {
-                            do {
-                                try await GoogleDriveClient.trashFile(id: r.id, accessToken: accessToken)
-                                summary.deletedCount += 1
-                            } catch {
-                                summary.errors += 1
-                            }
-                        }
-                    } else {
-                        summary.skippedCount += 1
-                    }
+                    summary.skippedCount += 1
                     continue
                 }
                 let dest = localRoot.appendingPathComponent(key)
@@ -430,20 +419,7 @@ final class CloudSyncService: ObservableObject {
 
             case let (nil, l?):
                 if config.direction == .googleToICloud {
-                    if config.propagateDeletions && !SyncRules.isConflictCopy(name: l.url.lastPathComponent) {
-                        if config.dryRun {
-                            summary.deletedCount += 1
-                        } else {
-                            do {
-                                try fm.trashItem(at: l.url, resultingItemURL: nil)
-                                summary.deletedCount += 1
-                            } catch {
-                                summary.errors += 1
-                            }
-                        }
-                    } else {
-                        summary.skippedCount += 1
-                    }
+                    summary.skippedCount += 1
                     continue
                 }
                 if config.dryRun {
@@ -515,7 +491,10 @@ final class CloudSyncService: ObservableObject {
 
                 if remoteWins {
                     do {
-                        try await GoogleDriveClient.downloadFile(id: r.id, to: l.url, modifiedTime: r.modifiedTime, accessToken: accessToken)
+                        try await GoogleDriveClient.downloadFile(
+                            id: r.id, to: l.url, modifiedTime: r.modifiedTime, accessToken: accessToken,
+                            expectedLocalDate: l.modificationDate, expectedLocalSize: l.size
+                        )
                         summary.copiedToICloud += 1
                     } catch {
                         summary.errors += 1
@@ -594,6 +573,8 @@ final class CloudSyncService: ObservableObject {
             if values.isUbiquitousItem == true,
                let status = values.ubiquitousItemDownloadingStatus,
                status == .notDownloaded {
+                // A cloud-only file is not a deletion. Abort rather than overwrite it.
+                hadError = true
                 continue
             }
 

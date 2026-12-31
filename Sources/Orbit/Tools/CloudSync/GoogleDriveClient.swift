@@ -1,4 +1,5 @@
 import Foundation
+import OrbitCore
 
 struct RemoteDriveFolder: Identifiable, Equatable, Sendable {
     let id: String
@@ -18,6 +19,9 @@ struct RemoteDriveFile: Equatable, Sendable {
 enum GoogleDriveAPIError: LocalizedError {
     case httpError(Int, String)
     case invalidResponse
+    case unsafeName
+    case duplicateName
+    case localFileChanged
 
     var errorDescription: String? {
         switch self {
@@ -25,6 +29,12 @@ enum GoogleDriveAPIError: LocalizedError {
             return "Google Drive API error (\(code)): \(message)"
         case .invalidResponse:
             return "Received an unexpected response from Google Drive."
+        case .unsafeName:
+            return "A Google Drive item has a name that cannot be safely used on this Mac."
+        case .duplicateName:
+            return "Google Drive contains items with the same name in one folder. Rename them before syncing."
+        case .localFileChanged:
+            return "A local file changed during sync. It was left in place; try syncing again."
         }
     }
 }
@@ -78,6 +88,7 @@ enum GoogleDriveClient {
     ) async throws -> (files: [String: RemoteDriveFile], folderIDs: [String: String]) {
         var filesMap: [String: RemoteDriveFile] = [:]
         var folderIDs: [String: String] = ["": rootFolderID]
+        var seenPaths = Set<String>()
 
         let isoFrac = ISO8601DateFormatter()
         isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -115,7 +126,9 @@ enum GoogleDriveClient {
 
                     if shouldExclude(name) { continue }
 
+                    guard SyncRules.isSafePathComponent(name) else { throw GoogleDriveAPIError.unsafeName }
                     let relativePath = current.prefix.isEmpty ? name : "\(current.prefix)/\(name)"
+                    guard seenPaths.insert(relativePath.precomposedStringWithCanonicalMapping.lowercased()).inserted else { throw GoogleDriveAPIError.duplicateName }
 
                     if mimeType == folderMimeType {
                         folderIDs[relativePath] = id
@@ -180,7 +193,10 @@ enum GoogleDriveClient {
 
     // MARK: - File Operations
 
-    static func downloadFile(id: String, to destination: URL, modifiedTime: Date, accessToken: String) async throws {
+    static func downloadFile(
+        id: String, to destination: URL, modifiedTime: Date, accessToken: String,
+        expectedLocalDate: Date? = nil, expectedLocalSize: Int64? = nil
+    ) async throws {
         var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files/\(id)")!
         comps.queryItems = [URLQueryItem(name: "alt", value: "media")]
         let (data, _) = try await authorizedRequest(url: comps.url!, accessToken: accessToken)
@@ -191,6 +207,15 @@ enum GoogleDriveClient {
         let tmp = dir.appendingPathComponent(".\(UUID().uuidString).orbit-tmp")
         defer { try? fm.removeItem(at: tmp) }
         try data.write(to: tmp, options: [.atomic])
+        let values = try? destination.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey])
+        if let expectedLocalDate, let expectedLocalSize {
+            guard values?.isRegularFile == true, values?.contentModificationDate == expectedLocalDate,
+                  Int64(values?.fileSize ?? -1) == expectedLocalSize else {
+                throw GoogleDriveAPIError.localFileChanged
+            }
+        } else if fm.fileExists(atPath: destination.path) {
+            throw GoogleDriveAPIError.localFileChanged
+        }
         if fm.fileExists(atPath: destination.path) {
             _ = try fm.replaceItemAt(destination, withItemAt: tmp)
         } else {
