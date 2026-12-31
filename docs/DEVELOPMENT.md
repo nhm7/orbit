@@ -47,15 +47,12 @@ CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./Scripts/build
 
 ## CI/CD Pipelines
 
-- **`.github/workflows/ci.yml`** runs on every push and pull request to `main`:
-  - `validate` job (`ubuntu-latest`): executes `./Scripts/test_local.sh`
-  - `build-and-test-macos` job (`macos-15`): executes `swift test` and `swift build -c release`
-- **`.github/workflows/release.yml`** runs automatically on every push to `main` (ignoring `Casks/orbit.rb`) or manual `workflow_dispatch`:
-  - Auto-versions releases as `v0.1.<run_number>`
-  - Builds `Orbit.app` (`arm64`, macOS 26+), zips it, and computes SHA256
-  - Publishes a GitHub Release marked as latest with generated release notes
-  - Updates `Casks/orbit.rb` with the new version and SHA256 (`[skip ci]`)
+- **`.github/workflows/ci.yml`** (`CI & Release`) runs sequentially under a shared concurrency group (`orbit-<ref>`, `cancel-in-progress: true`) so older runs are cancelled and nothing races in parallel:
+  1. `validate` (`ubuntu-latest`): runs `./Scripts/test_local.sh`
+  2. `build-and-test-macos` (`macos-26`, needs `validate`): runs `swift test` and `swift build -c release`
+  3. `release` (`macos-26`, needs `validate` + `build-and-test-macos`, `main` pushes only): builds `Orbit.app` & `.dmg` (`arm64`, macOS 26+), publishes the GitHub Release, and updates `Casks/orbit.rb` (`[skip ci]`)
+- **`.github/workflows/release.yml`** (`Manual Release`) is a `workflow_dispatch` override that shares the `orbit-refs/heads/main` concurrency group so it never collides with automatic releases.
 
 ## Manual Release Override
 
-Trigger **Release** via GitHub Actions → `workflow_dispatch` with a custom version string (e.g. `1.0.0`).
+Trigger **Manual Release** via GitHub Actions → `workflow_dispatch` with a custom version string (e.g. `1.0.0`).
