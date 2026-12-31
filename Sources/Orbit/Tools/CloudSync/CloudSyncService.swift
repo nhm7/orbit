@@ -259,7 +259,7 @@ final class CloudSyncService: ObservableObject {
         if cfg.autoRelaunchGoogleDrive && !isGoogleDriveRunning() {
             let appURL = URL(fileURLWithPath: "/Applications/Google Drive.app")
             if FileManager.default.fileExists(atPath: appURL.path) {
-                NSWorkspace.shared.openApplication(at: appURL, configuration: .init())
+                _ = try? await NSWorkspace.shared.openApplication(at: appURL, configuration: .init())
                 OrbitLogger.shared.log(.info, category: "Cloud Sync", "Opened Google Drive before syncing")
                 if !gExists {
                     try? await Task.sleep(for: .seconds(4))
