@@ -311,7 +311,12 @@ final class CloudSyncService: ObservableObject {
         await task.value
     }
 
-    private func finishSync(summary: SyncSummary, cfg: CloudSyncConfig, preSyncToken: String?) {
+    private func finishSync(summary result: SyncSummary, cfg: CloudSyncConfig, preSyncToken: String?) {
+        var summary = result
+        // URLSession can report cancellation as an error other than CancellationError.
+        if Task.isCancelled {
+            summary.abortedMessage = "Sync cancelled."
+        }
         // Only persist the pre-sync token when a real (non-dry-run) sync completed cleanly for the same folder.
         if !cfg.dryRun,
            summary.abortedMessage == nil,
