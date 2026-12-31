@@ -1,5 +1,6 @@
 import Foundation
 import CoreServices
+import AppKit
 import OrbitCore
 
 enum SyncDirection: String, CaseIterable, Codable, Identifiable {
@@ -35,7 +36,46 @@ struct CloudSyncConfig: Codable, Equatable {
     var dryRun: Bool
     var moveConflictsAside: Bool
     var propagateDeletions: Bool
+    var autoRelaunchGoogleDrive: Bool = false
     var excludePatterns: [String]
+
+    init(
+        googleDrivePath: String,
+        iCloudDrivePath: String,
+        direction: SyncDirection,
+        sweepIntervalMinutes: Int,
+        debounceSeconds: Int,
+        dryRun: Bool,
+        moveConflictsAside: Bool,
+        propagateDeletions: Bool,
+        autoRelaunchGoogleDrive: Bool = false,
+        excludePatterns: [String]
+    ) {
+        self.googleDrivePath = googleDrivePath
+        self.iCloudDrivePath = iCloudDrivePath
+        self.direction = direction
+        self.sweepIntervalMinutes = sweepIntervalMinutes
+        self.debounceSeconds = debounceSeconds
+        self.dryRun = dryRun
+        self.moveConflictsAside = moveConflictsAside
+        self.propagateDeletions = propagateDeletions
+        self.autoRelaunchGoogleDrive = autoRelaunchGoogleDrive
+        self.excludePatterns = excludePatterns
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        googleDrivePath = try c.decode(String.self, forKey: .googleDrivePath)
+        iCloudDrivePath = try c.decode(String.self, forKey: .iCloudDrivePath)
+        direction = try c.decode(SyncDirection.self, forKey: .direction)
+        sweepIntervalMinutes = try c.decode(Int.self, forKey: .sweepIntervalMinutes)
+        debounceSeconds = try c.decode(Int.self, forKey: .debounceSeconds)
+        dryRun = try c.decode(Bool.self, forKey: .dryRun)
+        moveConflictsAside = try c.decode(Bool.self, forKey: .moveConflictsAside)
+        propagateDeletions = try c.decode(Bool.self, forKey: .propagateDeletions)
+        autoRelaunchGoogleDrive = try c.decodeIfPresent(Bool.self, forKey: .autoRelaunchGoogleDrive) ?? false
+        excludePatterns = try c.decode([String].self, forKey: .excludePatterns)
+    }
 
     static var `default`: CloudSyncConfig {
         CloudSyncConfig(
@@ -47,6 +87,7 @@ struct CloudSyncConfig: Codable, Equatable {
             dryRun: false,
             moveConflictsAside: true,
             propagateDeletions: false,
+            autoRelaunchGoogleDrive: false,
             excludePatterns: [
                 ".DS_Store",
                 "Icon\r",
@@ -169,6 +210,14 @@ final class CloudSyncService: ObservableObject {
     func syncNow(overrideConfig: CloudSyncConfig? = nil) async {
         let cfg = overrideConfig ?? activeConfig
         guard !isSyncing else { return }
+
+        if cfg.autoRelaunchGoogleDrive && !ProcessRunner.isProcessRunning(named: "Google Drive") {
+            let appURL = URL(fileURLWithPath: "/Applications/Google Drive.app")
+            if FileManager.default.fileExists(atPath: appURL.path) {
+                NSWorkspace.shared.openApplication(at: appURL, configuration: .init())
+                OrbitLogger.shared.log(.info, category: "CloudSync", "Auto-relaunched Google Drive")
+            }
+        }
 
         let fm = FileManager.default
         guard !cfg.googleDrivePath.isEmpty, fm.fileExists(atPath: cfg.googleDrivePath),

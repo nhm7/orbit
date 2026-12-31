@@ -35,17 +35,13 @@ struct PowerConfig: Codable, Equatable {
     var preventDisplaySleep: Bool
     var preventSystemSleep: Bool
     var durationMinutes: Int // 0 = indefinite (until turned off or quit)
-    var watchGoogleDriveApp: Bool
-    var autoRelaunchWatchedApps: Bool
 
     static var `default`: PowerConfig {
         PowerConfig(
             preset: .server24x7,
             preventDisplaySleep: false,
             preventSystemSleep: true,
-            durationMinutes: 0,
-            watchGoogleDriveApp: true,
-            autoRelaunchWatchedApps: false
+            durationMinutes: 0
         )
     }
 }
@@ -66,14 +62,12 @@ final class PowerManager: ObservableObject {
     @Published private(set) var isAsserting = false
     @Published private(set) var activeUntil: Date?
     @Published private(set) var pmsetSnapshot = PmsetSnapshot()
-    @Published private(set) var isGoogleDriveRunning = false
 
     private var displayAssertionID: IOPMAssertionID = 0
     private var systemAssertionID: IOPMAssertionID = 0
     private var hasDisplayAssertion = false
     private var hasSystemAssertion = false
     private var expirationTimer: Timer?
-    private let watchdogScheduler = EnergyScheduler()
 
     func apply(enabled: Bool, config: PowerConfig) {
         releaseAssertions()
@@ -148,7 +142,6 @@ final class PowerManager: ObservableObject {
             health = .warning("No active assertion selected")
         }
 
-        configureWatchdog(enabled: enabled && config.watchGoogleDriveApp, autoRelaunch: config.autoRelaunchWatchedApps)
         Task { await refreshSystemPowerSnapshot() }
     }
 
@@ -156,7 +149,6 @@ final class PowerManager: ObservableObject {
         expirationTimer?.invalidate()
         expirationTimer = nil
         activeUntil = nil
-        watchdogScheduler.cancel(identifier: "power.watchdog")
 
         if hasDisplayAssertion {
             IOPMAssertionRelease(displayAssertionID)
@@ -181,7 +173,6 @@ final class PowerManager: ObservableObject {
             autoRestartOnPowerLoss: parsed.autoRestartOnPowerLoss,
             rawOutput: result.stdout
         )
-        isGoogleDriveRunning = ProcessRunner.isProcessRunning(named: "Google Drive")
     }
 
     /// Generates the exact pmset command for Mac mini 24×7 headless/server reliability.
@@ -201,24 +192,5 @@ final class PowerManager: ObservableObject {
             OrbitLogger.shared.log(.warning, category: "Power", "pmset command cancelled or failed: \(result.stderr)")
         }
         return result.succeeded
-    }
-
-    private func configureWatchdog(enabled: Bool, autoRelaunch: Bool) {
-        guard enabled else { return }
-        watchdogScheduler.schedule(identifier: "power.watchdog", interval: 300, toleranceRatio: 0.25, qos: .background) { [weak self] in
-            let running = ProcessRunner.isProcessRunning(named: "Google Drive")
-            await MainActor.run {
-                self?.isGoogleDriveRunning = running
-            }
-            if !running && autoRelaunch {
-                let appURL = URL(fileURLWithPath: "/Applications/Google Drive.app")
-                if FileManager.default.fileExists(atPath: appURL.path) {
-                    _ = await MainActor.run {
-                        NSWorkspace.shared.openApplication(at: appURL, configuration: .init())
-                    }
-                    OrbitLogger.shared.log(.info, category: "Power", "Auto-relaunched Google Drive")
-                }
-            }
-        }
     }
 }

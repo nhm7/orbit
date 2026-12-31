@@ -132,6 +132,11 @@ struct CloudSyncView: View {
                             set: { store.config.cloudSync.propagateDeletions = $0; store.saveAndApply(.cloudSync) }
                         ))
 
+                        Toggle("Reopen Google Drive if it stops running", isOn: Binding(
+                            get: { store.config.cloudSync.autoRelaunchGoogleDrive },
+                            set: { store.config.cloudSync.autoRelaunchGoogleDrive = $0; store.saveAndApply(.cloudSync) }
+                        ))
+
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Exclude patterns (comma-separated)")
                                 .font(.caption.weight(.medium))

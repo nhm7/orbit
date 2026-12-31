@@ -81,26 +81,6 @@ struct PowerView: View {
                 }
             }
 
-            OrbitCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Background App Watchdog")
-                            .font(.headline)
-                        Spacer()
-                        StatusPill(health: store.power.isGoogleDriveRunning ? .active : .idle)
-                    }
-                    Toggle("Monitor Google Drive process status", isOn: Binding(
-                        get: { store.config.power.watchGoogleDriveApp },
-                        set: { store.config.power.watchGoogleDriveApp = $0; store.saveAndApply(.power) }
-                    ))
-                    Toggle("Auto-relaunch Google Drive if it stops", isOn: Binding(
-                        get: { store.config.power.autoRelaunchWatchedApps },
-                        set: { store.config.power.autoRelaunchWatchedApps = $0; store.saveAndApply(.power) }
-                    ))
-                    .disabled(!store.config.power.watchGoogleDriveApp)
-                }
-            }
-
             if isAdvanced {
                 OrbitCard {
                     VStack(alignment: .leading, spacing: 12) {
