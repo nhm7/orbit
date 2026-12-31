@@ -104,7 +104,7 @@ final class CloudSyncService: ObservableObject {
     private let scheduler = EnergyScheduler()
     private var activeConfig: CloudSyncConfig = .default
 
-    static func detectGoogleDrivePath() -> String? {
+    nonisolated static func detectGoogleDrivePath() -> String? {
         let fm = FileManager.default
         let cloudStorage = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/CloudStorage")
         if let contents = try? fm.contentsOfDirectory(at: cloudStorage, includingPropertiesForKeys: nil) {
@@ -120,7 +120,7 @@ final class CloudSyncService: ObservableObject {
         return fm.fileExists(atPath: legacy.path) ? legacy.path : nil
     }
 
-    static func detectICloudDrivePath() -> String? {
+    nonisolated static func detectICloudDrivePath() -> String? {
         let fm = FileManager.default
         let path = fm.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs")
