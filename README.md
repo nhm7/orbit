@@ -11,10 +11,10 @@
 </p>
 
 <p align="center">
-  <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-0f172a?style=flat-square" />
-  <img alt="Swift 5.9+" src="https://img.shields.io/badge/Swift-5.9%2B-3b82f6?style=flat-square" />
+  <img alt="macOS 26+" src="https://img.shields.io/badge/macOS-26%2B%20(Tahoe)-0f172a?style=flat-square" />
+  <img alt="Apple Silicon" src="https://img.shields.io/badge/arch-arm64-64748b?style=flat-square" />
+  <img alt="Swift 6.2" src="https://img.shields.io/badge/Swift-6.2-3b82f6?style=flat-square" />
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-0-10b981?style=flat-square" />
-  <img alt="License MIT" src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" />
 </p>
 
 ---
@@ -48,17 +48,13 @@ brew install --cask orbit
 
 ### Build from Source
 
-Requires macOS 14+ and Xcode Command Line Tools:
+Requires **macOS 26+ (Tahoe)** on **Apple Silicon (`arm64`)** and Xcode Command Line Tools:
 
 ```bash
 ./Scripts/build_app.sh
 ```
 
-For a universal binary (`arm64` + `x86_64`):
-
-```bash
-UNIVERSAL=true VERSION=0.1.0 ./Scripts/build_app.sh
-```
+Outputs `dist/Orbit-<version>-arm64-macos.zip`.
 
 ## Testing & Verification
 

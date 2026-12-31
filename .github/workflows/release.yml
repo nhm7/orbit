@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - name: Checkout repository (SHA-256 compatible)
         env:
@@ -32,14 +32,12 @@ jobs:
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
           else
-            RAW="${GITHUB_REF_NAME#v}"
-            echo "version=${RAW}" >> "$GITHUB_OUTPUT"
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build universal Orbit.app bundle
+      - name: Build Apple Silicon Orbit.app bundle
         env:
           VERSION: ${{ steps.ver.outputs.version }}
-          UNIVERSAL: "true"
         run: |
           chmod +x Scripts/build_app.sh
           ./Scripts/build_app.sh
@@ -47,7 +45,7 @@ jobs:
       - name: Read SHA256
         id: sha
         run: |
-          HASH=$(awk '{print $1}' "dist/Orbit-${{ steps.ver.outputs.version }}-macos.zip.sha256")
+          HASH=$(awk '{print $1}' "dist/Orbit-${{ steps.ver.outputs.version }}-arm64-macos.zip.sha256")
           echo "sha256=${HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
@@ -57,8 +55,8 @@ jobs:
           name: Orbit v${{ steps.ver.outputs.version }}
           generate_release_notes: true
           files: |
-            dist/Orbit-${{ steps.ver.outputs.version }}-macos.zip
-            dist/Orbit-${{ steps.ver.outputs.version }}-macos.zip.sha256
+            dist/Orbit-${{ steps.ver.outputs.version }}-arm64-macos.zip
+            dist/Orbit-${{ steps.ver.outputs.version }}-arm64-macos.zip.sha256
 
       - name: Update Homebrew Cask
         run: |
@@ -69,12 +67,13 @@ jobs:
             version "${VERSION}"
             sha256 "${SHA}"
 
-            url "https://github.com/nhm7/orbit/releases/download/v#{version}/Orbit-#{version}-macos.zip"
+            url "https://github.com/nhm7/orbit/releases/download/v#{version}/Orbit-#{version}-arm64-macos.zip"
             name "Orbit"
             desc "Lightweight native macOS utilities for cloud sync, 24x7 power, delayed upgrades, and cache cleanup"
             homepage "https://github.com/nhm7/orbit"
 
-            depends_on macos: ">= :sonoma"
+            depends_on arch: :arm64
+            depends_on macos: ">= :tahoe"
 
             app "Orbit.app"
 

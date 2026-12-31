@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **macOS 14+ (Sonoma or newer)** with Xcode Command Line Tools (`xcode-select --install`) for building and running the app.
+- **macOS 26+ (Tahoe)** on **Apple Silicon (`arm64`)** with Xcode Command Line Tools (`xcode-select --install`) for building and running the app.
 - **Linux or macOS** with Python 3 and Ruby for running static/manifest validations and Swift unit tests.
 
 ## Running Local Tests
@@ -19,7 +19,7 @@ What it checks:
 3. Asset Catalog `Contents.json` validity and all referenced icon files
 4. Homebrew Cask syntax (`ruby -c Casks/orbit.rb`)
 5. GitHub Actions workflow YAML syntax
-6. Swift static hygiene (delimiter balance & forbidden legacy identifiers)
+6. Swift static hygiene (delimiter balance)
 7. `swift test` (`OrbitCoreTests`) whenever the Swift toolchain is installed
 
 To run Swift unit tests directly on macOS or Linux (with Swift installed):
@@ -30,22 +30,14 @@ swift test
 
 ## Building the macOS App
 
-Standard local build:
-
 ```bash
 ./Scripts/build_app.sh
 ```
 
-Universal build (`arm64` + `x86_64`):
-
-```bash
-UNIVERSAL=true VERSION=0.1.0 ./Scripts/build_app.sh
-```
-
 Outputs:
 - `dist/Orbit.app`
-- `dist/Orbit-<version>-macos.zip`
-- `dist/Orbit-<version>-macos.zip.sha256`
+- `dist/Orbit-<version>-arm64-macos.zip`
+- `dist/Orbit-<version>-arm64-macos.zip.sha256`
 
 To sign with a Developer ID certificate instead of ad-hoc signing:
 
