@@ -1,6 +1,7 @@
 import Foundation
+import os
 
-struct CommandResult {
+struct CommandResult: Sendable {
     let exitCode: Int32
     let stdout: String
     let stderr: String
@@ -51,6 +52,7 @@ enum ProcessRunner {
         return nil
     }
 
+    /// Runs a command off the main actor, draining stdout and stderr concurrently to avoid pipe deadlocks.
     static func run(
         _ executable: String,
         arguments: [String] = [],
@@ -74,37 +76,68 @@ enum ProcessRunner {
                 process.standardOutput = outPipe
                 process.standardError = errPipe
 
-                var timedOut = false
+                do {
+                    try process.run()
+                } catch {
+                    continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: error.localizedDescription))
+                    return
+                }
+
+                let state = OSAllocatedUnfairLock(initialState: false) // timedOut
                 let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
                 timer.schedule(deadline: .now() + timeout)
                 timer.setEventHandler {
-                    if process.isRunning {
-                        timedOut = true
-                        process.terminate()
+                    let alreadyTimedOut = state.withLock { flag -> Bool in
+                        if flag { return true }
+                        flag = true
+                        return false
+                    }
+                    guard !alreadyTimedOut, process.isRunning else { return }
+                    let pid = process.processIdentifier
+                    process.terminate()
+                    // Escalate to SIGKILL if the process ignores SIGTERM.
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                        if process.isRunning && pid > 0 {
+                            kill(pid, SIGKILL)
+                        }
                     }
                 }
                 timer.resume()
 
-                do {
-                    try process.run()
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    process.waitUntilExit()
-                    timer.cancel()
+                // Drain stdout & stderr concurrently so neither >64KB buffer can deadlock.
+                let group = DispatchGroup()
+                let outBox = OSAllocatedUnfairLock(initialState: Data())
+                let errBox = OSAllocatedUnfairLock(initialState: Data())
 
-                    let stdout = String(data: outData, encoding: .utf8) ?? ""
-                    let stderr = timedOut
-                        ? "Command timed out after \(Int(timeout))s"
-                        : (String(data: errData, encoding: .utf8) ?? "")
-                    continuation.resume(returning: CommandResult(
-                        exitCode: timedOut ? -1 : process.terminationStatus,
-                        stdout: stdout.trimmingCharacters(in: .whitespacesAndNewlines),
-                        stderr: stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ))
-                } catch {
-                    timer.cancel()
-                    continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: error.localizedDescription))
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    outBox.withLock { $0 = data }
+                    group.leave()
                 }
+
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    errBox.withLock { $0 = data }
+                    group.leave()
+                }
+
+                group.wait()
+                process.waitUntilExit()
+                timer.cancel()
+
+                let timedOut = state.withLock { $0 }
+                let stdout = String(data: outBox.withLock { $0 }, encoding: .utf8) ?? ""
+                let stderr = timedOut
+                    ? "Command timed out after \(Int(timeout))s"
+                    : (String(data: errBox.withLock { $0 }, encoding: .utf8) ?? "")
+
+                continuation.resume(returning: CommandResult(
+                    exitCode: timedOut ? -1 : process.terminationStatus,
+                    stdout: stdout.trimmingCharacters(in: .whitespacesAndNewlines),
+                    stderr: stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                ))
             }
         }
     }
@@ -112,10 +145,9 @@ enum ProcessRunner {
     static func isProcessRunning(named processName: String) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        process.arguments = ["-x", processName]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = Pipe()
+        process.arguments = ["-q", "-x", processName]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
             process.waitUntilExit()

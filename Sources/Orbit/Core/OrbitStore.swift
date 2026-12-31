@@ -1,10 +1,12 @@
 import SwiftUI
+import Combine
 import AppKit
 
 @MainActor
 final class OrbitStore: ObservableObject {
     @Published var config: OrbitConfig
     @Published var selectedSidebarItem: SidebarItem = .overview
+    @Published var isOnACPower: Bool = EnergyScheduler.isOnACPower()
 
     let cloudSync = CloudSyncService()
     let power = PowerManager()
@@ -12,9 +14,62 @@ final class OrbitStore: ObservableObject {
     let cleaner = CleanerService()
     let logger = OrbitLogger.shared
 
+    private var cancellables: Set<AnyCancellable> = []
+
     init() {
         self.config = ConfigStore.load()
+
+        // Forward nested ObservableObject updates so every SwiftUI view and MenuBarExtra stays live.
+        let forward: () -> Void = { [weak self] in
+            self?.objectWillChange.send()
+        }
+        cloudSync.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
+        power.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
+        upgrade.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
+        cleaner.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
+        logger.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
+
+        power.onTimerExpired = { [weak self] in
+            guard let self else { return }
+            var prefs = self.preferences(for: .power)
+            prefs.enabled = false
+            self.config.setPreferences(prefs, for: .power)
+            ConfigStore.save(self.config)
+        }
+
+        upgrade.onMacOSUpdateSeenChange = { [weak self] label, firstSeen in
+            guard let self else { return }
+            self.config.upgrade.firstSeenMacOSUpdateLabel = label
+            self.config.upgrade.firstSeenMacOSUpdate = firstSeen
+            ConfigStore.save(self.config)
+        }
+
+        upgrade.notificationsEnabledProvider = { [weak self] in
+            self?.config.notificationsEnabled ?? false
+        }
+
+        if config.notificationsEnabled {
+            NotificationService.shared.requestAuthorizationIfNeeded()
+        }
+
         applyAllServices()
+
+        Task {
+            await upgrade.detectInstalledSources()
+            await cleaner.detectAvailableTargets()
+        }
+    }
+
+    func refreshPowerSource() {
+        isOnACPower = EnergyScheduler.isOnACPower()
+    }
+
+    func updateDockIconVisibility(windowOpen: Bool) {
+        let shouldShow = windowOpen && config.showDockIconWhenWindowOpen
+        let policy: NSApplication.ActivationPolicy = shouldShow ? .regular : .accessory
+        if NSApp.activationPolicy() != policy {
+            NSApp.setActivationPolicy(policy)
+        }
     }
 
     func saveAndApply(_ tool: ToolID? = nil) {
@@ -84,6 +139,7 @@ final class OrbitStore: ObservableObject {
     }
 
     func health(for id: ToolID) -> ToolHealth {
+        guard isEnabled(id) else { return .off }
         switch id {
         case .cloudSync: return cloudSync.health
         case .power: return power.health
@@ -92,13 +148,19 @@ final class OrbitStore: ObservableObject {
         }
     }
 
+    var hasAnyActiveTool: Bool {
+        ToolID.allCases.contains { isEnabled($0) }
+    }
+
     var pinnedMenuBarTools: [ToolID] {
         ToolID.allCases.filter { isShownInMenuBar($0) }
     }
 
     func shutdown() {
-        cloudSync.stopWatching()
-        power.releaseAssertions()
+        cloudSync.stop()
+        power.stop()
+        upgrade.stop()
+        cleaner.stop()
     }
 }
 
@@ -114,6 +176,15 @@ enum SidebarItem: Hashable, Identifiable {
         case .tool(let tool): return "tool.\(tool.rawValue)"
         case .activity: return "activity"
         case .settings: return "settings"
+        }
+    }
+
+    var navigationTitle: String {
+        switch self {
+        case .overview: return "Overview"
+        case .tool(let tool): return tool.title
+        case .activity: return "Activity Log"
+        case .settings: return "Settings"
         }
     }
 }

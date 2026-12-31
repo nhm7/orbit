@@ -2,21 +2,22 @@ import SwiftUI
 import AppKit
 
 final class OrbitAppDelegate: NSObject, NSApplicationDelegate {
-    weak var store: OrbitStore?
+    var onTerminate: (() -> Void)?
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let store {
-            Task { @MainActor in
-                store.shutdown()
-            }
-        }
+        onTerminate?()
     }
 }
 
 @main
 struct OrbitApp: App {
     @NSApplicationDelegateAdaptor(OrbitAppDelegate.self) private var appDelegate
-    @StateObject private var store = OrbitStore()
+    @StateObject private var store: OrbitStore
+
+    init() {
+        let createdStore = OrbitStore()
+        _store = StateObject(wrappedValue: createdStore)
+    }
 
     var body: some Scene {
         Window("Orbit", id: "main") {
@@ -24,19 +25,36 @@ struct OrbitApp: App {
                 .environmentObject(store)
                 .frame(minWidth: 780, minHeight: 540)
                 .onAppear {
-                    appDelegate.store = store
+                    appDelegate.onTerminate = {
+                        MainActor.assumeIsolated {
+                            store.shutdown()
+                        }
+                    }
+                    store.refreshPowerSource()
+                    store.updateDockIconVisibility(windowOpen: true)
+                }
+                .onDisappear {
+                    store.updateDockIconVisibility(windowOpen: false)
                 }
         }
-        .defaultSize(width: 900, height: 620)
+        .defaultSize(width: 960, height: 640)
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: true))
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    store.selectedSidebarItem = .settings
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+        }
 
         MenuBarExtra {
             MenuBarView()
                 .environmentObject(store)
         } label: {
-            Image(systemName: store.power.isAsserting ? "circle.circle.fill" : "circle.dashed.inset.filled")
-                .symbolRenderingMode(.hierarchical)
+            Image(nsImage: OrbitMenuBarIcon.image(active: store.hasAnyActiveTool))
+                .accessibilityLabel(store.hasAnyActiveTool ? "Orbit — Tools active" : "Orbit")
         }
         .menuBarExtraStyle(.window)
     }

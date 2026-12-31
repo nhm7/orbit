@@ -14,12 +14,23 @@ enum UpgradeSource: String, Codable, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .homebrew: return "Homebrew"
-        case .homebrewCask: return "Homebrew Casks"
+        case .homebrew: return "Homebrew Command-Line Tools"
+        case .homebrewCask: return "Homebrew Apps"
         case .claudeCode: return "Claude Code CLI"
-        case .npmGlobal: return "npm Global"
-        case .uvTools: return "uv Tools"
-        case .macOS: return "macOS Updates"
+        case .npmGlobal: return "npm Global Tools"
+        case .uvTools: return "uv Python Tools"
+        case .macOS: return "macOS System Updates"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .homebrew: return "CLI packages installed with brew (formulae)"
+        case .homebrewCask: return "Desktop apps installed with brew (casks)"
+        case .claudeCode: return "Anthropic's Claude Code terminal tool"
+        case .npmGlobal: return "Node.js tools installed globally with npm"
+        case .uvTools: return "Python tools installed with uv"
+        case .macOS: return "Tracks waiting macOS updates and reminds you"
         }
     }
 }
@@ -31,14 +42,19 @@ enum UpgradeItemStatus: Equatable {
     case pendingMacOS(daysSeen: Int)
     case failed(String)
 
-    var label: String {
+    var badgeText: String {
         switch self {
         case .eligible: return "Ready"
-        case .coolingDown(let h): return "Cooldown (\(h)h left)"
+        case .coolingDown(let h): return "Waiting \(h)h"
         case .upgraded: return "Updated"
-        case .pendingMacOS(let d): return d == 0 ? "Available" : "Pending \(d)d"
-        case .failed(let msg): return msg
+        case .pendingMacOS(let d): return d == 0 ? "Available" : "Waiting \(d)d"
+        case .failed: return "Failed"
         }
+    }
+
+    var errorDetail: String? {
+        if case .failed(let msg) = self { return msg }
+        return nil
     }
 }
 
@@ -51,10 +67,15 @@ struct UpgradeItem: Identifiable, Equatable {
     let targetVersion: String?
     let publishedAt: Date?
     var status: UpgradeItemStatus
+
+    var hasNewerWaitingVersion: Bool {
+        guard let targetVersion else { return false }
+        return UpgradePolicy.compareVersions(latestVersion, targetVersion) > 0
+    }
 }
 
 struct UpgradeConfig: Codable, Equatable {
-    var cooldownHours: Int // Default 24h security cooldown ("older than 1 day")
+    var cooldownHours: Int
     var checkIntervalHours: Int
     var autoUpgradeEnabled: Bool
     var onlyOnACPower: Bool
@@ -67,6 +88,7 @@ struct UpgradeConfig: Codable, Equatable {
     var macOSReminderDays: Int
     var autoInitiateMacOSUpdate: Bool
     var firstSeenMacOSUpdate: Date?
+    var firstSeenMacOSUpdateLabel: String?
 
     static var `default`: UpgradeConfig {
         UpgradeConfig(
@@ -82,28 +104,109 @@ struct UpgradeConfig: Codable, Equatable {
             checkMacOSUpdates: true,
             macOSReminderDays: 5,
             autoInitiateMacOSUpdate: false,
-            firstSeenMacOSUpdate: nil
+            firstSeenMacOSUpdate: nil,
+            firstSeenMacOSUpdateLabel: nil
         )
+    }
+
+    init(
+        cooldownHours: Int,
+        checkIntervalHours: Int,
+        autoUpgradeEnabled: Bool,
+        onlyOnACPower: Bool,
+        manageHomebrew: Bool,
+        manageHomebrewCasks: Bool,
+        manageClaudeCode: Bool,
+        manageNpmGlobal: Bool,
+        manageUvTools: Bool,
+        checkMacOSUpdates: Bool,
+        macOSReminderDays: Int,
+        autoInitiateMacOSUpdate: Bool,
+        firstSeenMacOSUpdate: Date?,
+        firstSeenMacOSUpdateLabel: String?
+    ) {
+        self.cooldownHours = cooldownHours
+        self.checkIntervalHours = checkIntervalHours
+        self.autoUpgradeEnabled = autoUpgradeEnabled
+        self.onlyOnACPower = onlyOnACPower
+        self.manageHomebrew = manageHomebrew
+        self.manageHomebrewCasks = manageHomebrewCasks
+        self.manageClaudeCode = manageClaudeCode
+        self.manageNpmGlobal = manageNpmGlobal
+        self.manageUvTools = manageUvTools
+        self.checkMacOSUpdates = checkMacOSUpdates
+        self.macOSReminderDays = macOSReminderDays
+        self.autoInitiateMacOSUpdate = autoInitiateMacOSUpdate
+        self.firstSeenMacOSUpdate = firstSeenMacOSUpdate
+        self.firstSeenMacOSUpdateLabel = firstSeenMacOSUpdateLabel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cooldownHours = try c.decodeIfPresent(Int.self, forKey: .cooldownHours) ?? 24
+        checkIntervalHours = try c.decodeIfPresent(Int.self, forKey: .checkIntervalHours) ?? 12
+        autoUpgradeEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoUpgradeEnabled) ?? false
+        onlyOnACPower = try c.decodeIfPresent(Bool.self, forKey: .onlyOnACPower) ?? true
+        manageHomebrew = try c.decodeIfPresent(Bool.self, forKey: .manageHomebrew) ?? true
+        manageHomebrewCasks = try c.decodeIfPresent(Bool.self, forKey: .manageHomebrewCasks) ?? true
+        manageClaudeCode = try c.decodeIfPresent(Bool.self, forKey: .manageClaudeCode) ?? true
+        manageNpmGlobal = try c.decodeIfPresent(Bool.self, forKey: .manageNpmGlobal) ?? true
+        manageUvTools = try c.decodeIfPresent(Bool.self, forKey: .manageUvTools) ?? true
+        checkMacOSUpdates = try c.decodeIfPresent(Bool.self, forKey: .checkMacOSUpdates) ?? true
+        macOSReminderDays = try c.decodeIfPresent(Int.self, forKey: .macOSReminderDays) ?? 5
+        autoInitiateMacOSUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoInitiateMacOSUpdate) ?? false
+        firstSeenMacOSUpdate = try c.decodeIfPresent(Date.self, forKey: .firstSeenMacOSUpdate)
+        firstSeenMacOSUpdateLabel = try c.decodeIfPresent(String.self, forKey: .firstSeenMacOSUpdateLabel)
     }
 }
 
-/// Checks local toolchains and applies security-delayed upgrades (only versions older than cooldownHours).
+/// Checks only installed local tools and applies safety-delayed upgrades
+/// (skipping releases younger than `cooldownHours` to avoid early broken releases).
 @MainActor
 final class UpgradeService: ObservableObject {
-    @Published private(set) var health: ToolHealth = .idle
+    @Published private(set) var health: ToolHealth = .off
     @Published private(set) var items: [UpgradeItem] = []
     @Published private(set) var lastCheckedAt: Date?
     @Published private(set) var pendingMacOSUpdateLabel: String?
+    @Published private(set) var macOSUpdateDaysSeen: Int = 0
+    @Published private(set) var installedSources: Set<UpgradeSource> = [.macOS]
+    @Published private(set) var statusMessage: String?
+
+    var onMacOSUpdateSeenChange: ((_ label: String?, _ firstSeen: Date?) -> Void)?
+    var notificationsEnabledProvider: (() -> Bool)?
 
     private let scheduler = EnergyScheduler()
     private var isRunning = false
+    private var isEnabled = false
     private var activeConfig: UpgradeConfig = .default
+
+    func detectInstalledSources() async {
+        let detected = await Task.detached(priority: .utility) { () -> Set<UpgradeSource> in
+            var sources: Set<UpgradeSource> = [.macOS]
+            if ProcessRunner.resolveExecutable("brew") != nil {
+                sources.insert(.homebrew)
+                sources.insert(.homebrewCask)
+            }
+            if ProcessRunner.resolveExecutable("npm") != nil {
+                sources.insert(.npmGlobal)
+                if ProcessRunner.resolveExecutable("claude") != nil {
+                    sources.insert(.claudeCode)
+                }
+            }
+            if ProcessRunner.resolveExecutable("uv") != nil {
+                sources.insert(.uvTools)
+            }
+            return sources
+        }.value
+        installedSources = detected
+    }
 
     func apply(enabled: Bool, config: UpgradeConfig) {
         activeConfig = config
+        isEnabled = enabled
         scheduler.cancel(identifier: "upgrade.check")
         guard enabled else {
-            health = .idle
+            health = .off
             return
         }
         let interval = TimeInterval(max(1, config.checkIntervalHours) * 3600)
@@ -111,7 +214,7 @@ final class UpgradeService: ObservableObject {
             guard let self else { return }
             let cfg = await MainActor.run { self.activeConfig }
             if cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
-                OrbitLogger.shared.log(.info, category: "Upgrade", "Skipping scheduled check while on battery power")
+                OrbitLogger.shared.log(.info, category: "Upgrades", "Skipped scheduled check while on battery power")
                 return
             }
             await self.checkForUpdates(config: cfg)
@@ -119,27 +222,35 @@ final class UpgradeService: ObservableObject {
                 await self.upgradeEligible(config: cfg)
             }
         }
-        health = .active
+        health = .active("Scheduled")
+    }
+
+    func stop() {
+        isEnabled = false
+        scheduler.cancel(identifier: "upgrade.check")
+        health = .off
     }
 
     func checkForUpdates(config: UpgradeConfig? = nil) async {
         let cfg = config ?? activeConfig
+        activeConfig = cfg
         guard !isRunning else { return }
         isRunning = true
-        health = .working("Checking updates…")
+        statusMessage = nil
+        health = .working("Checking…")
 
+        await detectInstalledSources()
         var discovered: [UpgradeItem] = []
 
-        if cfg.manageHomebrew || cfg.manageHomebrewCasks {
-            let brewItems = await checkHomebrew(
+        if (cfg.manageHomebrew || cfg.manageHomebrewCasks) && installedSources.contains(.homebrew) {
+            discovered.append(contentsOf: await checkHomebrew(
                 includeFormulae: cfg.manageHomebrew,
                 includeCasks: cfg.manageHomebrewCasks,
                 cooldownHours: cfg.cooldownHours
-            )
-            discovered.append(contentsOf: brewItems)
+            ))
         }
 
-        if cfg.manageClaudeCode {
+        if cfg.manageClaudeCode && installedSources.contains(.claudeCode) {
             if let claude = await checkNpmPackage(
                 name: "@anthropic-ai/claude-code",
                 source: .claudeCode,
@@ -149,102 +260,76 @@ final class UpgradeService: ObservableObject {
             }
         }
 
-        if cfg.manageNpmGlobal {
-            let npmItems = await checkGlobalNpm(cooldownHours: cfg.cooldownHours)
-            discovered.append(contentsOf: npmItems)
+        if cfg.manageNpmGlobal && installedSources.contains(.npmGlobal) {
+            discovered.append(contentsOf: await checkGlobalNpm(cooldownHours: cfg.cooldownHours))
         }
 
-        if cfg.manageUvTools {
-            let uvItems = await checkUvTools(cooldownHours: cfg.cooldownHours)
-            discovered.append(contentsOf: uvItems)
+        if cfg.manageUvTools && installedSources.contains(.uvTools) {
+            discovered.append(contentsOf: await checkUvTools(cooldownHours: cfg.cooldownHours))
         }
 
         if cfg.checkMacOSUpdates {
-            let macItems = await checkMacOS(config: cfg)
-            discovered.append(contentsOf: macItems)
+            discovered.append(contentsOf: await checkMacOS(config: cfg))
         }
 
         items = discovered
         lastCheckedAt = Date()
         isRunning = false
+        updateHealthFromItems()
 
-        let eligibleCount = discovered.filter {
-            if case .eligible = $0.status { return true }
-            return false
-        }.count
-        let cooldownCount = discovered.filter {
-            if case .coolingDown = $0.status { return true }
-            return false
-        }.count
-
-        if eligibleCount > 0 {
-            health = .warning("\(eligibleCount) ready · \(cooldownCount) cooling")
-        } else if cooldownCount > 0 {
-            health = .active
-        } else {
-            health = .active
-        }
-
-        OrbitLogger.shared.log(.info, category: "Upgrade", "Check complete: \(eligibleCount) eligible, \(cooldownCount) in \(cfg.cooldownHours)h cooldown")
+        let eligibleCount = items.filter { if case .eligible = $0.status { return true }; return false }.count
+        let waitingCount = items.filter { if case .coolingDown = $0.status { return true }; return false }.count
+        OrbitLogger.shared.log(.info, category: "Upgrades", "Check finished: \(eligibleCount) ready, \(waitingCount) waiting")
     }
 
-    func upgradeEligible(config: UpgradeConfig? = nil) async {
+    func upgradeEligible(config: UpgradeConfig? = nil, ignoreBattery: Bool = false) async {
         let cfg = config ?? activeConfig
         guard !isRunning else { return }
-        if cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
-            health = .warning("Waiting for AC power")
+        if !ignoreBattery && cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
+            statusMessage = "Plug in your Mac to install updates, or turn off \"Only when plugged in\"."
+            health = .warning("On battery")
             return
         }
 
         isRunning = true
-        health = .working("Upgrading eligible tools…")
+        statusMessage = nil
+        health = .working("Updating…")
 
         for idx in items.indices {
             let item = items[idx]
             guard case .eligible = item.status else { continue }
 
-            let success: Bool
-            let failMessage: String
-
+            let result: CommandResult
             switch item.source {
             case .homebrew:
-                let r = await ProcessRunner.run("brew", arguments: ["upgrade", item.name], timeout: 300)
-                success = r.succeeded
-                failMessage = r.stderr.isEmpty ? "brew upgrade failed" : r.stderr
+                result = await ProcessRunner.run("brew", arguments: ["upgrade", item.name], timeout: 300)
             case .homebrewCask:
-                let r = await ProcessRunner.run("brew", arguments: ["upgrade", "--cask", item.name], timeout: 300)
-                success = r.succeeded
-                failMessage = r.stderr.isEmpty ? "cask upgrade failed" : r.stderr
+                result = await ProcessRunner.run("brew", arguments: ["upgrade", "--cask", item.name], timeout: 300)
             case .claudeCode:
                 let target = item.targetVersion ?? item.latestVersion
-                let r = await ProcessRunner.run("npm", arguments: ["install", "-g", "@anthropic-ai/claude-code@\(target)"], timeout: 240)
-                success = r.succeeded
-                failMessage = r.stderr.isEmpty ? "npm install failed" : r.stderr
+                result = await ProcessRunner.run("npm", arguments: ["install", "-g", "@anthropic-ai/claude-code@\(target)"], timeout: 240)
             case .npmGlobal:
                 let target = item.targetVersion ?? item.latestVersion
-                let r = await ProcessRunner.run("npm", arguments: ["install", "-g", "\(item.name)@\(target)"], timeout: 240)
-                success = r.succeeded
-                failMessage = r.stderr.isEmpty ? "npm upgrade failed" : r.stderr
+                result = await ProcessRunner.run("npm", arguments: ["install", "-g", "\(item.name)@\(target)"], timeout: 240)
             case .uvTools:
                 let target = item.targetVersion ?? item.latestVersion
-                let r = await ProcessRunner.run("uv", arguments: ["tool", "install", "--upgrade", "\(item.name)==\(target)"], timeout: 240)
-                success = r.succeeded
-                failMessage = r.stderr.isEmpty ? "uv upgrade failed" : r.stderr
+                result = await ProcessRunner.run("uv", arguments: ["tool", "install", "--upgrade", "\(item.name)==\(target)"], timeout: 240)
             case .macOS:
                 continue
             }
 
-            if success {
+            if result.succeeded {
                 items[idx].status = .upgraded
-                OrbitLogger.shared.log(.info, category: "Upgrade", "Upgraded \(item.name) → \(item.targetVersion ?? item.latestVersion)")
+                OrbitLogger.shared.log(.info, category: "Upgrades", "Updated \(item.name) to \(item.targetVersion ?? item.latestVersion)")
             } else {
-                items[idx].status = .failed(String(failMessage.prefix(60)))
-                OrbitLogger.shared.log(.error, category: "Upgrade", "Failed \(item.name): \(failMessage)")
+                let errText = result.stderr.isEmpty ? "Update command failed (exit \(result.exitCode))" : result.stderr
+                items[idx].status = .failed(errText)
+                OrbitLogger.shared.log(.error, category: "Upgrades", "Failed updating \(item.name): \(errText)")
             }
         }
 
         isRunning = false
-        health = .active
+        updateHealthFromItems()
     }
 
     func openMacOSSoftwareUpdateSettings() {
@@ -254,20 +339,47 @@ final class UpgradeService: ObservableObject {
     }
 
     func initiateMacOSUpdateDownload() async {
-        health = .working("Starting macOS update…")
+        guard !isRunning else { return }
+        isRunning = true
+        statusMessage = nil
+        health = .working("Downloading macOS update…")
+        defer {
+            isRunning = false
+            updateHealthFromItems()
+        }
+
         let result = await ProcessRunner.run("/usr/sbin/softwareupdate", arguments: ["--download", "--recommended"], timeout: 600)
         if result.succeeded {
-            OrbitLogger.shared.log(.info, category: "Upgrade", "Downloaded recommended macOS updates")
+            statusMessage = "macOS update downloaded. Open System Settings to finish installing."
+            OrbitLogger.shared.log(.info, category: "Upgrades", statusMessage!)
             NotificationService.shared.send(
                 title: "macOS Update Ready",
-                body: "Updates downloaded. Open System Settings to complete installation.",
-                enabled: true
+                body: "Downloaded and ready to install in System Settings.",
+                enabled: notificationsEnabledProvider?() ?? false
             )
         } else {
-            OrbitLogger.shared.log(.warning, category: "Upgrade", "macOS update download: \(result.stderr)")
+            statusMessage = "Couldn't download automatically — opening System Settings instead."
+            OrbitLogger.shared.log(.warning, category: "Upgrades", "macOS download failed: \(result.stderr)")
             openMacOSSoftwareUpdateSettings()
         }
-        health = .active
+    }
+
+    private func updateHealthFromItems() {
+        let failedCount = items.filter { if case .failed = $0.status { return true }; return false }.count
+        let eligibleCount = items.filter { if case .eligible = $0.status { return true }; return false }.count
+        let waitingCount = items.filter { if case .coolingDown = $0.status { return true }; return false }.count
+
+        if failedCount > 0 {
+            health = .warning(failedCount == 1 ? "1 failed" : "\(failedCount) failed")
+        } else if eligibleCount > 0 {
+            health = .warning(waitingCount > 0 ? "\(eligibleCount) ready · \(waitingCount) waiting" : "\(eligibleCount) ready")
+        } else if waitingCount > 0 {
+            health = .active("\(waitingCount) waiting")
+        } else if pendingMacOSUpdateLabel != nil {
+            health = .warning("macOS update")
+        } else {
+            health = isEnabled ? .active("Up to date") : .off
+        }
     }
 
     // MARK: - Homebrew
@@ -288,18 +400,15 @@ final class UpgradeService: ObservableObject {
                 guard let name = f["name"] as? String,
                       let installed = (f["installed_versions"] as? [String])?.first,
                       let latest = f["current_version"] as? String else { continue }
-
-                let published = await fetchHomebrewPublishDate(name: name, isCask: false)
-                let status = evaluateCooldown(publishedAt: published, cooldownHours: cooldownHours)
                 items.append(UpgradeItem(
                     id: "brew:\(name)",
                     source: .homebrew,
                     name: name,
                     currentVersion: installed,
                     latestVersion: latest,
-                    targetVersion: status == .eligible ? latest : nil,
-                    publishedAt: published,
-                    status: status
+                    targetVersion: latest,
+                    publishedAt: nil,
+                    status: .eligible
                 ))
             }
         }
@@ -309,46 +418,19 @@ final class UpgradeService: ObservableObject {
                 guard let name = c["name"] as? String,
                       let installed = (c["installed_versions"] as? [String])?.first,
                       let latest = c["current_version"] as? String else { continue }
-
-                let published = await fetchHomebrewPublishDate(name: name, isCask: true)
-                let status = evaluateCooldown(publishedAt: published, cooldownHours: cooldownHours)
                 items.append(UpgradeItem(
                     id: "cask:\(name)",
                     source: .homebrewCask,
                     name: name,
                     currentVersion: installed,
                     latestVersion: latest,
-                    targetVersion: status == .eligible ? latest : nil,
-                    publishedAt: published,
-                    status: status
+                    targetVersion: latest,
+                    publishedAt: nil,
+                    status: .eligible
                 ))
             }
         }
         return items
-    }
-
-    private func fetchHomebrewPublishDate(name: String, isCask: Bool) async -> Date? {
-        // Use Homebrew formula/cask JSON API or fallback to local cellar/tap file date when available
-        let endpoint = isCask
-            ? "https://formulae.brew.sh/api/cask/\(name).json"
-            : "https://formulae.brew.sh/api/formula/\(name).json"
-        guard let url = URL(string: endpoint) else { return nil }
-        do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return nil
-            }
-            if let generated = json["generated_date"] as? String {
-                let df = DateFormatter()
-                df.dateFormat = "yyyy-MM-dd"
-                df.timeZone = TimeZone(secondsFromGMT: 0)
-                return df.date(from: generated)
-            }
-            return nil
-        } catch {
-            return nil
-        }
     }
 
     // MARK: - npm / Claude Code CLI
@@ -357,13 +439,15 @@ final class UpgradeService: ObservableObject {
         guard ProcessRunner.resolveExecutable("npm") != nil else { return [] }
         let res = await ProcessRunner.run("npm", arguments: ["outdated", "-g", "--json"], timeout: 60)
         guard let data = res.stdout.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else {
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["error"] == nil else {
             return []
         }
 
         var items: [UpgradeItem] = []
-        for (pkg, info) in json where pkg != "@anthropic-ai/claude-code" {
-            let current = (info["current"] as? String) ?? "unknown"
+        for (pkg, raw) in json where pkg != "@anthropic-ai/claude-code" {
+            guard let info = raw as? [String: Any] else { continue }
+            let current = (info["current"] as? String) ?? "0.0.0"
             if let item = await checkNpmPackage(name: pkg, source: .npmGlobal, knownCurrent: current, cooldownHours: cooldownHours) {
                 items.append(item)
             }
@@ -409,27 +493,25 @@ final class UpgradeService: ObservableObject {
             let iso = ISO8601DateFormatter()
             iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             let fallbackISO = ISO8601DateFormatter()
-            let cutoff = Date().addingTimeInterval(-TimeInterval(cooldownHours * 3600))
 
-            // Find newest version published BEFORE cutoff (older than cooldownHours)
-            let datedVersions: [(String, Date)] = times.compactMap { version, dateStr in
-                guard version != "created", version != "modified", !version.contains("-") else { return nil }
-                guard let date = iso.date(from: dateStr) ?? fallbackISO.date(from: dateStr) else { return nil }
-                return (version, date)
-            }.sorted { $0.1 > $1.1 }
+            let datedVersions: [(version: String, publishedAt: Date)] = times.compactMap { version, dateStr in
+                guard version != "created", version != "modified",
+                      let date = iso.date(from: dateStr) ?? fallbackISO.date(from: dateStr) else {
+                    return nil
+                }
+                return (version: version, publishedAt: date)
+            }
 
-            let latestDate = datedVersions.first(where: { $0.0 == latest })?.1
-            let safeMatch = datedVersions.first(where: { $0.1 <= cutoff && $0.0 != current })
-
-            if let safe = safeMatch {
+            let latestDate = datedVersions.first(where: { $0.version == latest })?.publishedAt
+            if let safe = UpgradePolicy.selectSafeVersion(datedVersions: datedVersions, currentVersion: current, cooldownHours: cooldownHours) {
                 return UpgradeItem(
                     id: "\(source.rawValue):\(name)",
                     source: source,
                     name: name,
                     currentVersion: current,
                     latestVersion: latest,
-                    targetVersion: safe.0,
-                    publishedAt: safe.1,
+                    targetVersion: safe,
+                    publishedAt: datedVersions.first(where: { $0.version == safe })?.publishedAt,
                     status: .eligible
                 )
             } else {
@@ -458,48 +540,54 @@ final class UpgradeService: ObservableObject {
         guard res.succeeded else { return [] }
 
         var items: [UpgradeItem] = []
-        let cutoff = Date().addingTimeInterval(-TimeInterval(cooldownHours * 3600))
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let fallbackISO = ISO8601DateFormatter()
 
         for line in res.stdout.split(separator: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.hasPrefix("-"), !trimmed.isEmpty else { continue }
+            guard !trimmed.isEmpty,
+                  !trimmed.hasPrefix("-"),
+                  !trimmed.lowercased().hasPrefix("no tools"),
+                  !trimmed.lowercased().hasPrefix("warning") else {
+                continue
+            }
             let parts = trimmed.split(separator: " ")
-            guard parts.count >= 2 else { continue }
+            guard parts.count >= 2, parts[1].hasPrefix("v") else { continue }
             let pkg = String(parts[0])
             let current = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "v"))
-
-            guard let url = URL(string: "https://pypi.org/pypi/\(pkg)/json"),
-                  let (data, _) = try? await URLSession.shared.data(from: url),
+            guard let encoded = pkg.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+                  let url = URL(string: "https://pypi.org/pypi/\(encoded)/json"),
+                  let (data, response) = try? await URLSession.shared.data(from: url),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let info = json["info"] as? [String: Any],
                   let latest = info["version"] as? String,
-                  latest != current,
+                  UpgradePolicy.compareVersions(latest, current) > 0,
                   let releases = json["releases"] as? [String: [[String: Any]]] else {
                 continue
             }
 
-            let datedReleases: [(String, Date)] = releases.compactMap { ver, files in
-                guard !ver.contains("a"), !ver.contains("b"), !ver.contains("rc"),
-                      let firstDate = files.first?["upload_time_iso_8601"] as? String,
-                      let date = iso.date(from: firstDate) ?? fallbackISO.date(from: firstDate) else {
-                    return nil
-                }
-                return (ver, date)
-            }.sorted { $0.1 > $1.1 }
+            let datedReleases: [(version: String, publishedAt: Date)] = releases.compactMap { ver, files in
+                let validFiles = files.filter { ($0["yanked"] as? Bool) != true }
+                let earliestDate = validFiles
+                    .compactMap { $0["upload_time_iso_8601"] as? String }
+                    .compactMap { iso.date(from: $0) ?? fallbackISO.date(from: $0) }
+                    .min()
+                guard let earliestDate else { return nil }
+                return (version: ver, publishedAt: earliestDate)
+            }
 
-            let latestDate = datedReleases.first(where: { $0.0 == latest })?.1
-            if let safe = datedReleases.first(where: { $0.1 <= cutoff && $0.0 != current }) {
+            let latestDate = datedReleases.first(where: { $0.version == latest })?.publishedAt
+            if let safe = UpgradePolicy.selectSafeVersion(datedVersions: datedReleases, currentVersion: current, cooldownHours: cooldownHours) {
                 items.append(UpgradeItem(
                     id: "uv:\(pkg)",
                     source: .uvTools,
                     name: pkg,
                     currentVersion: current,
                     latestVersion: latest,
-                    targetVersion: safe.0,
-                    publishedAt: safe.1,
+                    targetVersion: safe,
+                    publishedAt: datedReleases.first(where: { $0.version == safe })?.publishedAt,
                     status: .eligible
                 ))
             } else {
@@ -525,22 +613,34 @@ final class UpgradeService: ObservableObject {
         let lines = res.stdout.split(separator: "\n").map(String.init)
         guard let labelLine = lines.first(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("* Label:") }) else {
             pendingMacOSUpdateLabel = nil
+            macOSUpdateDaysSeen = 0
+            if config.firstSeenMacOSUpdate != nil || config.firstSeenMacOSUpdateLabel != nil {
+                onMacOSUpdateSeenChange?(nil, nil)
+            }
             return []
         }
 
         let label = labelLine.replacingOccurrences(of: "* Label:", with: "").trimmingCharacters(in: .whitespaces)
         pendingMacOSUpdateLabel = label
 
-        let firstSeen = config.firstSeenMacOSUpdate ?? Date()
+        let firstSeen: Date
+        if config.firstSeenMacOSUpdateLabel == label, let existing = config.firstSeenMacOSUpdate {
+            firstSeen = existing
+        } else {
+            firstSeen = Date()
+            onMacOSUpdateSeenChange?(label, firstSeen)
+        }
+
         let days = max(0, Calendar.current.dateComponents([.day], from: firstSeen, to: Date()).day ?? 0)
+        macOSUpdateDaysSeen = days
 
         if days >= config.macOSReminderDays && config.autoInitiateMacOSUpdate {
             await initiateMacOSUpdateDownload()
         } else if days >= config.macOSReminderDays {
             NotificationService.shared.send(
-                title: "macOS Update Pending",
-                body: "\(label) has been waiting for \(days) days.",
-                enabled: true
+                title: "macOS Update Waiting",
+                body: "\(label) has been available for \(days) days.",
+                enabled: notificationsEnabledProvider?() ?? false
             )
         }
 

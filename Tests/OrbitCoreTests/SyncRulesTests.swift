@@ -5,6 +5,7 @@ final class SyncRulesTests: XCTestCase {
     func testExactPatternMatch() {
         XCTAssertTrue(SyncRules.shouldExclude(name: ".DS_Store", patterns: [".DS_Store", "node_modules"]))
         XCTAssertTrue(SyncRules.shouldExclude(name: "node_modules", patterns: [".DS_Store", "node_modules"]))
+        XCTAssertTrue(SyncRules.shouldExclude(name: ".abc.orbit-tmp", patterns: []))
         XCTAssertFalse(SyncRules.shouldExclude(name: "notes.md", patterns: [".DS_Store", "node_modules"]))
     }
 
@@ -15,17 +16,25 @@ final class SyncRulesTests: XCTestCase {
     }
 
     func testConflictCopyURLPreservesExtensionAndTimestamp() {
-        let date = Date(timeIntervalSince1970: 1_700_000_000) // 2023-11-14 22:13 UTC
+        let date = Date(timeIntervalSince1970: 1_700_000_000) // 2023-11-14 22:13:20 UTC
         let original = URL(fileURLWithPath: "/tmp/Documents/Report.pdf")
-        let conflict = SyncRules.conflictCopyURL(for: original, at: date)
-        XCTAssertEqual(conflict.lastPathComponent, "Report (conflict 2023-11-14 22.13).pdf")
+        let conflict = SyncRules.conflictCopyURL(for: original, at: date, timeZone: TimeZone(secondsFromGMT: 0)!)
+        XCTAssertEqual(conflict.lastPathComponent, "Report (conflict 2023-11-14 22.13.20).pdf")
         XCTAssertEqual(conflict.deletingLastPathComponent().path, "/tmp/Documents")
+        XCTAssertTrue(SyncRules.isConflictCopy(name: conflict.lastPathComponent))
     }
 
     func testConflictCopyURLWithoutExtension() {
         let date = Date(timeIntervalSince1970: 1_700_000_000)
         let original = URL(fileURLWithPath: "/tmp/README")
-        let conflict = SyncRules.conflictCopyURL(for: original, at: date)
-        XCTAssertEqual(conflict.lastPathComponent, "README (conflict 2023-11-14 22.13)")
+        let conflict = SyncRules.conflictCopyURL(for: original, at: date, timeZone: TimeZone(secondsFromGMT: 0)!)
+        XCTAssertEqual(conflict.lastPathComponent, "README (conflict 2023-11-14 22.13.20)")
+    }
+
+    func testAreFoldersSafeToSyncRejectsIdenticalAndNestedPaths() {
+        XCTAssertFalse(SyncRules.areFoldersSafeToSync(first: "/tmp/Sync", second: "/tmp/Sync"))
+        XCTAssertFalse(SyncRules.areFoldersSafeToSync(first: "/tmp/Sync", second: "/tmp/Sync/Sub"))
+        XCTAssertFalse(SyncRules.areFoldersSafeToSync(first: "/tmp/Sync/Sub", second: "/tmp/Sync"))
+        XCTAssertTrue(SyncRules.areFoldersSafeToSync(first: "/tmp/GoogleDrive", second: "/tmp/iCloudDrive"))
     }
 }

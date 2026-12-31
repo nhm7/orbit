@@ -13,16 +13,16 @@ enum SyncDirection: String, CaseIterable, Codable, Identifiable {
     var label: String {
         switch self {
         case .bidirectional: return "Two-Way"
-        case .googleToICloud: return "Google Drive → iCloud"
-        case .iCloudToGoogle: return "iCloud → Google Drive"
+        case .googleToICloud: return "Google Drive → iCloud Drive"
+        case .iCloudToGoogle: return "iCloud Drive → Google Drive"
         }
     }
 
-    var symbolName: String {
+    var helperText: String {
         switch self {
-        case .bidirectional: return "arrow.left.arrow.right"
-        case .googleToICloud: return "arrow.right"
-        case .iCloudToGoogle: return "arrow.left"
+        case .bidirectional: return "Changes on either side copy to the other."
+        case .googleToICloud: return "Google Drive is the source; changes copy to iCloud Drive."
+        case .iCloudToGoogle: return "iCloud Drive is the source; changes copy to Google Drive."
         }
     }
 }
@@ -65,22 +65,34 @@ struct CloudSyncConfig: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        googleDrivePath = try c.decode(String.self, forKey: .googleDrivePath)
-        iCloudDrivePath = try c.decode(String.self, forKey: .iCloudDrivePath)
-        direction = try c.decode(SyncDirection.self, forKey: .direction)
-        sweepIntervalMinutes = try c.decode(Int.self, forKey: .sweepIntervalMinutes)
-        debounceSeconds = try c.decode(Int.self, forKey: .debounceSeconds)
-        dryRun = try c.decode(Bool.self, forKey: .dryRun)
-        moveConflictsAside = try c.decode(Bool.self, forKey: .moveConflictsAside)
-        propagateDeletions = try c.decode(Bool.self, forKey: .propagateDeletions)
+        googleDrivePath = try c.decodeIfPresent(String.self, forKey: .googleDrivePath) ?? ""
+        iCloudDrivePath = try c.decodeIfPresent(String.self, forKey: .iCloudDrivePath) ?? ""
+        direction = try c.decodeIfPresent(SyncDirection.self, forKey: .direction) ?? .bidirectional
+        sweepIntervalMinutes = try c.decodeIfPresent(Int.self, forKey: .sweepIntervalMinutes) ?? 30
+        debounceSeconds = try c.decodeIfPresent(Int.self, forKey: .debounceSeconds) ?? 8
+        dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+        moveConflictsAside = try c.decodeIfPresent(Bool.self, forKey: .moveConflictsAside) ?? true
+        propagateDeletions = try c.decodeIfPresent(Bool.self, forKey: .propagateDeletions) ?? false
         autoRelaunchGoogleDrive = try c.decodeIfPresent(Bool.self, forKey: .autoRelaunchGoogleDrive) ?? false
-        excludePatterns = try c.decode([String].self, forKey: .excludePatterns)
+        excludePatterns = try c.decodeIfPresent([String].self, forKey: .excludePatterns) ?? Self.defaultExcludes
     }
+
+    static let defaultExcludes: [String] = [
+        ".DS_Store",
+        "*.tmp",
+        "*.partial",
+        "*.gdoc",
+        "*.gsheet",
+        "*.gslides",
+        "*.gform",
+        ".git",
+        "node_modules"
+    ]
 
     static var `default`: CloudSyncConfig {
         CloudSyncConfig(
-            googleDrivePath: CloudSyncService.detectGoogleDrivePath() ?? "",
-            iCloudDrivePath: CloudSyncService.detectICloudDrivePath() ?? "",
+            googleDrivePath: "",
+            iCloudDrivePath: "",
             direction: .bidirectional,
             sweepIntervalMinutes: 30,
             debounceSeconds: 8,
@@ -88,18 +100,7 @@ struct CloudSyncConfig: Codable, Equatable {
             moveConflictsAside: true,
             propagateDeletions: false,
             autoRelaunchGoogleDrive: false,
-            excludePatterns: [
-                ".DS_Store",
-                "Icon\r",
-                "*.tmp",
-                "*.partial",
-                "*.gdoc",
-                "*.gsheet",
-                "*.gslides",
-                "*.gform",
-                ".git",
-                "node_modules"
-            ]
+            excludePatterns: defaultExcludes
         )
     }
 }
@@ -113,29 +114,45 @@ struct SyncSummary: Equatable {
     var skippedCount: Int = 0
     var errors: Int = 0
     var wasDryRun: Bool = false
+    var abortedMessage: String?
 
     var totalChanges: Int {
         copiedToICloud + copiedToGoogle + deletedCount
     }
 
     var compactDescription: String {
+        if let abortedMessage {
+            return abortedMessage
+        }
+        let prefix = wasDryRun ? "Preview: " : ""
         if totalChanges == 0 && errors == 0 {
-            return "Everything in sync"
+            return prefix + "Everything is in sync"
         }
         var parts: [String] = []
-        if copiedToICloud > 0 { parts.append("↑\(copiedToICloud) iCloud") }
-        if copiedToGoogle > 0 { parts.append("↑\(copiedToGoogle) GDrive") }
-        if conflictsPreserved > 0 { parts.append("\(conflictsPreserved) conflicts saved") }
-        if errors > 0 { parts.append("\(errors) errors") }
-        return (wasDryRun ? "Dry run: " : "") + parts.joined(separator: " · ")
+        if copiedToICloud > 0 {
+            parts.append("\(copiedToICloud) copied to iCloud")
+        }
+        if copiedToGoogle > 0 {
+            parts.append("\(copiedToGoogle) copied to Google Drive")
+        }
+        if conflictsPreserved > 0 {
+            parts.append(conflictsPreserved == 1 ? "1 conflict saved" : "\(conflictsPreserved) conflicts saved")
+        }
+        if deletedCount > 0 {
+            parts.append("\(deletedCount) moved to Trash")
+        }
+        if errors > 0 {
+            parts.append(errors == 1 ? "1 error" : "\(errors) errors")
+        }
+        return prefix + parts.joined(separator: " · ")
     }
 }
 
 /// Low-energy Google Drive ↔ iCloud Drive sync engine using native macOS FSEvents
-/// with debounce coalescing and periodic safety sweeps (no busy polling).
+/// with self-event suppression, debounce coalescing, and periodic full checks.
 @MainActor
 final class CloudSyncService: ObservableObject {
-    @Published private(set) var health: ToolHealth = .idle
+    @Published private(set) var health: ToolHealth = .off
     @Published private(set) var lastSummary: SyncSummary?
     @Published private(set) var isWatching = false
 
@@ -144,6 +161,15 @@ final class CloudSyncService: ObservableObject {
     private var isSyncing = false
     private let scheduler = EnergyScheduler()
     private var activeConfig: CloudSyncConfig = .default
+    private var isEnabled = false
+
+    deinit {
+        if let stream = eventStream {
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
+    }
 
     nonisolated static func detectGoogleDrivePath() -> String? {
         let fm = FileManager.default
@@ -168,19 +194,28 @@ final class CloudSyncService: ObservableObject {
         return fm.fileExists(atPath: path.path) ? path.path : nil
     }
 
+    nonisolated static func isGoogleDriveAppInstalled() -> Bool {
+        FileManager.default.fileExists(atPath: "/Applications/Google Drive.app")
+    }
+
     func apply(enabled: Bool, config: CloudSyncConfig) {
         activeConfig = config
+        isEnabled = enabled
         stopWatching()
 
         guard enabled else {
-            health = .idle
+            health = .off
             return
         }
 
         let gValid = !config.googleDrivePath.isEmpty && FileManager.default.fileExists(atPath: config.googleDrivePath)
         let iValid = !config.iCloudDrivePath.isEmpty && FileManager.default.fileExists(atPath: config.iCloudDrivePath)
         guard gValid && iValid else {
-            health = .warning("Select both Google Drive and iCloud folders")
+            health = .warning("Folder missing")
+            return
+        }
+        guard SyncRules.areFoldersSafeToSync(first: config.googleDrivePath, second: config.iCloudDrivePath) else {
+            health = .warning("Folders cannot overlap")
             return
         }
 
@@ -189,8 +224,14 @@ final class CloudSyncService: ObservableObject {
         scheduler.schedule(identifier: "cloudsync.sweep", interval: interval, toleranceRatio: 0.25, qos: .background) { [weak self] in
             await self?.syncNow()
         }
-        health = .active
-        OrbitLogger.shared.log(.info, category: "CloudSync", "Watching Google Drive ↔ iCloud Drive")
+        health = .active(config.dryRun ? "Previewing" : "Watching")
+        OrbitLogger.shared.log(.info, category: "Cloud Sync", "Watching Google Drive and iCloud Drive")
+    }
+
+    func stop() {
+        isEnabled = false
+        stopWatching()
+        health = .off
     }
 
     func stopWatching() {
@@ -211,23 +252,37 @@ final class CloudSyncService: ObservableObject {
         let cfg = overrideConfig ?? activeConfig
         guard !isSyncing else { return }
 
-        if cfg.autoRelaunchGoogleDrive && !ProcessRunner.isProcessRunning(named: "Google Drive") {
+        let gExists = !cfg.googleDrivePath.isEmpty && FileManager.default.fileExists(atPath: cfg.googleDrivePath)
+        let iExists = !cfg.iCloudDrivePath.isEmpty && FileManager.default.fileExists(atPath: cfg.iCloudDrivePath)
+
+        // Optionally open Google Drive if it isn't running, then give it a short moment to mount
+        if cfg.autoRelaunchGoogleDrive && !isGoogleDriveRunning() {
             let appURL = URL(fileURLWithPath: "/Applications/Google Drive.app")
             if FileManager.default.fileExists(atPath: appURL.path) {
                 NSWorkspace.shared.openApplication(at: appURL, configuration: .init())
-                OrbitLogger.shared.log(.info, category: "CloudSync", "Auto-relaunched Google Drive")
+                OrbitLogger.shared.log(.info, category: "Cloud Sync", "Opened Google Drive before syncing")
+                if !gExists {
+                    try? await Task.sleep(for: .seconds(4))
+                }
             }
         }
 
-        let fm = FileManager.default
-        guard !cfg.googleDrivePath.isEmpty, fm.fileExists(atPath: cfg.googleDrivePath),
-              !cfg.iCloudDrivePath.isEmpty, fm.fileExists(atPath: cfg.iCloudDrivePath) else {
-            health = .warning("Cloud folder missing or unmounted")
+        let gReady = !cfg.googleDrivePath.isEmpty && FileManager.default.fileExists(atPath: cfg.googleDrivePath)
+        guard gReady && iExists else {
+            let summary = SyncSummary(wasDryRun: cfg.dryRun, abortedMessage: "Can't find one of the selected folders.")
+            lastSummary = summary
+            health = .warning("Folder missing")
+            return
+        }
+        guard SyncRules.areFoldersSafeToSync(first: cfg.googleDrivePath, second: cfg.iCloudDrivePath) else {
+            let summary = SyncSummary(wasDryRun: cfg.dryRun, abortedMessage: "Choose two separate, non-nested folders.")
+            lastSummary = summary
+            health = .warning("Folders overlap")
             return
         }
 
         isSyncing = true
-        health = .working("Syncing…")
+        health = .working(cfg.dryRun ? "Checking…" : "Syncing…")
 
         let summary = await Task.detached(priority: .utility) {
             Self.performDeltaSync(config: cfg)
@@ -236,12 +291,16 @@ final class CloudSyncService: ObservableObject {
         isSyncing = false
         lastSummary = summary
 
-        if summary.errors > 0 {
-            health = .warning(summary.compactDescription)
+        if summary.abortedMessage != nil || summary.errors > 0 {
+            health = .warning(summary.abortedMessage != nil ? "Paused" : "Sync errors")
         } else {
-            health = isWatching ? .active : .idle
+            health = isEnabled && isWatching ? .active(cfg.dryRun ? "Previewing" : "Watching") : (isEnabled ? .idle : .off)
         }
-        OrbitLogger.shared.log(.info, category: "CloudSync", summary.compactDescription)
+        OrbitLogger.shared.log(summary.errors > 0 ? .warning : .info, category: "Cloud Sync", summary.compactDescription)
+    }
+
+    private func isGoogleDriveRunning() -> Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.drivefs").isEmpty
     }
 
     private func startWatching(paths: [String]) {
@@ -261,17 +320,18 @@ final class CloudSyncService: ObservableObject {
             }
         }
 
-        let latency = CFTimeInterval(max(2, activeConfig.debounceSeconds))
+        // IgnoreSelf avoids echo loops from Orbit's own file copies; short kernel latency + single debounce timer.
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagIgnoreSelf)
         guard let stream = FSEventStreamCreate(
             kCFAllocatorDefault,
             callback,
             &context,
             paths as CFArray,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-            latency,
-            FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer)
+            1.5,
+            flags
         ) else {
-            OrbitLogger.shared.log(.error, category: "CloudSync", "Could not create FSEventStream")
+            OrbitLogger.shared.log(.error, category: "Cloud Sync", "Could not start folder watcher")
             return
         }
 
@@ -283,10 +343,12 @@ final class CloudSyncService: ObservableObject {
     }
 
     private func scheduleDebouncedSync() {
+        guard isWatching && isEnabled else { return }
         debounceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             Task { @MainActor in
+                guard self.isWatching && self.isEnabled else { return }
                 await self.syncNow()
             }
         }
@@ -303,15 +365,28 @@ final class CloudSyncService: ObservableObject {
         let size: Int64
     }
 
+    private struct ScanResult {
+        let files: [String: FileMeta]
+        let hadError: Bool
+    }
+
     private nonisolated static func performDeltaSync(config: CloudSyncConfig) -> SyncSummary {
         var summary = SyncSummary(wasDryRun: config.dryRun)
         let gRoot = URL(fileURLWithPath: config.googleDrivePath, isDirectory: true)
         let iRoot = URL(fileURLWithPath: config.iCloudDrivePath, isDirectory: true)
 
-        let gFiles = scanDirectory(root: gRoot, excludes: config.excludePatterns)
-        let iFiles = scanDirectory(root: iRoot, excludes: config.excludePatterns)
-        let allKeys = Set(gFiles.keys).union(iFiles.keys)
+        let gScan = scanDirectory(root: gRoot, excludes: config.excludePatterns)
+        let iScan = scanDirectory(root: iRoot, excludes: config.excludePatterns)
 
+        // Never delete files if either folder failed to enumerate.
+        if gScan.hadError || iScan.hadError {
+            summary.abortedMessage = "Skipped sync because a folder couldn't be read completely."
+            return summary
+        }
+
+        let gFiles = gScan.files
+        let iFiles = iScan.files
+        let allKeys = Set(gFiles.keys).union(iFiles.keys)
         let fm = FileManager.default
 
         for key in allKeys.sorted() {
@@ -321,7 +396,7 @@ final class CloudSyncService: ObservableObject {
             switch (gMeta, iMeta) {
             case let (g?, nil):
                 if config.direction == .iCloudToGoogle {
-                    if config.propagateDeletions {
+                    if config.propagateDeletions && !SyncRules.isConflictCopy(name: g.url.lastPathComponent) {
                         deleteSafely(g.url, dryRun: config.dryRun, summary: &summary)
                     } else {
                         summary.skippedCount += 1
@@ -337,7 +412,7 @@ final class CloudSyncService: ObservableObject {
 
             case let (nil, i?):
                 if config.direction == .googleToICloud {
-                    if config.propagateDeletions {
+                    if config.propagateDeletions && !SyncRules.isConflictCopy(name: i.url.lastPathComponent) {
                         deleteSafely(i.url, dryRun: config.dryRun, summary: &summary)
                     } else {
                         summary.skippedCount += 1
@@ -358,43 +433,41 @@ final class CloudSyncService: ObservableObject {
                     continue
                 }
 
-                // Preserve losing copy when timestamps are close & sizes differ in bidirectional mode
+                // Determine winner and loser consistently so we ALWAYS back up the file being overwritten.
+                let googleWins: Bool
+                switch config.direction {
+                case .bidirectional: googleWins = timeDelta >= 0
+                case .googleToICloud: googleWins = true
+                case .iCloudToGoogle: googleWins = false
+                }
+                let winner = googleWins ? g : i
+                let loser = googleWins ? i : g
+
+                // Preserve losing copy when both changed within 2 minutes and differ in size
                 if config.direction == .bidirectional && config.moveConflictsAside && abs(timeDelta) < 120 && g.size != i.size {
-                    let olderURL = timeDelta >= 0 ? i.url : g.url
-                    let conflictURL = conflictCopyURL(for: olderURL)
                     if !config.dryRun {
-                        try? fm.copyItem(at: olderURL, to: conflictURL)
+                        let conflictURL = SyncRules.conflictCopyURL(for: loser.url)
+                        do {
+                            try fm.copyItem(at: loser.url, to: conflictURL)
+                            summary.conflictsPreserved += 1
+                        } catch {
+                            // Abort overwriting if the backup copy could not be saved
+                            summary.errors += 1
+                            continue
+                        }
+                    } else {
+                        summary.conflictsPreserved += 1
                     }
-                    summary.conflictsPreserved += 1
                 }
 
-                switch config.direction {
-                case .bidirectional:
-                    if timeDelta > 0 {
-                        if copyFile(from: g.url, to: i.url, mtime: g.modificationDate, dryRun: config.dryRun) {
-                            summary.copiedToICloud += 1
-                        } else {
-                            summary.errors += 1
-                        }
-                    } else {
-                        if copyFile(from: i.url, to: g.url, mtime: i.modificationDate, dryRun: config.dryRun) {
-                            summary.copiedToGoogle += 1
-                        } else {
-                            summary.errors += 1
-                        }
-                    }
-                case .googleToICloud:
-                    if copyFile(from: g.url, to: i.url, mtime: g.modificationDate, dryRun: config.dryRun) {
+                if copyFile(from: winner.url, to: loser.url, mtime: winner.modificationDate, dryRun: config.dryRun) {
+                    if googleWins {
                         summary.copiedToICloud += 1
                     } else {
-                        summary.errors += 1
-                    }
-                case .iCloudToGoogle:
-                    if copyFile(from: i.url, to: g.url, mtime: i.modificationDate, dryRun: config.dryRun) {
                         summary.copiedToGoogle += 1
-                    } else {
-                        summary.errors += 1
                     }
+                } else {
+                    summary.errors += 1
                 }
 
             case (nil, nil):
@@ -404,23 +477,36 @@ final class CloudSyncService: ObservableObject {
         return summary
     }
 
-    private nonisolated static func scanDirectory(root: URL, excludes: [String]) -> [String: FileMeta] {
+    private nonisolated static func scanDirectory(root: URL, excludes: [String]) -> ScanResult {
         var result: [String: FileMeta] = [:]
+        var hadError = false
         let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .contentModificationDateKey, .fileSizeKey]
+        let keys: [URLResourceKey] = [
+            .isRegularFileKey,
+            .isDirectoryKey,
+            .contentModificationDateKey,
+            .fileSizeKey,
+            .isUbiquitousItemKey,
+            .ubiquitousItemDownloadingStatusKey
+        ]
         guard let enumerator = fm.enumerator(
             at: root,
             includingPropertiesForKeys: keys,
             options: [.skipsPackageDescendants],
-            errorHandler: nil
+            errorHandler: { _, _ in
+                hadError = true
+                return true
+            }
         ) else {
-            return result
+            return ScanResult(files: [:], hadError: true)
         }
 
         let rootPath = root.standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+
         for case let fileURL as URL in enumerator {
             let name = fileURL.lastPathComponent
-            if shouldExclude(name: name, patterns: excludes) {
+            if SyncRules.shouldExclude(name: name, patterns: excludes) || SyncRules.isConflictCopy(name: name) {
                 if (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
                     enumerator.skipDescendants()
                 }
@@ -433,10 +519,16 @@ final class CloudSyncService: ObservableObject {
                 continue
             }
 
+            // Skip evicted iCloud placeholders to avoid triggering huge surprise downloads
+            if values.isUbiquitousItem == true,
+               let status = values.ubiquitousItemDownloadingStatus,
+               status == .notDownloaded {
+                continue
+            }
+
             let fullPath = fileURL.standardizedFileURL.path
-            guard fullPath.hasPrefix(rootPath) else { continue }
-            var relative = String(fullPath.dropFirst(rootPath.count))
-            if relative.hasPrefix("/") { relative.removeFirst() }
+            guard fullPath.hasPrefix(rootPrefix) else { continue }
+            let relative = String(fullPath.dropFirst(rootPrefix.count))
             guard !relative.isEmpty else { continue }
 
             result[relative] = FileMeta(
@@ -446,19 +538,16 @@ final class CloudSyncService: ObservableObject {
                 size: Int64(values.fileSize ?? 0)
             )
         }
-        return result
-    }
-
-    private nonisolated static func shouldExclude(name: String, patterns: [String]) -> Bool {
-        SyncRules.shouldExclude(name: name, patterns: patterns)
+        return ScanResult(files: result, hadError: hadError)
     }
 
     private nonisolated static func copyFile(from src: URL, to dst: URL, mtime: Date, dryRun: Bool) -> Bool {
         if dryRun { return true }
         let fm = FileManager.default
+        let tmp = dst.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).orbit-tmp")
+        defer { try? fm.removeItem(at: tmp) }
         do {
             try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let tmp = dst.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).orbit-tmp")
             try fm.copyItem(at: src, to: tmp)
             if fm.fileExists(atPath: dst.path) {
                 _ = try fm.replaceItemAt(dst, withItemAt: tmp)
@@ -483,9 +572,5 @@ final class CloudSyncService: ObservableObject {
         } catch {
             summary.errors += 1
         }
-    }
-
-    private nonisolated static func conflictCopyURL(for original: URL) -> URL {
-        SyncRules.conflictCopyURL(for: original)
     }
 }

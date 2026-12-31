@@ -3,8 +3,15 @@ import IOKit.ps
 
 /// Energy-efficient background scheduler built on NSBackgroundActivityScheduler.
 /// Lets macOS coalesce wakeups and honor App Nap for minimal CPU & battery impact.
+@MainActor
 final class EnergyScheduler {
     private var schedulers: [String: NSBackgroundActivityScheduler] = [:]
+
+    deinit {
+        for (_, scheduler) in schedulers {
+            scheduler.invalidate()
+        }
+    }
 
     func schedule(
         identifier: String,
@@ -15,12 +22,17 @@ final class EnergyScheduler {
     ) {
         cancel(identifier: identifier)
 
+        let clampedInterval = max(60, interval)
         let scheduler = NSBackgroundActivityScheduler(identifier: "dev.nhm7.orbit.\(identifier)")
         scheduler.repeats = true
-        scheduler.interval = max(60, interval)
-        scheduler.tolerance = max(15, interval * toleranceRatio)
+        scheduler.interval = clampedInterval
+        scheduler.tolerance = max(15, clampedInterval * toleranceRatio)
         scheduler.qualityOfService = qos
-        scheduler.schedule { completion in
+        scheduler.schedule { [weak scheduler] completion in
+            if scheduler?.shouldDefer == true {
+                completion(.deferred)
+                return
+            }
             Task(priority: .utility) {
                 await action()
                 completion(.finished)
@@ -42,11 +54,11 @@ final class EnergyScheduler {
     }
 
     /// Returns true on desktop Macs (Mac mini, Studio, iMac) or when a MacBook is plugged in.
-    static func isOnACPower() -> Bool {
+    nonisolated static func isOnACPower() -> Bool {
         guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef],
               !sources.isEmpty else {
-            return true // Desktop Mac without battery
+            return true
         }
         for source in sources {
             guard let desc = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any],

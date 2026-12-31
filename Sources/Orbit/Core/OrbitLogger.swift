@@ -29,7 +29,8 @@ final class OrbitLogger: ObservableObject {
     }()
 
     var logFileURL: URL {
-        let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
+        let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library", isDirectory: true)
         return base.appendingPathComponent("Logs/Orbit/orbit.log", isDirectory: false)
     }
 
@@ -62,7 +63,9 @@ final class OrbitLogger: ObservableObject {
         if let attrs = try? fm.attributesOfItem(atPath: logFileURL.path),
            let size = attrs[.size] as? UInt64,
            size > maxFileBytes {
-            try? fm.removeItem(at: logFileURL)
+            let rotatedURL = dir.appendingPathComponent("orbit.log.1")
+            try? fm.removeItem(at: rotatedURL)
+            try? fm.moveItem(at: logFileURL, to: rotatedURL)
         }
 
         let line = "[\(formatter.string(from: entry.timestamp))] [\(entry.level.rawValue)] [\(entry.category)] \(entry.message)\n"

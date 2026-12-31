@@ -2,7 +2,8 @@ import Foundation
 
 enum ConfigStore {
     static var supportDirectory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
         return base.appendingPathComponent("Orbit", isDirectory: true)
     }
 
@@ -21,7 +22,11 @@ enum ConfigStore {
             decoder.dateDecodingStrategy = .iso8601
             return try decoder.decode(OrbitConfig.self, from: data)
         } catch {
-            OrbitLogger.shared.log(.warning, category: "Config", "Failed to decode config, using defaults: \(error.localizedDescription)")
+            // Preserve unreadable config before falling back to defaults so users never lose settings silently.
+            let backupURL = supportDirectory.appendingPathComponent("config.json.bak")
+            try? fm.removeItem(at: backupURL)
+            try? fm.copyItem(at: configURL, to: backupURL)
+            OrbitLogger.shared.log(.warning, category: "Config", "Could not read config.json (backed up to config.json.bak): \(error.localizedDescription)")
             return OrbitConfig()
         }
     }

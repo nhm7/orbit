@@ -1,6 +1,6 @@
 import Foundation
 
-public struct ParsedPmset: Equatable {
+public struct ParsedPmset: Equatable, Sendable {
     public var sleepMinutes: String = "—"
     public var displaySleepMinutes: String = "—"
     public var wakeOnNetwork: String = "—"
@@ -18,23 +18,44 @@ public struct ParsedPmset: Equatable {
         self.autoRestartOnPowerLoss = autoRestartOnPowerLoss
     }
 
+    /// Parses either `pmset -g` or `pmset -g custom` (prefers AC Power section when present).
     public static func parse(_ rawOutput: String) -> ParsedPmset {
+        let lines = rawOutput.split(separator: "\n").map(String.init)
+        var relevantLines: [String] = []
+
+        if let acIndex = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("ac power:") }) {
+            for line in lines[(acIndex + 1)...] {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasSuffix(":") { break }
+                relevantLines.append(trimmed)
+            }
+        } else {
+            relevantLines = lines.map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+
         var result = ParsedPmset()
-        for line in rawOutput.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+        for trimmed in relevantLines {
             let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
             guard parts.count >= 2 else { continue }
             let key = String(parts[0])
             let value = String(parts[1])
             switch key {
             case "sleep":
-                result.sleepMinutes = value == "0" ? "Never" : "\(value)m"
+                if let mins = Int(value) {
+                    result.sleepMinutes = mins == 0 ? "Never" : "\(mins) min"
+                }
             case "displaysleep":
-                result.displaySleepMinutes = value == "0" ? "Never" : "\(value)m"
+                if let mins = Int(value) {
+                    result.displaySleepMinutes = mins == 0 ? "Never" : "\(mins) min"
+                }
             case "womp":
-                result.wakeOnNetwork = value == "1" ? "On" : "Off"
+                if value == "1" || value == "0" {
+                    result.wakeOnNetwork = value == "1" ? "On" : "Off"
+                }
             case "autorestart":
-                result.autoRestartOnPowerLoss = value == "1" ? "On" : "Off"
+                if value == "1" || value == "0" {
+                    result.autoRestartOnPowerLoss = value == "1" ? "On" : "Off"
+                }
             default:
                 break
             }

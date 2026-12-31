@@ -19,32 +19,32 @@ enum ToolID: String, CaseIterable, Identifiable, Codable {
 
     var subtitle: String {
         switch self {
-        case .cloudSync: return "Google Drive ↔ iCloud Drive"
-        case .power: return "Display & 24×7 server power"
-        case .upgrade: return "Security-delayed updates"
-        case .cleaner: return "Unused cache maintenance"
+        case .cloudSync: return "Keep Google Drive & iCloud Drive matching"
+        case .power: return "Prevent your Mac or screen from sleeping"
+        case .upgrade: return "Update apps & tools after a safety wait"
+        case .cleaner: return "Remove old, unused temporary caches"
         }
     }
 
     var symbolName: String {
         switch self {
         case .cloudSync: return "arrow.triangle.2.circlepath.icloud"
-        case .power: return "bolt.shield"
+        case .power: return "cup.and.saucer"
         case .upgrade: return "arrow.down.circle"
-        case .cleaner: return "sparkles"
+        case .cleaner: return "internaldrive"
         }
     }
 
     var accentColor: Color {
         switch self {
         case .cloudSync: return OrbitTheme.syncBlue
-        case .power: return OrbitTheme.powerAmber
+        case .power: return OrbitTheme.powerOrange
         case .upgrade: return OrbitTheme.upgradeIndigo
-        case .cleaner: return OrbitTheme.cleanerMint
+        case .cleaner: return OrbitTheme.cleanerTeal
         }
     }
 
-    /// Sensible Apple HIG menu bar defaults: only quick-access tools appear initially.
+    /// Sensible defaults: only quick-access tools start inside Orbit's menu bar popover.
     var defaultShowInMenuBar: Bool {
         switch self {
         case .cloudSync: return true
@@ -67,19 +67,28 @@ enum ConfigMode: String, CaseIterable, Codable, Identifiable {
         case .advanced: return "Advanced"
         }
     }
+
+    var helpText: String {
+        switch self {
+        case .basic: return "Shows everyday settings only"
+        case .advanced: return "Shows schedules, filters, and system options"
+        }
+    }
 }
 
 enum ToolHealth: Equatable {
+    case off
     case idle
-    case active
+    case active(String = "Active")
     case working(String)
     case warning(String)
     case error(String)
 
     var label: String {
         switch self {
-        case .idle: return "Idle"
-        case .active: return "Active"
+        case .off: return "Off"
+        case .idle: return "Waiting"
+        case .active(let msg): return msg
         case .working(let msg): return msg
         case .warning(let msg): return msg
         case .error(let msg): return msg
@@ -88,10 +97,11 @@ enum ToolHealth: Equatable {
 
     var color: Color {
         switch self {
+        case .off: return .secondary
         case .idle: return .secondary
-        case .active: return OrbitTheme.cleanerMint
+        case .active: return OrbitTheme.statusGreen
         case .working: return OrbitTheme.syncBlue
-        case .warning: return OrbitTheme.powerAmber
+        case .warning: return OrbitTheme.statusAmber
         case .error: return OrbitTheme.alertCoral
         }
     }
@@ -109,7 +119,7 @@ struct ToolPreferences: Codable, Equatable {
 
     static func defaults(for id: ToolID) -> ToolPreferences {
         ToolPreferences(
-            enabled: id == .power ? false : false,
+            enabled: false,
             showInMenuBar: id.defaultShowInMenuBar,
             configMode: .basic
         )
@@ -118,7 +128,6 @@ struct ToolPreferences: Codable, Equatable {
 
 struct OrbitConfig: Codable, Equatable {
     var version: Int = 1
-    var launchAtLogin: Bool = false
     var notificationsEnabled: Bool = true
     var showDockIconWhenWindowOpen: Bool = true
     var toolPreferences: [String: ToolPreferences] = [:]
@@ -126,6 +135,31 @@ struct OrbitConfig: Codable, Equatable {
     var power: PowerConfig = .default
     var upgrade: UpgradeConfig = .default
     var cleaner: CleanerConfig = .default
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case notificationsEnabled
+        case showDockIconWhenWindowOpen
+        case toolPreferences
+        case cloudSync
+        case power
+        case upgrade
+        case cleaner
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        notificationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .notificationsEnabled) ?? true
+        showDockIconWhenWindowOpen = try c.decodeIfPresent(Bool.self, forKey: .showDockIconWhenWindowOpen) ?? true
+        toolPreferences = try c.decodeIfPresent([String: ToolPreferences].self, forKey: .toolPreferences) ?? [:]
+        cloudSync = try c.decodeIfPresent(CloudSyncConfig.self, forKey: .cloudSync) ?? .default
+        power = try c.decodeIfPresent(PowerConfig.self, forKey: .power) ?? .default
+        upgrade = try c.decodeIfPresent(UpgradeConfig.self, forKey: .upgrade) ?? .default
+        cleaner = try c.decodeIfPresent(CleanerConfig.self, forKey: .cleaner) ?? .default
+    }
 
     mutating func preferences(for id: ToolID) -> ToolPreferences {
         if let existing = toolPreferences[id.rawValue] {

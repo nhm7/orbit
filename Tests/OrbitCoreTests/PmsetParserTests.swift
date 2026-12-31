@@ -13,7 +13,27 @@ final class PmsetParserTests: XCTestCase {
         """
         let parsed = ParsedPmset.parse(sample)
         XCTAssertEqual(parsed.sleepMinutes, "Never")
-        XCTAssertEqual(parsed.displaySleepMinutes, "10m")
+        XCTAssertEqual(parsed.displaySleepMinutes, "10 min")
+        XCTAssertEqual(parsed.wakeOnNetwork, "On")
+        XCTAssertEqual(parsed.autoRestartOnPowerLoss, "On")
+    }
+
+    func testPrefersACPowerSectionInCustomOutput() {
+        let sample = """
+        Battery Power:
+         sleep                1
+         displaysleep         2
+         womp                 0
+         autorestart          0
+        AC Power:
+         sleep                0
+         displaysleep         10
+         womp                 1
+         autorestart          1
+        """
+        let parsed = ParsedPmset.parse(sample)
+        XCTAssertEqual(parsed.sleepMinutes, "Never")
+        XCTAssertEqual(parsed.displaySleepMinutes, "10 min")
         XCTAssertEqual(parsed.wakeOnNetwork, "On")
         XCTAssertEqual(parsed.autoRestartOnPowerLoss, "On")
     }

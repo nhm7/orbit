@@ -14,20 +14,34 @@ struct ToolIconBadge: View {
                 .foregroundStyle(color)
         }
         .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 
 struct StatusPill: View {
     let health: ToolHealth
 
+    private var textColor: Color {
+        switch health {
+        case .warning, .error: return health.color
+        default: return .secondary
+        }
+    }
+
     var body: some View {
         HStack(spacing: 5) {
-            Circle()
-                .fill(health.color)
-                .frame(width: 6, height: 6)
+            if health.isBusy {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.75)
+            } else {
+                Circle()
+                    .fill(health.color)
+                    .frame(width: 6, height: 6)
+            }
             Text(health.label)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(textColor)
                 .lineLimit(1)
         }
         .padding(.horizontal, 8)
@@ -36,51 +50,68 @@ struct StatusPill: View {
             Capsule(style: .continuous)
                 .fill(Color.primary.opacity(0.05))
         )
+        .help(health.label)
+        .accessibilityElement(children: .combine)
     }
 }
 
 struct ToolHeaderView: View {
     @EnvironmentObject private var store: OrbitStore
     let tool: ToolID
+    var explanation: String? = nil
 
     var body: some View {
-        HStack(alignment: .center, spacing: 14) {
-            ToolIconBadge(symbolName: tool.symbolName, color: tool.accentColor, size: 42)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 14) {
+                ToolIconBadge(symbolName: tool.symbolName, color: tool.accentColor, size: 42)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(tool.title)
                         .font(.title2.weight(.semibold))
-                    StatusPill(health: store.health(for: tool))
+                        .layoutPriority(1)
+                    HStack(spacing: 8) {
+                        StatusPill(health: store.health(for: tool))
+                        Text(tool.subtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
                 }
-                Text(tool.subtitle)
-                    .font(.subheadline)
+
+                Spacer(minLength: 12)
+
+                Picker("Mode", selection: Binding(
+                    get: { store.configMode(for: tool) },
+                    set: { store.setConfigMode($0, for: tool) }
+                )) {
+                    ForEach(ConfigMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .help("Switch between Basic everyday controls and Advanced settings")
+                .accessibilityLabel("\(tool.title) detail level")
+
+                Toggle(store.isEnabled(tool) ? "On" : "Off", isOn: Binding(
+                    get: { store.isEnabled(tool) },
+                    set: { store.setEnabled($0, for: tool) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .help(store.isEnabled(tool) ? "Turn off \(tool.title)" : "Turn on \(tool.title)")
+                .accessibilityLabel("Enable \(tool.title)")
+            }
+
+            if let explanation {
+                Text(explanation)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-
-            Spacer()
-
-            Picker("Mode", selection: Binding(
-                get: { store.configMode(for: tool) },
-                set: { store.setConfigMode($0, for: tool) }
-            )) {
-                ForEach(ConfigMode.allCases) { mode in
-                    Text(mode.label).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
-
-            Toggle("Enabled", isOn: Binding(
-                get: { store.isEnabled(tool) },
-                set: { store.setEnabled($0, for: tool) }
-            ))
-            .toggleStyle(.switch)
-            .labelsHidden()
-            .help("Enable or disable \(tool.title)")
         }
-        .padding(.bottom, 6)
+        .padding(.bottom, 4)
     }
 }
 
@@ -108,15 +139,21 @@ struct MenuBarPinToggle: View {
 
     var body: some View {
         HStack {
-            Label("Show in Menu Bar", systemImage: "menubar.rectangle")
-                .font(.subheadline.weight(.medium))
-            Spacer()
-            Toggle("Show in Menu Bar", isOn: Binding(
+            VStack(alignment: .leading, spacing: 2) {
+                Label("Show in Orbit Menu", systemImage: "menubar.rectangle")
+                    .font(.subheadline.weight(.medium))
+                Text("Shows a quick toggle inside Orbit's menu bar popover. Hiding it doesn't turn the tool off.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 12)
+            Toggle("Show in Orbit Menu", isOn: Binding(
                 get: { store.isShownInMenuBar(tool) },
                 set: { store.setShowInMenuBar($0, for: tool) }
             ))
             .toggleStyle(.switch)
             .labelsHidden()
+            .accessibilityLabel("Show \(tool.title) in Orbit Menu")
         }
     }
 }

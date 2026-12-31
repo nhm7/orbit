@@ -20,9 +20,12 @@ struct MainWindowView: View {
                             Text(tool.title)
                             Spacer()
                             if store.isEnabled(tool) {
+                                let health = store.health(for: tool)
                                 Circle()
-                                    .fill(store.health(for: tool).color)
+                                    .fill(health.color)
                                     .frame(width: 6, height: 6)
+                                    .help(health.label)
+                                    .accessibilityLabel(health.label)
                             }
                         }
                         .tag(SidebarItem.tool(tool))
@@ -30,7 +33,7 @@ struct MainWindowView: View {
                 }
 
                 Section("System") {
-                    Label("Activity", systemImage: "list.bullet.rectangle")
+                    Label("Activity Log", systemImage: "list.bullet.rectangle")
                         .tag(SidebarItem.activity)
                     Label("Settings", systemImage: "gearshape")
                         .tag(SidebarItem.settings)
@@ -42,9 +45,11 @@ struct MainWindowView: View {
             ScrollView {
                 detailView
                     .padding(OrbitTheme.contentPadding)
+                    .frame(maxWidth: 960, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             }
             .background(Color(nsColor: .windowBackgroundColor))
+            .navigationTitle(store.selectedSidebarItem.navigationTitle)
         }
     }
 

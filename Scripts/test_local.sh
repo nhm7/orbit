@@ -61,14 +61,14 @@ fi
 echo "==> 6. Static Swift hygiene checks"
 python3 - <<'EOF'
 import pathlib, re, sys
+strip_re = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', re.S)
 bad = 0
 for p in sorted(list(pathlib.Path("Sources").rglob("*.swift")) + list(pathlib.Path("Tests").rglob("*.swift"))):
-    text = p.read_text()
-    # Strip string literals & comments lightly for delimiter sanity
-    if text.count("{") != text.count("}"):
+    code = strip_re.sub("", p.read_text())
+    if code.count("{") != code.count("}"):
         print(f"    ERROR: Unbalanced braces in {p}")
         bad += 1
-    if text.count("(") != text.count(")"):
+    if code.count("(") != code.count(")"):
         print(f"    ERROR: Unbalanced parentheses in {p}")
         bad += 1
 if bad:
