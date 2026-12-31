@@ -46,6 +46,10 @@ brew tap nhm7/orbit https://github.com/nhm7/orbit
 brew install --cask orbit
 ```
 
+### Direct Download (DMG Installer)
+
+Download `Orbit-<version>-arm64.dmg` from the [latest GitHub Release](https://github.com/nhm7/orbit/releases/latest), open it, and drag **Orbit.app** into **Applications**.
+
 ### Build from Source
 
 Requires **macOS 26+ (Tahoe)** on **Apple Silicon (`arm64`)** and Xcode Command Line Tools:

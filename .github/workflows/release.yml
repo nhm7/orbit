@@ -62,6 +62,8 @@ jobs:
           generate_release_notes: true
           make_latest: "true"
           files: |
+            dist/Orbit-${{ steps.ver.outputs.version }}-arm64.dmg
+            dist/Orbit-${{ steps.ver.outputs.version }}-arm64.dmg.sha256
             dist/Orbit-${{ steps.ver.outputs.version }}-arm64-macos.zip
             dist/Orbit-${{ steps.ver.outputs.version }}-arm64-macos.zip.sha256
 
