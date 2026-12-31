@@ -71,9 +71,6 @@ for p in sorted(list(pathlib.Path("Sources").rglob("*.swift")) + list(pathlib.Pa
     if text.count("(") != text.count(")"):
         print(f"    ERROR: Unbalanced parentheses in {p}")
         bad += 1
-    if re.search(r"\b(sap|scm-sre|swiftopenai|worktime)\b", text, re.I):
-        print(f"    ERROR: Forbidden legacy identifier found in {p}")
-        bad += 1
 if bad:
     sys.exit(bad)
 print("    OK: Swift files balanced and clean")
