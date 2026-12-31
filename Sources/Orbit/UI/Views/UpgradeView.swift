@@ -8,12 +8,11 @@ struct UpgradeView: View {
     @State private var showMoreOptions = false
 
     private var toolItems: [UpgradeItem] {
-        store.upgrade.items.filter { $0.source != .macOS }
+        store.upgrade.enabledItems.filter { $0.source != .macOS }
     }
 
     private var eligibleItems: [UpgradeItem] {
         toolItems.filter {
-            guard store.config.upgrade.enabledSourceIDs.contains($0.source.rawValue) else { return false }
             if case .eligible = $0.status { return true }
             return false
         }
@@ -29,6 +28,10 @@ struct UpgradeView: View {
 
     private var hasCaskUpdates: Bool {
         eligibleItems.contains { $0.source == .homebrewCask }
+    }
+
+    private var hasHomebrewUpdates: Bool {
+        eligibleItems.contains { $0.source == .homebrew || $0.source == .homebrewCask }
     }
 
     private var isBusy: Bool {
@@ -47,7 +50,7 @@ struct UpgradeView: View {
                     HStack(spacing: 12) {
                         summaryBlock
                         Spacer()
-                        actionButtons
+                        actionButtons.fixedSize()
                     }
                     VStack(alignment: .leading, spacing: 12) {
                         summaryBlock
@@ -57,20 +60,20 @@ struct UpgradeView: View {
             }
 
             if let statusMessage = store.upgrade.statusMessage {
-                let isWarning = statusMessage.localizedCaseInsensitiveContains("couldn't")
-                    || statusMessage.localizedCaseInsensitiveContains("failed")
-                    || statusMessage.localizedCaseInsensitiveContains("plug in")
+                let isWarning = store.upgrade.statusIsWarning
                 OrbitCard {
                     HStack(spacing: 8) {
                         Image(systemName: isWarning ? "exclamationmark.triangle" : "info.circle")
                             .foregroundStyle(isWarning ? OrbitTheme.statusAmber : OrbitTheme.upgradeIndigo)
+                            .accessibilityHidden(true)
                         Text(statusMessage)
                             .font(.caption)
                     }
                 }
             }
 
-            if let macLabel = store.upgrade.pendingMacOSUpdateLabel {
+            if store.config.upgrade.checkMacOSUpdates, let macLabel = store.upgrade.pendingMacOSUpdateLabel {
+                let alreadyDownloaded = store.config.upgrade.lastDownloadedMacOSUpdateLabel == macLabel
                 OrbitCard {
                     HStack {
                         Image(systemName: "desktopcomputer.and.arrow.down")
@@ -81,23 +84,26 @@ struct UpgradeView: View {
                             Text("macOS Update Available")
                                 .font(.headline)
                             Text(store.upgrade.macOSUpdateDaysSeen > 0
-                                 ? "\(macLabel) · waiting \(store.upgrade.macOSUpdateDaysSeen) day\(store.upgrade.macOSUpdateDaysSeen == 1 ? "" : "s")"
-                                 : macLabel)
+                                 ? "\(macLabel) · waiting \(store.upgrade.macOSUpdateDaysSeen) day\(store.upgrade.macOSUpdateDaysSeen == 1 ? "" : "s")\(alreadyDownloaded ? " · downloaded" : "")"
+                                 : "\(macLabel)\(alreadyDownloaded ? " · downloaded" : "")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Download…") {
-                            showMacOSDownloadConfirm = true
+                        if !alreadyDownloaded {
+                            Button("Download…") {
+                                showMacOSDownloadConfirm = true
+                            }
+                            .controlSize(.small)
+                            .disabled(isBusy)
                         }
-                        .controlSize(.small)
-                        .disabled(isBusy)
 
                         Button("Open System Settings") {
                             store.upgrade.openMacOSSoftwareUpdateSettings()
                         }
                         .controlSize(.small)
                         .buttonStyle(.borderedProminent)
+                        .tint(OrbitTheme.upgradeIndigo)
                     }
                 }
             }
@@ -120,7 +126,7 @@ struct UpgradeView: View {
                              ? "Checking for updates…"
                              : (store.upgrade.lastCheckedAt == nil
                                 ? "Haven't checked yet. Click Check Now to see available updates."
-                                : (store.upgrade.statusMessage == nil ? "No updates found." : "Some checks may not have finished. See the message above.")))
+                                : (store.upgrade.statusIsWarning ? "Some checks may not have finished. See the message above." : "No updates found.")))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 8)
@@ -203,7 +209,7 @@ struct UpgradeView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Wait before installing new updates")
                                     .font(.subheadline.weight(.medium))
-                                Text("For Homebrew, the wait starts when Orbit first sees an update. A manual Homebrew update may install a newer version than the one checked.")
+                                Text("npm, uv, and Claude Code wait from each release's publish date. For Homebrew, the wait starts when Orbit first sees an update, and manual Homebrew updates install the latest available version.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -250,8 +256,8 @@ struct UpgradeView: View {
 
                         Divider()
 
-                        Toggle("Only check and install when plugged into power", isOn: binding(\.onlyOnACPower))
-                        Toggle("Download waiting macOS updates automatically after reminder", isOn: binding(\.autoInitiateMacOSUpdate))
+                        Toggle("Only run scheduled checks and installs when plugged into power", isOn: binding(\.onlyOnACPower))
+                        Toggle("Download waiting macOS updates automatically during scheduled checks", isOn: binding(\.autoInitiateMacOSUpdate))
                     }
                     .padding(.top, 12)
                 }
@@ -276,7 +282,9 @@ struct UpgradeView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text((hasCaskUpdates ? "Some apps may close while updating. " : "")
-                 + "Homebrew and native Claude Code may install a newer version than the one checked. Review the results after updating.")
+                 + (hasHomebrewUpdates
+                    ? "Homebrew may install a newer version than the one checked. Review the results after updating."
+                    : "Selected npm, uv, and Claude Code updates install the checked version."))
         }
         .confirmationDialog(
             "Download macOS Update?",
@@ -295,13 +303,15 @@ struct UpgradeView: View {
     private var summaryBlock: some View {
         let waitText = UpgradePolicy.formatWaitDuration(hours: store.config.upgrade.cooldownHours)
         return VStack(alignment: .leading, spacing: 2) {
-            Text(store.config.upgrade.cooldownHours < 1 ? "No wait before updating" : "\(waitText) wait before updating")
+            Text(store.config.upgrade.cooldownHours < 1 ? "No wait before updating" : "Wait \(waitText) before updating")
                 .font(.headline)
             Text(!hasAnyEnabledSource
                  ? "Select at least one tool below to check for updates."
-                 : (store.config.upgrade.autoUpgradeEnabled
-                    ? "Ready npm and uv updates install automatically; other updates need approval."
-                    : "Orbit checks and waits for you to approve."))
+                 : (!store.isEnabled(.upgrade)
+                    ? "Automatic checks are off. Click Check Now to check manually."
+                    : (store.config.upgrade.autoUpgradeEnabled
+                       ? "Ready npm and uv updates install automatically; other updates need approval."
+                       : "Orbit checks automatically and waits for you to approve.")))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -309,17 +319,21 @@ struct UpgradeView: View {
 
     private var actionButtons: some View {
         HStack(spacing: 8) {
+            if isBusy {
+                ProgressView().controlSize(.small)
+                Text(store.serviceHealth(for: .upgrade).label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Cancel") {
+                    store.upgrade.cancelActiveRun()
+                }
+                .controlSize(.small)
+            }
+
             Button {
                 Task { await store.upgrade.checkForUpdates(config: store.config.upgrade) }
             } label: {
-                if isBusy {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text(store.serviceHealth(for: .upgrade).label)
-                    }
-                } else {
-                    Label("Check Now", systemImage: "arrow.clockwise")
-                }
+                Label("Check Now", systemImage: "arrow.clockwise")
             }
             .disabled(isBusy || !hasAnyEnabledSource)
 

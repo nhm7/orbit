@@ -62,12 +62,18 @@ private struct OverviewToolCard: View {
             }
             return tool.subtitle
         case .upgrade:
-            if let macLabel = store.upgrade.pendingMacOSUpdateLabel {
-                return "macOS update: \(macLabel)"
+            let ready = store.upgrade.enabledItems.filter { if case .eligible = $0.status { return true }; return false }.count
+            if let macLabel = store.upgrade.pendingMacOSUpdateLabel, store.config.upgrade.checkMacOSUpdates {
+                return ready > 0
+                    ? "\(ready) update\(ready == 1 ? "" : "s") ready · macOS update available"
+                    : "macOS update: \(macLabel)"
             }
-            let ready = store.upgrade.items.filter { if case .eligible = $0.status { return true }; return false }.count
             if ready > 0 {
                 return "\(ready) update\(ready == 1 ? "" : "s") ready to install."
+            }
+            let waiting = store.upgrade.enabledItems.filter { if case .coolingDown = $0.status { return true }; return false }.count
+            if waiting > 0 {
+                return "\(waiting) update\(waiting == 1 ? "" : "s") still in wait period."
             }
             return tool.subtitle
         case .cleaner:
@@ -75,9 +81,12 @@ private struct OverviewToolCard: View {
                 return store.cleaner.lastActionWasClean ? "Cleanup cancelled; some files may have been removed." : "Scan cancelled."
             }
             if store.cleaner.lastActionWasClean {
-                return store.cleaner.lastCleanedBytes > 0
-                    ? "Cleaned \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
-                    : "Scan again to check for old files."
+                if store.cleaner.lastCleanedBytes > 0 {
+                    let verb = store.cleaner.lastCleanedMovedToTrash == true ? "Moved to Trash" : "Cleaned"
+                    return "\(verb) \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
+                }
+                let errorCount = store.cleaner.reports.reduce(0) { $0 + $1.errorCount }
+                return errorCount > 0 ? "Some files couldn't be removed." : "Scan again to check for old files."
             }
             let selected = Set(store.cleaner.availableTargets.filter { store.config.cleaner.isTargetEnabled($0) })
             guard store.cleaner.lastScannedMinDays == store.config.cleaner.minUnusedDays,
@@ -108,6 +117,8 @@ private struct OverviewToolCard: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
+                Spacer(minLength: 0)
+
                 HStack {
                     StatusPill(health: store.health(for: tool))
                     Spacer()
@@ -119,5 +130,6 @@ private struct OverviewToolCard: View {
                 }
             }
         }
+        .frame(maxHeight: .infinity)
     }
 }

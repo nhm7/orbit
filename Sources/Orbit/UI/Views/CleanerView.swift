@@ -33,7 +33,7 @@ struct CleanerView: View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .cleaner,
-                explanation: "Finds old cache files from supported tools. Orbit skips tools it detects as running. Turning Cleaner on also schedules automatic cleanup."
+                explanation: "Finds old cache files from supported tools. Orbit skips tools it detects as running. Turning Automatic cleanup on schedules recurring cleanup."
             )
 
             OrbitCard {
@@ -41,7 +41,7 @@ struct CleanerView: View {
                     HStack(spacing: 12) {
                         summaryBlock
                         Spacer()
-                        actionButtons
+                        actionButtons.fixedSize()
                     }
                     VStack(alignment: .leading, spacing: 12) {
                         summaryBlock
@@ -52,50 +52,52 @@ struct CleanerView: View {
 
             OrbitCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("What to clean")
-                            .font(.headline)
-                        Text("Only Claude Code temporary files and Cargo downloads are supported. Other caches are left alone. Files modified in the last \(store.config.cleaner.minUnusedDays) days are kept.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("What to clean")
+                                .font(.headline)
+                            Text("Only Claude Code temporary files and Cargo downloads are supported. Other caches are left alone. Files modified in the last \(max(1, store.config.cleaner.minUnusedDays)) days are kept.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Re-detect") {
+                            Task { await store.cleaner.detectAvailableTargets() }
+                        }
+                        .controlSize(.small)
+                        .disabled(isBusy)
                     }
 
                     if detectedTargets.isEmpty {
-                        HStack {
-                            Text("No supported tool caches were found on this Mac.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Re-detect") {
-                                Task { await store.cleaner.detectAvailableTargets() }
-                            }
-                            .controlSize(.small)
-                        }
-                        .padding(.vertical, 8)
+                        Text("No supported tool caches were found on this Mac.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 8)
                     } else {
                         ForEach(detectedTargets) { target in
                             let isChecked = store.config.cleaner.isTargetEnabled(target)
                             let report = store.cleaner.reports.first(where: { $0.id == target })
                             HStack(alignment: .center, spacing: 12) {
-                                Toggle("", isOn: Binding(
+                                Toggle(isOn: Binding(
                                     get: { isChecked },
                                     set: {
                                         store.config.cleaner.setTarget(target, enabled: $0)
                                         store.saveAndApply(.cleaner)
                                     }
-                                ))
-                                .toggleStyle(.checkbox)
-                                .labelsHidden()
-                                .accessibilityLabel("Clean \(target.title)")
-
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(target.title)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(isChecked ? .primary : .secondary)
-                                    Text(target.description)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                )) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(target.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(isChecked ? .primary : .secondary)
+                                        Text(target.description)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Text(target.paths.map { $0.path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") }.joined(separator: " · "))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
+                                .toggleStyle(.checkbox)
 
                                 Spacer()
 
@@ -120,10 +122,17 @@ struct CleanerView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Move files to Trash instead of deleting right away")
                                 .font(.subheadline)
-                            Text("Safer — lets you recover files if you ever need them.")
+                            Text(store.config.cleaner.moveToTrash
+                                 ? "Safer — lets you recover files if you ever need them."
+                                 : "Warning: files will be deleted permanently, including during automatic cleanup.")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(store.config.cleaner.moveToTrash ? Color.secondary : OrbitTheme.statusAmber)
                         }
+                    }
+                    if store.config.cleaner.onlyOnACPower && !store.isOnACPower {
+                        Text("On battery power — scheduled automatic cleanup will wait until plugged in.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -205,7 +214,8 @@ struct CleanerView: View {
                 ? ByteCountFormatter.string(fromByteCount: selectedReclaimableBytes, countStyle: .file)
                 : "old unused files"
             let action = store.config.cleaner.moveToTrash ? "moved to Trash" : "permanently deleted"
-            Text("\(sizeText) from \(enabledDetectedCount) selected item\(enabledDetectedCount == 1 ? "" : "s") last modified more than \(store.config.cleaner.minUnusedDays) days ago will be \(action). The amount can change after a scan. Tools detected as running at the start are skipped.")
+            let days = max(1, store.config.cleaner.minUnusedDays)
+            Text("\(sizeText) from \(enabledDetectedCount) selected tool categor\(enabledDetectedCount == 1 ? "y" : "ies") last modified more than \(days) days ago will be \(action). The amount can change after a scan. Tools detected as running at the start are skipped.")
         }
     }
 
@@ -215,8 +225,8 @@ struct CleanerView: View {
                 .font(.headline)
             if store.cleaner.lastRunWasCancelled {
                 Text(store.cleaner.lastActionWasClean
-                     ? "Cleanup cancelled. Some files may have been removed. Scan again to check."
-                     : "Scan cancelled. Scan again to see what can be removed.")
+                     ? "Partial results shown. Some files may have been removed — scan again to check."
+                     : "Partial results shown. Scan again to see what can be removed.")
                     .font(.caption)
                     .foregroundStyle(OrbitTheme.statusAmber)
             } else if isScanStale {
@@ -224,8 +234,13 @@ struct CleanerView: View {
                     .font(.caption)
                     .foregroundStyle(OrbitTheme.statusAmber)
             } else if let lastRun = store.cleaner.lastRunAt {
-                let verb = store.cleaner.lastActionWasClean ? "Last cleaned" : "Last scanned"
-                Text("\(verb) \(lastRun.formatted(date: .abbreviated, time: .shortened)) · \(store.config.cleaner.moveToTrash ? "moves to Trash first" : "deletes immediately").")
+                let verb = store.cleaner.lastActionWasClean
+                    ? (store.cleaner.lastCleanedMovedToTrash == true ? "Last moved to Trash" : "Last cleaned")
+                    : "Last scanned"
+                let modeNote = store.cleaner.lastActionWasClean
+                    ? (store.cleaner.lastCleanedMovedToTrash == true ? "moved to Trash" : "deleted immediately")
+                    : (store.config.cleaner.moveToTrash ? "moves to Trash first" : "deletes immediately")
+                Text("\(verb) \(lastRun.formatted(date: .abbreviated, time: .shortened)) · \(modeNote).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -241,6 +256,10 @@ struct CleanerView: View {
     private var actionButtons: some View {
         HStack(spacing: 8) {
             if isBusy {
+                ProgressView().controlSize(.small)
+                Text(store.serviceHealth(for: .cleaner).label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Button("Cancel") {
                     store.cleaner.cancelActiveRun()
                 }
@@ -250,14 +269,7 @@ struct CleanerView: View {
             Button {
                 Task { await store.cleaner.scan(config: store.config.cleaner) }
             } label: {
-                if isBusy {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text(store.serviceHealth(for: .cleaner).label)
-                    }
-                } else {
-                    Label("Scan", systemImage: "magnifyingglass")
-                }
+                Label("Scan", systemImage: "magnifyingglass")
             }
             .disabled(isBusy || enabledDetectedCount == 0)
 
@@ -281,16 +293,25 @@ struct CleanerView: View {
                     .foregroundStyle(OrbitTheme.statusAmber)
             } else if store.cleaner.lastActionWasClean {
                 if report.cleanedBytes > 0 {
-                    Text("Cleaned \(ByteCountFormatter.string(fromByteCount: report.cleanedBytes, countStyle: .file))")
+                    let verb = store.cleaner.lastCleanedMovedToTrash == true ? "Trashed" : "Cleaned"
+                    Text("\(verb) \(ByteCountFormatter.string(fromByteCount: report.cleanedBytes, countStyle: .file))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(OrbitTheme.statusGreen)
+                } else if report.eligibleBytes > 0 || report.errorCount > 0 {
+                    Text("No files removed")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 } else {
                     Text("Nothing old")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            } else if report.eligibleFiles == 0 && report.eligibleBytes == 0 {
+                Text("Nothing old")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else {
-                Text(ByteCountFormatter.string(fromByteCount: report.eligibleBytes, countStyle: .file))
+                Text("\(ByteCountFormatter.string(fromByteCount: report.eligibleBytes, countStyle: .file)) (\(report.eligibleFiles) file\(report.eligibleFiles == 1 ? "" : "s"))")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -304,15 +325,21 @@ struct CleanerView: View {
     }
 
     private var headlineText: String {
-        if store.cleaner.lastRunWasCancelled { return "Cancelled" }
+        if store.cleaner.lastRunWasCancelled {
+            return store.cleaner.lastActionWasClean ? "Cleanup cancelled" : "Scan cancelled"
+        }
         let selectedReports = store.cleaner.reports.filter { store.config.cleaner.isTargetEnabled($0.id) }
-        if selectedReclaimableBytes == 0 && selectedReports.contains(where: { $0.skippedBecauseBusy || $0.errorCount > 0 }) {
+        if selectedReclaimableBytes == 0 && selectedReports.contains(where: { $0.errorCount > 0 }) {
+            return "Some items couldn't be removed"
+        }
+        if selectedReclaimableBytes == 0 && selectedReports.contains(where: { $0.skippedBecauseBusy }) {
             return "Some items were skipped"
         }
         if store.cleaner.lastActionWasClean && selectedReclaimableBytes == 0 {
             if store.cleaner.lastCleanedBytes > 0 {
                 let formatted = ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file)
-                return "Cleaned \(formatted)"
+                let verb = store.cleaner.lastCleanedMovedToTrash == true ? "Moved to Trash" : "Cleaned"
+                return "\(verb) \(formatted)"
             }
             return "Everything is already clean"
         }

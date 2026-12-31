@@ -33,6 +33,11 @@ enum ConfigStore {
             }
             return try decoder.decode(OrbitConfig.self, from: data)
         } catch {
+            let nsError = error as NSError
+            if (nsError.domain == NSCocoaErrorDomain && (nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError)) ||
+                (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(POSIXError.ENOENT.rawValue)) {
+                return OrbitConfig()
+            }
             // Preserve unreadable config without overwriting an earlier backup.
             var backupURL = supportDirectory.appendingPathComponent("config.json.bak")
             if fm.fileExists(atPath: backupURL.path) {
@@ -52,12 +57,13 @@ enum ConfigStore {
     static func save(_ config: OrbitConfig) {
         let fm = FileManager.default
         do {
-            try fm.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+            try fm.createDirectory(at: supportDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(config)
             try data.write(to: configURL, options: [.atomic])
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
         } catch {
             OrbitLogger.shared.log(.error, category: "Config", "Failed to save config: \(error.localizedDescription)")
         }

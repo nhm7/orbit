@@ -36,8 +36,11 @@ enum ProcessRunner {
         env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
         env["HOMEBREW_NO_ENV_HINTS"] = "1"
         env["NONINTERACTIVE"] = "1"
+        env["NO_COLOR"] = "1"
         return env
     }
+
+    private static let maxOutputBytes = 16 * 1024 * 1024 // 16 MB cap per stream
 
     private static func isExecutableRegularFile(atPath path: String) -> Bool {
         var isDir: ObjCBool = false
@@ -85,6 +88,25 @@ enum ProcessRunner {
         }
     }
 
+    private static func drainPipe(_ handle: FileHandle) -> Data {
+        defer { try? handle.close() }
+        var collected = Data()
+        while true {
+            let chunk: Data?
+            do {
+                chunk = try handle.read(upToCount: 65_536)
+            } catch {
+                break
+            }
+            guard let chunk, !chunk.isEmpty else { break }
+            if collected.count < maxOutputBytes {
+                let remaining = maxOutputBytes - collected.count
+                collected.append(chunk.prefix(remaining))
+            }
+        }
+        return collected
+    }
+
     /// Runs a command off the main actor, draining stdout and stderr concurrently to avoid pipe deadlocks.
     static func run(
         _ executable: String,
@@ -121,6 +143,8 @@ enum ProcessRunner {
                     do {
                         try process.run()
                     } catch {
+                        try? outPipe.fileHandleForReading.close()
+                        try? errPipe.fileHandleForReading.close()
                         continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: error.localizedDescription))
                         return
                     }
@@ -130,23 +154,26 @@ enum ProcessRunner {
                         s.pid = pid
                         return s.cancelled
                     }
+
+                    var timer: DispatchSourceTimer?
                     if alreadyCancelled {
                         terminateProcess(state: state)
-                    }
-
-                    let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-                    timer.schedule(deadline: .now() + timeout)
-                    timer.setEventHandler {
-                        let shouldTerminate = state.withLock { s -> Bool in
-                            if s.timedOut || s.exited { return false }
-                            s.timedOut = true
-                            return true
+                    } else {
+                        let source = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                        source.schedule(deadline: .now() + timeout)
+                        source.setEventHandler {
+                            let shouldTerminate = state.withLock { s -> Bool in
+                                if s.timedOut || s.cancelled || s.exited { return false }
+                                s.timedOut = true
+                                return true
+                            }
+                            if shouldTerminate {
+                                terminateProcess(state: state)
+                            }
                         }
-                        if shouldTerminate {
-                            terminateProcess(state: state)
-                        }
+                        source.resume()
+                        timer = source
                     }
-                    timer.resume()
 
                     // Drain stdout & stderr concurrently so neither >64KB buffer can deadlock.
                     let group = DispatchGroup()
@@ -155,14 +182,14 @@ enum ProcessRunner {
 
                     group.enter()
                     DispatchQueue.global(qos: .utility).async {
-                        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                        let data = drainPipe(outPipe.fileHandleForReading)
                         outBox.withLock { $0 = data }
                         group.leave()
                     }
 
                     group.enter()
                     DispatchQueue.global(qos: .utility).async {
-                        let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                        let data = drainPipe(errPipe.fileHandleForReading)
                         errBox.withLock { $0 = data }
                         group.leave()
                     }
@@ -173,20 +200,29 @@ enum ProcessRunner {
                         s.exited = true
                         return s
                     }
-                    timer.cancel()
+                    timer?.cancel()
 
                     let stdout = String(decoding: outBox.withLock { $0 }, as: UTF8.self)
                     let stderr: String
-                    if finalState.timedOut {
-                        stderr = "Command timed out after \(Int(timeout))s"
-                    } else if finalState.cancelled {
+                    if finalState.cancelled {
                         stderr = "Command cancelled"
+                    } else if finalState.timedOut {
+                        stderr = "Command timed out after \(Int(timeout))s"
                     } else {
                         stderr = String(decoding: errBox.withLock { $0 }, as: UTF8.self)
                     }
 
+                    let exitCode: Int32
+                    if finalState.timedOut || finalState.cancelled {
+                        exitCode = -1
+                    } else if process.terminationReason == .uncaughtSignal {
+                        exitCode = 128 + process.terminationStatus
+                    } else {
+                        exitCode = process.terminationStatus
+                    }
+
                     continuation.resume(returning: CommandResult(
-                        exitCode: (finalState.timedOut || finalState.cancelled) ? -1 : process.terminationStatus,
+                        exitCode: exitCode,
                         stdout: stdout.trimmingCharacters(in: .whitespacesAndNewlines),
                         stderr: stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                     ))
@@ -204,8 +240,19 @@ enum ProcessRunner {
         }
     }
 
-    static func isProcessRunning(named processName: String) async -> Bool {
+    enum ProcessCheckResult: Sendable {
+        case running
+        case notRunning
+        case unknown
+    }
+
+    /// Distinguishes "not running" (`pgrep` exit 1) from errors/timeouts/cancellation so cleaners fail closed.
+    static func checkProcessRunning(named processName: String) async -> ProcessCheckResult {
         let res = await run("/usr/bin/pgrep", arguments: ["-q", "-x", processName], timeout: 5)
-        return res.succeeded
+        switch res.exitCode {
+        case 0: return .running
+        case 1: return .notRunning
+        default: return .unknown
+        }
     }
 }

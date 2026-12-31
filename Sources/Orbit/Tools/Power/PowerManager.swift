@@ -43,17 +43,26 @@ struct PowerConfig: Codable, Equatable {
     var preventSystemSleep: Bool
     var durationMinutes: Int // 0 = until turned off
     var activeUntil: Date?
+    var previousACSnapshot: PmsetACSnapshot?
 
     static var `default`: PowerConfig {
-        PowerConfig(preset: .macOnly, preventDisplaySleep: false, preventSystemSleep: true, durationMinutes: 0, activeUntil: nil)
+        PowerConfig(preset: .macOnly, preventDisplaySleep: false, preventSystemSleep: true, durationMinutes: 0, activeUntil: nil, previousACSnapshot: nil)
     }
 
-    init(preset: PowerPreset, preventDisplaySleep: Bool, preventSystemSleep: Bool, durationMinutes: Int, activeUntil: Date? = nil) {
+    init(
+        preset: PowerPreset,
+        preventDisplaySleep: Bool,
+        preventSystemSleep: Bool,
+        durationMinutes: Int,
+        activeUntil: Date? = nil,
+        previousACSnapshot: PmsetACSnapshot? = nil
+    ) {
         self.preset = preset
         self.preventDisplaySleep = preventDisplaySleep
         self.preventSystemSleep = preventSystemSleep
         self.durationMinutes = durationMinutes
         self.activeUntil = activeUntil
+        self.previousACSnapshot = previousACSnapshot
     }
 
     init(from decoder: Decoder) throws {
@@ -63,11 +72,13 @@ struct PowerConfig: Codable, Equatable {
         preventSystemSleep = try c.decodeIfPresent(Bool.self, forKey: .preventSystemSleep) ?? true
         durationMinutes = try c.decodeIfPresent(Int.self, forKey: .durationMinutes) ?? 0
         activeUntil = try c.decodeIfPresent(Date.self, forKey: .activeUntil)
+        previousACSnapshot = try c.decodeIfPresent(PmsetACSnapshot.self, forKey: .previousACSnapshot)
     }
 }
 
 /// Native IOKit power assertion manager (zero child caffeinate processes needed).
-/// Persists timer end times across relaunches and checks expiration after system wake.
+/// Persists timer end times across relaunches, checks expiration after system wake,
+/// and saves a validated `pmset -g custom` AC snapshot before 24×7 Mode changes.
 @MainActor
 final class PowerManager: ObservableObject {
     @Published private(set) var health: ToolHealth = .off
@@ -75,6 +86,7 @@ final class PowerManager: ObservableObject {
     @Published private(set) var activeSummary: String = "Keep Awake is off."
     @Published private(set) var activeUntil: Date?
     @Published private(set) var pmsetSnapshot = ParsedPmset()
+    @Published private(set) var hasSavedACSnapshot = false
     @Published private(set) var isRefreshingSnapshot = false
     @Published private(set) var isApplyingSystemProfile = false
     @Published var systemProfileFeedback: String?
@@ -82,13 +94,15 @@ final class PowerManager: ObservableObject {
 
     var onTimerExpired: (() -> Void)?
     var onActiveUntilChanged: ((Date?) -> Void)?
+    var onConfigPersist: ((PowerConfig) -> Void)?
 
-    private var displayAssertionID: IOPMAssertionID = 0
-    private var systemAssertionID: IOPMAssertionID = 0
-    private var hasDisplayAssertion = false
-    private var hasSystemAssertion = false
-    private var expirationTimer: Timer?
+    nonisolated(unsafe) private var displayAssertionID: IOPMAssertionID = 0
+    nonisolated(unsafe) private var systemAssertionID: IOPMAssertionID = 0
+    nonisolated(unsafe) private var hasDisplayAssertion = false
+    nonisolated(unsafe) private var hasSystemAssertion = false
+    nonisolated(unsafe) private var expirationTimer: Timer?
     nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
+    private var activeConfig: PowerConfig = .default
 
     init() {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -106,15 +120,25 @@ final class PowerManager: ObservableObject {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
+        expirationTimer?.invalidate()
+        if hasDisplayAssertion {
+            IOPMAssertionRelease(displayAssertionID)
+        }
+        if hasSystemAssertion {
+            IOPMAssertionRelease(systemAssertionID)
+        }
     }
 
     func apply(enabled: Bool, config: PowerConfig, preserveExistingDeadline: Bool = false) {
+        activeConfig = config
+        hasSavedACSnapshot = config.previousACSnapshot != nil
         releaseAssertions()
 
         guard enabled else {
             activeSummary = "Keep Awake is off."
             health = .off
             if config.activeUntil != nil {
+                activeConfig.activeUntil = nil
                 onActiveUntilChanged?(nil)
             }
             return
@@ -138,13 +162,15 @@ final class PowerManager: ObservableObject {
             activeSummary = "Choose at least one option below to keep awake."
             health = .warning("Select an option")
             if config.activeUntil != nil {
+                activeConfig.activeUntil = nil
                 onActiveUntilChanged?(nil)
             }
             return
         }
 
-        // Respect persisted timer end time on relaunch instead of silently restarting the timer.
+        // Respect persisted timer end time on relaunch or option change when requested.
         var targetDeadline: Date?
+        var shouldPersistDeadline = false
         if config.durationMinutes > 0 {
             if preserveExistingDeadline, let existing = config.activeUntil {
                 if existing <= Date() {
@@ -154,10 +180,10 @@ final class PowerManager: ObservableObject {
                 targetDeadline = existing
             } else {
                 targetDeadline = Date().addingTimeInterval(TimeInterval(config.durationMinutes) * 60.0)
-                onActiveUntilChanged?(targetDeadline)
+                shouldPersistDeadline = true
             }
         } else if config.activeUntil != nil {
-            onActiveUntilChanged?(nil)
+            shouldPersistDeadline = true
         }
 
         var acquiredAny = false
@@ -198,6 +224,10 @@ final class PowerManager: ObservableObject {
 
         isAsserting = acquiredAny
         if acquiredAny {
+            if shouldPersistDeadline {
+                activeConfig.activeUntil = targetDeadline
+                onActiveUntilChanged?(targetDeadline)
+            }
             if let deadline = targetDeadline {
                 scheduleExpiration(at: deadline)
             }
@@ -249,12 +279,13 @@ final class PowerManager: ObservableObject {
     private func scheduleExpiration(at deadline: Date) {
         activeUntil = deadline
         let remaining = max(1, deadline.timeIntervalSinceNow)
-        let timer = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 self?.expireTimer()
             }
         }
         timer.tolerance = min(15, remaining * 0.05)
+        RunLoop.main.add(timer, forMode: .common)
         expirationTimer = timer
     }
 
@@ -264,9 +295,14 @@ final class PowerManager: ObservableObject {
     }
 
     private func expireTimer() {
+        if let until = activeUntil, until > Date() {
+            scheduleExpiration(at: until)
+            return
+        }
         releaseAssertions()
         activeSummary = "Timer finished — Keep Awake is off."
         health = .off
+        activeConfig.activeUntil = nil
         onActiveUntilChanged?(nil)
         onTimerExpired?()
         OrbitLogger.shared.log(.info, category: "Keep Awake", "Timer finished; Keep Awake is off")
@@ -277,15 +313,16 @@ final class PowerManager: ObservableObject {
         isRefreshingSnapshot = true
         defer { isRefreshingSnapshot = false }
         let result = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"])
-        let output = result.succeeded && !result.stdout.isEmpty
-            ? result.stdout
-            : (await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g"])).stdout
-        pmsetSnapshot = ParsedPmset.parse(output)
+        guard result.succeeded, !result.stdout.isEmpty else {
+            pmsetSnapshot = ParsedPmset()
+            return
+        }
+        pmsetSnapshot = ParsedPmset.parse(result.stdout)
     }
 
-    private static let alwaysOnArgs = "pmset -c sleep 0 disksleep 0 womp 1 autorestart 1 displaysleep 10"
-    private static let normalArgs = "pmset -c sleep 10 disksleep 10 womp 0 autorestart 0 displaysleep 10"
-    static let recommendedAlwaysOnCommand = "sudo \(alwaysOnArgs)"
+    private static let alwaysOnArgs = ["pmset", "-c", "sleep", "0", "disksleep", "0", "womp", "1", "autorestart", "1", "displaysleep", "10"]
+    private static let normalArgs = ["pmset", "-c", "sleep", "10", "disksleep", "10", "womp", "0", "autorestart", "0", "displaysleep", "10"]
+    static let recommendedAlwaysOnCommand = "sudo \(alwaysOnArgs.joined(separator: " "))"
 
     func applySystemProfile(alwaysOn: Bool) async {
         guard !isApplyingSystemProfile else { return }
@@ -294,15 +331,46 @@ final class PowerManager: ObservableObject {
         systemProfileIsError = false
         defer { isApplyingSystemProfile = false }
 
-        let args = alwaysOn ? Self.alwaysOnArgs : Self.normalArgs
-        let script = "do shell script \"/usr/bin/\(args)\" with administrator privileges"
-        let result = await ProcessRunner.run("/usr/bin/osascript", arguments: ["-e", script], timeout: 180)
-        await refreshSystemPowerSnapshot()
+        if alwaysOn && activeConfig.previousACSnapshot == nil {
+            let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"])
+            if current.succeeded, let snapshot = PmsetACSnapshot.parseCustomOutput(current.stdout) {
+                activeConfig.previousACSnapshot = snapshot
+                hasSavedACSnapshot = true
+                onConfigPersist?(activeConfig)
+            }
+        }
 
+        let restoringSnapshot: Bool
+        let argList: [String]
+        if alwaysOn {
+            restoringSnapshot = false
+            argList = Self.alwaysOnArgs
+        } else if let saved = activeConfig.previousACSnapshot, let restore = saved.restoreArguments() {
+            restoringSnapshot = true
+            argList = ["pmset"] + restore
+        } else {
+            restoringSnapshot = false
+            argList = Self.normalArgs
+        }
+
+        let command = "/usr/bin/\(argList.joined(separator: " "))"
+        let script = "do shell script \"\(command)\" with administrator privileges"
+        let result = await ProcessRunner.run("/usr/bin/osascript", arguments: ["-e", script], timeout: 180)
         if result.succeeded {
-            let msg = alwaysOn
-                ? "24×7 settings turned on for plugged-in power."
-                : "Suggested plugged-in power defaults applied."
+            if restoringSnapshot {
+                activeConfig.previousACSnapshot = nil
+                hasSavedACSnapshot = false
+                onConfigPersist?(activeConfig)
+            }
+            await refreshSystemPowerSnapshot()
+            let msg: String
+            if alwaysOn {
+                msg = "24×7 settings turned on for plugged-in power."
+            } else if restoringSnapshot {
+                msg = "Restored your previous plugged-in power settings."
+            } else {
+                msg = "Suggested plugged-in power defaults applied."
+            }
             systemProfileIsError = false
             systemProfileFeedback = msg
             OrbitLogger.shared.log(.info, category: "Keep Awake", msg)
@@ -310,7 +378,8 @@ final class PowerManager: ObservableObject {
             systemProfileIsError = false
             systemProfileFeedback = "Cancelled — no settings were changed."
         } else {
-            let msg = "Couldn't update macOS power settings: \(result.stderr)"
+            let detail = result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr
+            let msg = "Couldn't update macOS power settings: \(detail)"
             systemProfileIsError = true
             systemProfileFeedback = msg
             OrbitLogger.shared.log(.warning, category: "Keep Awake", msg)

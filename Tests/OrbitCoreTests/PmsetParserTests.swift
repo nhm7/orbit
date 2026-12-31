@@ -71,4 +71,21 @@ final class PmsetParserTests: XCTestCase {
         XCTAssertEqual(parsed.wakeOnNetwork, "Off")
         XCTAssertEqual(parsed.autoRestartOnPowerLoss, "Off")
     }
+
+    func testDiskSleepCRLFAndACSnapshotRestoreArguments() {
+        let sample = "Battery Power:\r\n sleep 1\r\nAC Power:\r\n sleep 10\r\n disksleep 15\r\n displaysleep 5\r\n womp 0\r\n autorestart 1\r\n"
+        let parsed = ParsedPmset.parse(sample)
+        XCTAssertEqual(parsed.diskSleepMinutes, "15 min")
+        XCTAssertEqual(parsed.sleepMinutes, "10 min")
+
+        let capturedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let snapshot = PmsetACSnapshot.parseCustomOutput(sample, capturedAt: capturedAt)
+        XCTAssertEqual(
+            snapshot?.restoreArguments(),
+            ["-c", "sleep", "10", "disksleep", "15", "womp", "0", "autorestart", "1", "displaysleep", "5"]
+        )
+        XCTAssertNil(PmsetACSnapshot.parseCustomOutput("Currently in use:\n sleep 1\n"))
+        XCTAssertNil(PmsetACSnapshot(womp: 2).restoreArguments())
+        XCTAssertNil(PmsetACSnapshot(sleep: -5).restoreArguments())
+    }
 }

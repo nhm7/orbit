@@ -56,5 +56,12 @@ final class CleanerPolicyTests: XCTestCase {
         XCTAssertTrue(CleanerPolicy.isContainedPath(root: root, candidate: root.appendingPathComponent("sub/item")))
         XCTAssertFalse(CleanerPolicy.isContainedPath(root: root, candidate: URL(fileURLWithPath: "/tmp/orbit-cache-root-evil/item")))
         XCTAssertFalse(CleanerPolicy.isContainedPath(root: root, candidate: root))
+        XCTAssertTrue(CleanerPolicy.isAllowedFile(targetID: "cargo", name: "crate-1.0.CRATE", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "cargo", name: ".crate", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: ".", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "..", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "a/b", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isContainedPath(root: URL(fileURLWithPath: "/", isDirectory: true), candidate: URL(fileURLWithPath: "/", isDirectory: true)))
     }
 }

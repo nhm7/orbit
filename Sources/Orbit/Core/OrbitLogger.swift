@@ -1,7 +1,8 @@
 import Foundation
+import os
 
-struct LogEntry: Identifiable, Equatable {
-    enum Level: String {
+struct LogEntry: Identifiable, Equatable, Sendable {
+    enum Level: String, Sendable {
         case info = "INFO"
         case warning = "WARN"
         case error = "ERROR"
@@ -18,11 +19,13 @@ final class OrbitLogger: ObservableObject {
     static let shared = OrbitLogger()
 
     @Published private(set) var entries: [LogEntry] = []
+    @Published private(set) var logFileExists: Bool
 
     let logFileURL: URL
     private let maxMemoryEntries = 250
     private let maxFileBytes: UInt64 = 1_048_576 // 1 MB rolling cap
     private let queue = DispatchQueue(label: "dev.nhm7.orbit.logger", qos: .background)
+    private let systemLogger = Logger(subsystem: "dev.nhm7.orbit", category: "OrbitLogger")
     private let formatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
@@ -33,6 +36,7 @@ final class OrbitLogger: ObservableObject {
         let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library", isDirectory: true)
         self.logFileURL = base.appendingPathComponent("Logs/Orbit/orbit.log", isDirectory: false)
+        self.logFileExists = FileManager.default.fileExists(atPath: self.logFileURL.path)
     }
 
     func log(_ level: LogEntry.Level, category: String, _ message: String) {
@@ -54,10 +58,24 @@ final class OrbitLogger: ObservableObject {
         }
     }
 
+    /// Waits briefly for pending background log writes to finish before app termination.
+    func flush(timeout: TimeInterval = 1.0) {
+        let sem = DispatchSemaphore(value: 0)
+        queue.async {
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + timeout)
+    }
+
     private func appendToFile(_ entry: LogEntry) {
         let fm = FileManager.default
         let dir = logFileURL.deletingLastPathComponent()
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            systemLogger.error("Failed to create log directory: \(error.localizedDescription, privacy: .public)")
+            return
+        }
 
         if let attrs = try? fm.attributesOfItem(atPath: logFileURL.path),
            let size = attrs[.size] as? UInt64,
@@ -70,13 +88,33 @@ final class OrbitLogger: ObservableObject {
         let line = "[\(formatter.string(from: entry.timestamp))] [\(entry.level.rawValue)] [\(entry.category)] \(entry.message)\n"
         guard let data = line.data(using: .utf8) else { return }
 
-        if fm.fileExists(atPath: logFileURL.path),
-           let handle = try? FileHandle(forWritingTo: logFileURL) {
-            defer { try? handle.close() }
-            try? handle.seekToEnd()
-            try? handle.write(contentsOf: data)
+        if fm.fileExists(atPath: logFileURL.path) {
+            do {
+                let handle = try FileHandle(forWritingTo: logFileURL)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+                markLogFileExists()
+            } catch {
+                // Never fall back to atomic overwrite when the file already exists.
+                systemLogger.error("Failed to append to orbit.log: \(error.localizedDescription, privacy: .public)")
+            }
         } else {
-            try? data.write(to: logFileURL, options: .atomic)
+            do {
+                try data.write(to: logFileURL, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logFileURL.path)
+                markLogFileExists()
+            } catch {
+                systemLogger.error("Failed to create orbit.log: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    private func markLogFileExists() {
+        DispatchQueue.main.async {
+            if !self.logFileExists {
+                self.logFileExists = true
+            }
         }
     }
 }

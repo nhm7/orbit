@@ -1,5 +1,6 @@
 import Foundation
 import CoreServices
+import CryptoKit
 import OrbitCore
 
 enum SyncDirection: String, CaseIterable, Codable, Identifiable {
@@ -43,6 +44,7 @@ struct CloudSyncConfig: Codable, Equatable {
         ".DS_Store",
         "*.tmp",
         "*.partial",
+        "*.icloud",
         "*.gdoc",
         "*.gsheet",
         "*.gslides",
@@ -235,6 +237,9 @@ final class CloudSyncService: ObservableObject {
         health = isWatching ? .active(config.dryRun ? "Test mode" : "Watching") : .warning("Watch failed")
         if isWatching {
             OrbitLogger.shared.log(.info, category: "Cloud Sync", "Watching iCloud Drive and checking Google Drive API")
+            if starting || configurationChanged {
+                scheduleDebouncedSync(bypassSuppression: true)
+            }
         }
     }
 
@@ -279,30 +284,45 @@ final class CloudSyncService: ObservableObject {
             await syncNow(overrideConfig: activeConfig)
             return
         }
+        let generation = configurationGeneration
         let originalFolderID = activeConfig.googleDriveFolderID
         do {
             let token = try await auth.validAccessToken()
-            guard isEnabled, auth.isSignedIn, activeConfig.googleDriveFolderID == originalFolderID else { return }
+            guard generation == configurationGeneration,
+                  isEnabled,
+                  auth.isSignedIn,
+                  activeConfig.googleDriveFolderID == originalFolderID else { return }
             if let pageToken = activeConfig.lastChangePageToken, !pageToken.isEmpty {
                 let result = try await GoogleDriveClient.checkForChanges(since: pageToken, accessToken: token)
-                guard isEnabled, auth.isSignedIn, activeConfig.googleDriveFolderID == originalFolderID else { return }
+                guard generation == configurationGeneration,
+                      isEnabled,
+                      auth.isSignedIn,
+                      activeConfig.googleDriveFolderID == originalFolderID else { return }
                 // Do not advance the stored token before sync succeeds!
                 if result.hasChanges {
                     await syncNow(overrideConfig: activeConfig)
-                } else if result.newPageToken != pageToken {
-                    activeConfig.lastChangePageToken = result.newPageToken
-                    onChangePageTokenUpdate?(result.newPageToken)
+                } else {
+                    if result.newPageToken != pageToken {
+                        activeConfig.lastChangePageToken = result.newPageToken
+                        onChangePageTokenUpdate?(result.newPageToken)
+                    }
+                    if case .warning("Check failed") = health {
+                        health = isWatching ? .active(activeConfig.dryRun ? "Test mode" : "Watching") : .idle
+                    }
                 }
             } else {
                 await syncNow(overrideConfig: activeConfig)
             }
         } catch let GoogleDriveAPIError.httpError(code, _) where code == 400 || code == 410 {
-            guard activeConfig.googleDriveFolderID == originalFolderID else { return }
+            guard generation == configurationGeneration,
+                  isEnabled,
+                  activeConfig.googleDriveFolderID == originalFolderID else { return }
             activeConfig.lastChangePageToken = nil
             onChangePageTokenUpdate?(nil)
-            OrbitLogger.shared.log(.info, category: "Cloud Sync", "Google Drive change cursor expired (HTTP \(code)); next check will run a full scan")
+            OrbitLogger.shared.log(.info, category: "Cloud Sync", "Google Drive change cursor expired (HTTP \(code)); running a full scan now")
+            await syncNow(overrideConfig: activeConfig)
         } catch {
-            if Task.isCancelled { return }
+            if Task.isCancelled || generation != configurationGeneration { return }
             health = .warning("Check failed")
             OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Google Drive check failed: \(error.localizedDescription)")
         }
@@ -353,8 +373,10 @@ final class CloudSyncService: ObservableObject {
             // Run directly inside syncTask (not Task.detached) so cancelSync() and stop() propagate cancellation.
             let (summary, failureLogs) = await Self.performAPISync(config: cfg, accessToken: token)
 
-            // Suppress iCloud daemon (`bird`) follow-up metadata writes briefly after downloads
-            if summary.copiedToICloud > 0 || summary.conflictsPreserved > 0 {
+            // Suppress iCloud daemon (`bird`) follow-up metadata writes briefly after real downloads.
+            if !cfg.dryRun,
+               generation == self.configurationGeneration,
+               (summary.copiedToICloud > 0 || summary.conflictsPreserved > 0) {
                 self.suppressLocalEventsUntil = Date().addingTimeInterval(6)
             }
 
@@ -379,7 +401,7 @@ final class CloudSyncService: ObservableObject {
             } else if isWatching && auth.isSignedIn {
                 retryPending = true
                 health = .active(activeConfig.dryRun ? "Test mode" : "Watching")
-                scheduleDebouncedSync()
+                scheduleDebouncedSync(bypassSuppression: true)
             }
             return
         }
@@ -416,7 +438,7 @@ final class CloudSyncService: ObservableObject {
         OrbitLogger.shared.log(summary.errors > 0 ? .warning : .info, category: "Cloud Sync", summary.compactDescription)
         let needsAnotherPass = pendingLocalChanges && isEnabled && isWatching && summary.abortedMessage != "Sync cancelled."
         pendingLocalChanges = false
-        if needsAnotherPass { scheduleDebouncedSync() }
+        if needsAnotherPass { scheduleDebouncedSync(bypassSuppression: true) }
     }
 
     private func startWatching(path: String) {
@@ -468,9 +490,9 @@ final class CloudSyncService: ObservableObject {
         isWatching = true
     }
 
-    private func scheduleDebouncedSync() {
+    private func scheduleDebouncedSync(bypassSuppression: Bool = false) {
         guard isWatching && isEnabled else { return }
-        if Date() < suppressLocalEventsUntil { return }
+        if !bypassSuppression && Date() < suppressLocalEventsUntil { return }
         if isSyncing {
             pendingLocalChanges = true
             return
@@ -553,22 +575,60 @@ final class CloudSyncService: ObservableObject {
         let evictedPaths = localScan.evictedPaths
 
         // A path that is ambiguous on a typical Mac must never be treated as missing.
-        func canonical(_ path: String) -> String { path.precomposedStringWithCanonicalMapping.lowercased() }
         let localPaths = Set(localFiles.keys).union(localScan.directories).union(evictedPaths)
         let remotePaths = Set(remoteFiles.keys).union(folderCache.keys.filter { !$0.isEmpty }).union(nativePaths)
-        let remoteByCanonical = Dictionary(uniqueKeysWithValues: remotePaths.map { (canonical($0), $0) })
-        if Set(localPaths.map(canonical)).count != localPaths.count || localPaths.contains(where: { path in
-            guard let remotePath = remoteByCanonical[canonical(path)] else { return false }
-            return remotePath != path
-        }) || !Set(localFiles.keys).isDisjoint(with: Set(folderCache.keys)) ||
-            !localScan.directories.isDisjoint(with: Set(remoteFiles.keys)) ||
-            !localPaths.isDisjoint(with: nativePaths) {
-            summary.abortedMessage = "The folders contain conflicting names or file types. Rename the conflicting items before syncing."
+        var remoteByCanonical: [String: String] = [:]
+        var conflicts: [String] = []
+        for path in remotePaths.sorted() {
+            let key = DriveHelpers.canonicalPath(path)
+            if let existing = remoteByCanonical[key], existing != path {
+                if !nativePaths.contains(existing) || !nativePaths.contains(path) {
+                    conflicts.append(path)
+                }
+            } else {
+                remoteByCanonical[key] = path
+            }
+        }
+        var localByCanonical: [String: String] = [:]
+        for path in localPaths.sorted() {
+            let key = DriveHelpers.canonicalPath(path)
+            if let existing = localByCanonical[key], existing != path {
+                conflicts.append(path)
+            } else {
+                localByCanonical[key] = path
+            }
+            if let remotePath = remoteByCanonical[key], remotePath != path {
+                conflicts.append(path)
+            }
+        }
+        for path in Set(localFiles.keys).intersection(Set(folderCache.keys)).sorted() {
+            conflicts.append(path)
+        }
+        for path in localScan.directories.intersection(Set(remoteFiles.keys)).sorted() {
+            conflicts.append(path)
+        }
+        for path in localPaths.intersection(nativePaths).sorted() {
+            conflicts.append(path)
+        }
+        if !conflicts.isEmpty {
+            let uniqueConflicts = Array(Set(conflicts)).sorted()
+            let preview = uniqueConflicts.prefix(3).joined(separator: ", ")
+            let suffix = uniqueConflicts.count > 3 ? " (and \(uniqueConflicts.count - 3) more)" : ""
+            summary.abortedMessage = "Conflicting names or file types: \(preview)\(suffix). Rename them before syncing."
             return (summary, logs)
         }
 
         let allKeys = Set(localFiles.keys).union(remoteFiles.keys)
         let fm = FileManager.default
+
+        func isUnderProtectedPath(_ path: String) -> Bool {
+            var current = path
+            while !current.isEmpty {
+                if evictedPaths.contains(current) { return true }
+                current = relativeParent(of: current)
+            }
+            return false
+        }
 
         for key in allKeys.sorted() {
             if Task.isCancelled {
@@ -576,8 +636,8 @@ final class CloudSyncService: ObservableObject {
                 break
             }
 
-            // Never delete or overwrite evicted iCloud Drive placeholder files
-            if evictedPaths.contains(where: { key == $0 || key.hasPrefix($0 + "/") }) {
+            // Never delete or overwrite evicted iCloud Drive placeholders or macOS package bundles.
+            if isUnderProtectedPath(key) {
                 summary.skippedCount += 1
                 continue
             }
@@ -660,13 +720,21 @@ final class CloudSyncService: ObservableObject {
                 }
 
             case let (r?, l?):
-                if r.isAmbiguousDuplicate {
-                    summary.skippedCount += 1
-                    logs.append("Skipped ambiguous duplicate Drive file: \(key)")
-                    continue
-                }
                 let timeDelta = r.modifiedTime.timeIntervalSince(l.modificationDate)
-                let sameContent = r.size == l.size && abs(timeDelta) < 2.0
+                let md5Matches: Bool?
+                if r.size == l.size, let remoteMD5 = r.md5Checksum, !remoteMD5.isEmpty,
+                   let localMD5 = computeMD5(of: l.url) {
+                    md5Matches = localMD5.caseInsensitiveCompare(remoteMD5) == .orderedSame
+                } else {
+                    md5Matches = nil
+                }
+
+                let sameContent: Bool
+                if let md5Matches {
+                    sameContent = md5Matches
+                } else {
+                    sameContent = r.size == l.size && abs(timeDelta) < 2.0
+                }
                 if sameContent { continue }
 
                 let remoteWins: Bool
@@ -676,8 +744,9 @@ final class CloudSyncService: ObservableObject {
                 case .iCloudToGoogle: remoteWins = false
                 }
 
-                // Conflict protection: if both sides changed within 2 minutes and differ in size, save a collision-safe backup
-                if config.direction == .bidirectional && config.moveConflictsAside && abs(timeDelta) < 120 && r.size != l.size {
+                // Conflict protection: if both sides changed within 2 minutes and content differs, save a collision-safe backup.
+                let contentDiffers = (r.size != l.size) || (md5Matches == false)
+                if config.direction == .bidirectional && config.moveConflictsAside && abs(timeDelta) < 120 && contentDiffers {
                     if config.dryRun {
                         summary.conflictsPreserved += 1
                     } else {
@@ -751,6 +820,18 @@ final class CloudSyncService: ObservableObject {
         return (summary, logs)
     }
 
+    private nonisolated static func computeMD5(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = Insecure.MD5()
+        while true {
+            guard let chunk = try? handle.read(upToCount: 65_536) else { return nil }
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     private nonisolated static func uploadSafely(
         local: LocalFileMeta, parentID: String, existingFileID: String?, accessToken: String, logs: inout [String]
     ) async throws {
@@ -800,6 +881,7 @@ final class CloudSyncService: ObservableObject {
             .isRegularFileKey,
             .isDirectoryKey,
             .isSymbolicLinkKey,
+            .isPackageKey,
             .contentModificationDateKey,
             .fileSizeKey,
             .isUbiquitousItemKey,
@@ -841,13 +923,20 @@ final class CloudSyncService: ObservableObject {
             guard fullPath.hasPrefix(rootPrefix) else { continue }
             let relative = String(fullPath.dropFirst(rootPrefix.count))
             guard !relative.isEmpty else { continue }
-            // Cloud-only files and directories aren't absent; never replace their contents.
-            if values.isUbiquitousItem == true,
-               let status = values.ubiquitousItemDownloadingStatus,
-               status == .notDownloaded {
+            // Never descend into or overwrite macOS package bundles (.pages, .numbers, .key, .rtfd, .app).
+            if values.isPackage == true {
                 evictedPaths.insert(relative)
-                if values.isDirectory == true { enumerator.skipDescendants() }
+                enumerator.skipDescendants()
                 continue
+            }
+            // Cloud-only files/directories (or unknown download state) aren't absent; never replace their contents.
+            if values.isUbiquitousItem == true {
+                let status = values.ubiquitousItemDownloadingStatus
+                if status == nil || status == .notDownloaded {
+                    evictedPaths.insert(relative)
+                    if values.isDirectory == true { enumerator.skipDescendants() }
+                    continue
+                }
             }
             if values.isDirectory == true {
                 directories.insert(relative)

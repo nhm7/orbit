@@ -63,10 +63,14 @@ enum KeychainStore {
         if status == errSecItemNotFound {
             return .notFound
         }
-        guard status == errSecSuccess, let data = result as? Data,
-              let value = String(data: data, encoding: .utf8) else {
+        guard status == errSecSuccess else {
             OrbitLogger.shared.log(.warning, category: "Keychain", "Failed to read '\(account)' (status \(status))")
             return .failure(status)
+        }
+        guard let data = result as? Data,
+              let value = String(data: data, encoding: .utf8) else {
+            OrbitLogger.shared.log(.warning, category: "Keychain", "Invalid UTF-8 data stored for '\(account)'")
+            return .failure(errSecDecode)
         }
         return .found(value)
     }

@@ -143,24 +143,32 @@ struct OrbitConfig: Codable, Equatable {
     init() {}
 
     init(from decoder: Decoder) throws {
+        struct PartialToolPreferences: Decodable {
+            var enabled: Bool?
+            var showInMenuBar: Bool?
+        }
+
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
         notificationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .notificationsEnabled) ?? true
         showDockIconWhenWindowOpen = try c.decodeIfPresent(Bool.self, forKey: .showDockIconWhenWindowOpen) ?? true
-        toolPreferences = try c.decodeIfPresent([String: ToolPreferences].self, forKey: .toolPreferences) ?? [:]
+        if let rawPrefs = try c.decodeIfPresent([String: PartialToolPreferences].self, forKey: .toolPreferences) {
+            var resolved: [String: ToolPreferences] = [:]
+            for (key, value) in rawPrefs {
+                let defaultShow = ToolID(rawValue: key)?.defaultShowInMenuBar ?? false
+                resolved[key] = ToolPreferences(
+                    enabled: value.enabled ?? false,
+                    showInMenuBar: value.showInMenuBar ?? defaultShow
+                )
+            }
+            toolPreferences = resolved
+        } else {
+            toolPreferences = [:]
+        }
         cloudSync = try c.decodeIfPresent(CloudSyncConfig.self, forKey: .cloudSync) ?? .default
         power = try c.decodeIfPresent(PowerConfig.self, forKey: .power) ?? .default
         upgrade = try c.decodeIfPresent(UpgradeConfig.self, forKey: .upgrade) ?? .default
         cleaner = try c.decodeIfPresent(CleanerConfig.self, forKey: .cleaner) ?? .default
-    }
-
-    mutating func preferences(for id: ToolID) -> ToolPreferences {
-        if let existing = toolPreferences[id.rawValue] {
-            return existing
-        }
-        let fresh = ToolPreferences.defaults(for: id)
-        toolPreferences[id.rawValue] = fresh
-        return fresh
     }
 
     mutating func setPreferences(_ prefs: ToolPreferences, for id: ToolID) {

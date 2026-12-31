@@ -49,7 +49,25 @@ final class SyncRulesTests: XCTestCase {
         let longFile = URL(fileURLWithPath: "/tmp/\(longBase).pdf")
         let longConflict = SyncRules.conflictCopyURL(for: longFile, at: date, timeZone: tz)
         XCTAssertLessThanOrEqual(longConflict.lastPathComponent.utf8.count, 255)
+        XCTAssertLessThanOrEqual(longConflict.lastPathComponent.decomposedStringWithCanonicalMapping.utf8.count, 255)
         XCTAssertTrue(longConflict.lastPathComponent.hasSuffix(".pdf"))
         XCTAssertTrue(SyncRules.isConflictCopy(name: longConflict.lastPathComponent))
+
+        let caseConflict = SyncRules.conflictCopyURL(
+            for: original,
+            existingNames: [first.lastPathComponent.lowercased()],
+            at: date,
+            timeZone: tz
+        )
+        XCTAssertEqual(caseConflict.lastPathComponent, "Report (conflict 2023-11-14 22.13.20-2).pdf")
+
+        let hugeExt = URL(fileURLWithPath: "/tmp/a.\(String(repeating: "x", count: 240))")
+        let hugeExtConflict = SyncRules.conflictCopyURL(for: hugeExt, at: date, timeZone: tz)
+        XCTAssertLessThanOrEqual(hugeExtConflict.lastPathComponent.utf8.count, 255)
+    }
+
+    func testMiddleWildcardIsNotTreatedAsLiteralSuffix() {
+        XCTAssertFalse(SyncRules.shouldExclude(name: "report.axb", patterns: ["*.a*b"]))
+        XCTAssertFalse(SyncRules.shouldExclude(name: "anything", patterns: ["*"]))
     }
 }

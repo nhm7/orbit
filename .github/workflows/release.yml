@@ -8,7 +8,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 # Shares the same concurrency group as CI & Release so manual releases never race with main pushes.
 concurrency:
@@ -18,13 +18,16 @@ concurrency:
 jobs:
   release:
     runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: write
     steps:
       - name: Validate version format
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Error: invalid semver version '${VERSION}' (expected e.g. 1.0.0)" >&2
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: invalid stable semver version '${VERSION}' (expected e.g. 1.0.0)" >&2
             exit 1
           fi
 
@@ -43,18 +46,24 @@ jobs:
       - name: Run XCTest suite (OrbitCoreTests)
         run: swift test
 
+      - name: Compute monotonic build number
+        id: build
+        run: echo "number=$(date -u +%Y%m%d).$(date -u +%H%M)" >> "$GITHUB_OUTPUT"
+
       - name: Build Apple Silicon Orbit.app & DMG
         env:
           VERSION: ${{ inputs.version }}
-          BUILD_NUMBER: ${{ github.run_number }}
+          BUILD_NUMBER: ${{ steps.build.outputs.number }}
         run: |
           chmod +x Scripts/build_app.sh
           ./Scripts/build_app.sh
 
       - name: Read SHA256
         id: sha
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          HASH=$(awk '{print $1}' "dist/Orbit-${{ inputs.version }}-arm64-macos.zip.sha256")
+          HASH=$(awk '{print $1}' "dist/Orbit-${VERSION}-arm64-macos.zip.sha256")
           echo "sha256=${HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
@@ -74,37 +83,29 @@ jobs:
       - name: Update Homebrew Cask
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          SHA: ${{ steps.sha.outputs.sha256 }}
         run: |
-          VERSION="${{ inputs.version }}"
-          SHA="${{ steps.sha.outputs.sha256 }}"
           AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          cat > Casks/orbit.rb <<EOF
-          cask "orbit" do
-            version "${VERSION}"
-            sha256 "${SHA}"
-
-            url "https://github.com/nhm7/orbit/releases/download/v#{version}/Orbit-#{version}-arm64-macos.zip"
-            name "Orbit"
-            desc "Lightweight native macOS utilities for cloud sync, Keep Awake, delayed upgrades, and cache cleanup"
-            homepage "https://github.com/nhm7/orbit"
-
-            depends_on arch: :arm64
-            depends_on macos: :tahoe
-
-            app "Orbit.app"
-
-            zap trash: [
-              "~/Library/Application Support/Orbit",
-              "~/Library/Logs/Orbit",
-            ]
-          end
-          EOF
+          python3 - <<'PY'
+          import os, pathlib, re
+          path = pathlib.Path("Casks/orbit.rb")
+          text = path.read_text(encoding="utf-8")
+          version = os.environ["VERSION"]
+          sha = os.environ["SHA"]
+          text, n_ver = re.subn(r'(?m)^(\s*version\s+)"[^"]*"', rf'\1"{version}"', text, count=1)
+          text, n_sha = re.subn(r'(?m)^(\s*sha256\s+)"[^"]*"', rf'\1"{sha}"', text, count=1)
+          if n_ver != 1 or n_sha != 1:
+              raise SystemExit(f"Expected 1 version and 1 sha256 replacement, got {n_ver} and {n_sha}")
+          path.write_text(text, encoding="utf-8")
+          PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Casks/orbit.rb
           if ! git diff --cached --quiet; then
             git commit -m "chore: update Homebrew cask to v${VERSION} [skip ci]"
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch --depth 5 origin main
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch --unshallow origin main || \
+              git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch origin main
             git rebase origin/main
             git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main
           fi

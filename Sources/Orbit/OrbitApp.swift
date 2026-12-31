@@ -46,12 +46,14 @@ struct OrbitApp: App {
                 }
         }
         .defaultSize(width: 960, height: 640)
+        .defaultLaunchBehavior(.suppressed)
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: true))
         .commands {
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") {
                     store.selectedSidebarItem = .settings
+                    store.updateDockIconVisibility(windowOpen: true)
                     openWindow(id: "main")
                     NSApp.activate()
                 }

@@ -14,12 +14,8 @@ public enum SyncRules {
             let pattern = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if pattern.isEmpty { continue }
             let lowerPattern = pattern.lowercased()
-            if lowerPattern.hasPrefix("*.") {
-                guard lowerPattern.count > 2 else { continue }
-                let suffix = String(lowerPattern.dropFirst())
-                if lowerName.hasSuffix(suffix) {
-                    return true
-                }
+            if lowerPattern == "*" || lowerPattern == "*." {
+                continue
             } else if lowerPattern.hasPrefix("*") && lowerPattern.count > 1 && !lowerPattern.dropFirst().contains("*") {
                 let suffix = String(lowerPattern.dropFirst())
                 if lowerName.hasSuffix(suffix) {
@@ -44,7 +40,8 @@ public enum SyncRules {
     }
 
     /// Builds a collision-safe conflict copy filename beside the original file using POSIX locale formatting,
-    /// truncating the base name if needed so UTF-8 byte length stays within `NAME_MAX` (255 bytes).
+    /// truncating the base name (or oversized extension) if needed so both NFC and NFD UTF-8 byte lengths
+    /// stay within `NAME_MAX` (255 bytes). Collisions are checked case-insensitively for APFS safety.
     public static func conflictCopyURL(
         for original: URL,
         existingNames: Set<String> = [],
@@ -61,33 +58,39 @@ public enum SyncRules {
         let dir = original.deletingLastPathComponent()
         let filename = original.lastPathComponent
         let (base, ext) = splitBaseAndExtension(filename)
-        let extPart = ext.isEmpty ? "" : ".\(ext)"
+        let rawExtPart = ext.isEmpty ? "" : ".\(ext)"
+        let existingCanonical = Set(existingNames.map(DriveHelpers.canonicalPath))
 
         var counter = 1
         while true {
             let suffix = counter == 1 ? "" : "-\(counter)"
             let marker = " (conflict \(stamp)\(suffix))"
-            let maxBaseBytes = max(1, maxFilenameBytes - marker.utf8.count - extPart.utf8.count)
+            let maxExtBytes = max(0, maxFilenameBytes - marker.utf8.count - 1)
+            let safeExtPart = utf8ByteCount(rawExtPart) <= maxExtBytes ? rawExtPart : truncateUTF8(rawExtPart, maxBytes: maxExtBytes)
+            let maxBaseBytes = max(0, maxFilenameBytes - marker.utf8.count - utf8ByteCount(safeExtPart))
             let safeBase = truncateUTF8(base, maxBytes: maxBaseBytes)
-            let candidate = "\(safeBase)\(marker)\(extPart)"
-            if !existingNames.contains(candidate) {
+            let candidate = "\(safeBase)\(marker)\(safeExtPart)"
+            if !existingCanonical.contains(DriveHelpers.canonicalPath(candidate)) {
                 return dir.appendingPathComponent(candidate)
             }
             counter += 1
         }
     }
 
+    private static func utf8ByteCount(_ value: String) -> Int {
+        max(value.utf8.count, value.decomposedStringWithCanonicalMapping.utf8.count)
+    }
+
     private static func truncateUTF8(_ value: String, maxBytes: Int) -> String {
-        guard value.utf8.count > maxBytes else { return value }
-        var used = 0
+        guard maxBytes > 0 else { return "" }
+        guard utf8ByteCount(value) > maxBytes else { return value }
         var result = ""
         for ch in value {
-            let chBytes = String(ch).utf8.count
-            if used + chBytes > maxBytes { break }
-            result.append(ch)
-            used += chBytes
+            let candidate = result + String(ch)
+            if utf8ByteCount(candidate) > maxBytes { break }
+            result = candidate
         }
-        return result.isEmpty ? "file" : result
+        return result
     }
 
     private static func splitBaseAndExtension(_ filename: String) -> (String, String) {

@@ -72,7 +72,7 @@ struct MenuBarView: View {
                     .frame(height: 14)
 
                 Button {
-                    if store.hasAnyBusyTool {
+                    if store.hasAnyBusyTool || store.power.isAsserting {
                         showQuitConfirm = true
                     } else {
                         NSApp.terminate(nil)
@@ -83,14 +83,14 @@ struct MenuBarView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Stops Keep Awake, Cloud Sync, Upgrades, and Cleaner")
+                .help("Stops Keep Awake, Cloud Sync, Upgrades, and Cleaner. Permanent 24×7 macOS power settings stay active.")
             }
             .padding(.horizontal, 4)
         }
         .padding(14)
         .frame(width: 332)
         .confirmationDialog(
-            "Quit Orbit while a tool is running?",
+            store.hasAnyBusyTool ? "Quit Orbit while a tool is running?" : "Quit Orbit while Keep Awake is active?",
             isPresented: $showQuitConfirm,
             titleVisibility: .visible
         ) {
@@ -99,7 +99,9 @@ struct MenuBarView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Quitting now will interrupt the sync, update check, or cleanup currently in progress.")
+            Text(store.power.isAsserting
+                 ? "Quitting stops Keep Awake immediately (permanent 24×7 power settings stay active)\(store.hasAnyBusyTool ? " and interrupts the task currently in progress" : "")."
+                 : "Quitting now will interrupt the sync, update check, or cleanup currently in progress.")
         }
     }
 
@@ -136,6 +138,7 @@ private struct MenuBarToolRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityHint("Opens \(tool.title) in the main window")
 
             Spacer(minLength: 4)
 
@@ -171,8 +174,12 @@ private struct MenuBarToolRow: View {
         let rawHealth = store.serviceHealth(for: tool)
         if !store.isEnabled(tool) {
             switch rawHealth {
-            case .working(let msg), .warning(let msg), .error(let msg):
+            case .working(let msg):
                 return msg
+            case .warning(let msg), .error(let msg):
+                if tool != .cleaner && tool != .upgrade {
+                    return msg
+                }
             default:
                 break
             }
@@ -190,8 +197,10 @@ private struct MenuBarToolRow: View {
             return store.isEnabled(tool) ? rawHealth.label : "Off"
         case .upgrade:
             if rawHealth.isBusy { return rawHealth.label }
-            let count = store.upgrade.items.filter { if case .eligible = $0.status { return true }; return false }.count
+            let count = store.upgrade.enabledItems.filter { if case .eligible = $0.status { return true }; return false }.count
             if count > 0 { return "\(count) ready to update" }
+            if case .warning(let msg) = rawHealth { return msg }
+            if case .error(let msg) = rawHealth { return msg }
             return store.isEnabled(tool) ? rawHealth.label : "Off"
         case .cleaner:
             if rawHealth.isBusy { return rawHealth.label }
@@ -199,9 +208,12 @@ private struct MenuBarToolRow: View {
                 return store.cleaner.lastActionWasClean ? "Cleanup cancelled; some files may have been removed." : "Scan cancelled."
             }
             if store.cleaner.lastActionWasClean {
-                return store.cleaner.lastCleanedBytes > 0
-                    ? "Cleaned \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
-                    : "Scan again to check for old files."
+                if store.cleaner.lastCleanedBytes > 0 {
+                    let verb = store.cleaner.lastCleanedMovedToTrash == true ? "Moved to Trash" : "Cleaned"
+                    return "\(verb) \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
+                }
+                let errorCount = store.cleaner.reports.reduce(0) { $0 + $1.errorCount }
+                return errorCount > 0 ? "Some files couldn't be removed." : "Scan again to check for old files."
             }
             let selected = Set(store.cleaner.availableTargets.filter { store.config.cleaner.isTargetEnabled($0) })
             guard store.cleaner.lastScannedMinDays == store.config.cleaner.minUnusedDays,
@@ -209,9 +221,6 @@ private struct MenuBarToolRow: View {
             let bytes = store.cleaner.reports
                 .filter { store.config.cleaner.isTargetEnabled($0.id) }
                 .reduce(Int64(0)) { $0 + $1.remainingBytes }
-            if store.cleaner.lastActionWasClean && bytes == 0 && store.cleaner.lastCleanedBytes > 0 {
-                return "Cleaned \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
-            }
             if bytes > 0 {
                 return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) + " ready"
             }
@@ -220,17 +229,8 @@ private struct MenuBarToolRow: View {
     }
 
     private var hasEnabledUpgradeSource: Bool {
-        let u = store.config.upgrade
-        return store.upgrade.installedSources.contains { src in
-            switch src {
-            case .homebrew: return u.manageHomebrew
-            case .homebrewCask: return u.manageHomebrewCasks
-            case .claudeCode: return u.manageClaudeCode
-            case .npmGlobal: return u.manageNpmGlobal
-            case .uvTools: return u.manageUvTools
-            case .macOS: return u.checkMacOSUpdates
-            }
-        }
+        let enabled = store.config.upgrade.enabledSourceIDs
+        return store.upgrade.installedSources.contains { enabled.contains($0.rawValue) }
     }
 
     private var hasEnabledCleanerTarget: Bool {
@@ -256,7 +256,7 @@ private struct MenuBarToolRow: View {
             .buttonStyle(.borderless)
             .disabled(busy || !store.cloudSync.auth.isSignedIn || !iCloudReady)
             .help(store.config.cloudSync.dryRun ? "Test Sync Now" : "Sync Now")
-            .accessibilityLabel(store.config.cloudSync.dryRun ? "Test cloud sync now" : "Sync Cloud folders now")
+            .accessibilityLabel(busy ? "Syncing cloud folders" : (store.config.cloudSync.dryRun ? "Test cloud sync now" : "Sync Cloud folders now"))
         case .upgrade:
             Button {
                 Task { await store.upgrade.checkForUpdates(config: store.config.upgrade) }
@@ -264,13 +264,13 @@ private struct MenuBarToolRow: View {
                 if busy {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Image(systemName: "arrow.down.circle").font(.caption)
+                    Image(systemName: "arrow.clockwise").font(.caption)
                 }
             }
             .buttonStyle(.borderless)
             .disabled(busy || !hasEnabledUpgradeSource)
             .help("Check for Updates")
-            .accessibilityLabel("Check for updates")
+            .accessibilityLabel(busy ? "Checking for updates" : "Check for updates")
         case .cleaner:
             Button {
                 Task { await store.cleaner.scan(config: store.config.cleaner) }
@@ -284,7 +284,7 @@ private struct MenuBarToolRow: View {
             .buttonStyle(.borderless)
             .disabled(busy || !hasEnabledCleanerTarget)
             .help("Scan Unused Caches")
-            .accessibilityLabel("Scan unused caches")
+            .accessibilityLabel(busy ? "Scanning unused caches" : "Scan unused caches")
         case .power:
             EmptyView()
         }

@@ -4,6 +4,7 @@ import AppKit
 struct PowerView: View {
     @EnvironmentObject private var store: OrbitStore
     @State private var copiedCommand = false
+    @State private var copyResetWorkItem: DispatchWorkItem?
     @State private var showAlwaysOnConfirm = false
     @State private var showRestoreConfirm = false
     @State private var showPermanentSettings = false
@@ -21,12 +22,13 @@ struct PowerView: View {
                     HStack(spacing: 8) {
                         Image(systemName: store.power.isAsserting ? "checkmark.circle.fill" : "moon.zzz")
                             .foregroundStyle(store.power.isAsserting ? OrbitTheme.statusGreen : .secondary)
+                            .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(store.power.activeSummary)
                                 .font(.subheadline.weight(.medium))
                             if let until = store.power.activeUntil {
                                 if until > Date() {
-                                    Text("Turns off \(until, style: .relative) (\(until.formatted(date: .abbreviated, time: .shortened))).")
+                                    Text("Turns off in \(until, style: .relative) (\(until.formatted(date: .abbreviated, time: .shortened))).")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 } else {
@@ -52,7 +54,8 @@ struct PowerView: View {
                             get: { store.config.power.preset },
                             set: {
                                 store.config.power.preset = $0
-                                store.saveAndApply(.power)
+                                ConfigStore.save(store.config)
+                                store.applyService(.power, preservePowerDeadline: true)
                             }
                         )) {
                             ForEach(PowerPreset.allCases) { preset in
@@ -69,11 +72,19 @@ struct PowerView: View {
                         if store.config.power.preset == .custom {
                             Toggle("Keep Mac awake (apps keep running in the background)", isOn: Binding(
                                 get: { store.config.power.preventSystemSleep },
-                                set: { store.config.power.preventSystemSleep = $0; store.saveAndApply(.power) }
+                                set: {
+                                    store.config.power.preventSystemSleep = $0
+                                    ConfigStore.save(store.config)
+                                    store.applyService(.power, preservePowerDeadline: true)
+                                }
                             ))
                             Toggle("Keep screen awake", isOn: Binding(
                                 get: { store.config.power.preventDisplaySleep },
-                                set: { store.config.power.preventDisplaySleep = $0; store.saveAndApply(.power) }
+                                set: {
+                                    store.config.power.preventDisplaySleep = $0
+                                    ConfigStore.save(store.config)
+                                    store.applyService(.power, preservePowerDeadline: true)
+                                }
                             ))
                         }
 
@@ -129,6 +140,7 @@ struct PowerView: View {
 
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                             metricBox("Mac sleeps", store.power.pmsetSnapshot.sleepMinutes)
+                            metricBox("Disks sleep", store.power.pmsetSnapshot.diskSleepMinutes)
                             metricBox("Screen sleeps", store.power.pmsetSnapshot.displaySleepMinutes)
                             metricBox("Wake over network", store.power.pmsetSnapshot.wakeOnNetwork)
                             metricBox("Restart after power cut", store.power.pmsetSnapshot.autoRestartOnPowerLoss)
@@ -148,7 +160,7 @@ struct PowerView: View {
                             .tint(OrbitTheme.powerOrange)
                             .disabled(store.power.isApplyingSystemProfile)
 
-                            Button("Set Suggested Defaults…") {
+                            Button(store.power.hasSavedACSnapshot ? "Restore Previous Settings…" : "Set Suggested Defaults…") {
                                 showRestoreConfirm = true
                             }
                             .disabled(store.power.isApplyingSystemProfile)
@@ -174,7 +186,10 @@ struct PowerView: View {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(PowerManager.recommendedAlwaysOnCommand, forType: .string)
                                     copiedCommand = true
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedCommand = false }
+                                    copyResetWorkItem?.cancel()
+                                    let work = DispatchWorkItem { copiedCommand = false }
+                                    copyResetWorkItem = work
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
                                 }
                                 .controlSize(.small)
                             }
@@ -206,10 +221,10 @@ struct PowerView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("When plugged in, your Mac will:\n• Never put the Mac or disks to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut")
+            Text("Orbit saves your current plugged-in settings first, then updates plugged-in power to:\n• Never put the Mac or disks to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut")
         }
         .confirmationDialog(
-            "Set Suggested Power Defaults?",
+            store.power.hasSavedACSnapshot ? "Restore Previous Power Settings?" : "Set Suggested Power Defaults?",
             isPresented: $showRestoreConfirm,
             titleVisibility: .visible
         ) {
@@ -218,7 +233,9 @@ struct PowerView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("When plugged in, the Mac, disks and screen will sleep after 10 minutes. Wake over network and automatic restart will be turned off. This does not restore your previous settings.")
+            Text(store.power.hasSavedACSnapshot
+                 ? "Restores the plugged-in power settings saved before 24×7 Mode was turned on."
+                 : "When plugged in, the Mac, disks and screen will sleep after 10 minutes. Wake over network and automatic restart will be turned off. No prior backup was found.")
         }
     }
 

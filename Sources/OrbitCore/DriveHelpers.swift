@@ -1,6 +1,36 @@
 import Foundation
 
 public enum DriveHelpers {
+    private static let rfc3986Unreserved = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+    private static let rfc3339Parser = RFC3339Parser()
+
+    private final class RFC3339Parser: @unchecked Sendable {
+        private let lock = NSLock()
+        private let withFractional: ISO8601DateFormatter = {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return f
+        }()
+        private let standard: ISO8601DateFormatter = {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime]
+            return f
+        }()
+
+        func parse(_ raw: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            return withFractional.date(from: raw) ?? standard.date(from: raw)
+        }
+    }
+
+    /// Canonical NFC-lowercased relative path key for APFS case-insensitive & Unicode-safe collision checks.
+    public static func canonicalPath(_ path: String) -> String {
+        path.precomposedStringWithCanonicalMapping.lowercased()
+    }
+
     /// Escapes a value for inclusion inside single-quoted Google Drive API `q` literals.
     /// Backslashes must be escaped before single quotes.
     public static func escapeQueryLiteral(_ value: String) -> String {
@@ -9,29 +39,34 @@ public enum DriveHelpers {
             .replacingOccurrences(of: "'", with: "\\'")
     }
 
-    /// Rejects Google Drive file/folder names that could cause path traversal or phantom subfolders.
+    /// Rejects Google Drive file/folder names that could cause path traversal, control-char injection, or phantom subfolders.
     public static func isSafeDriveEntryName(_ name: String) -> Bool {
         guard !name.isEmpty, name != ".", name != ".." else { return false }
         if name.contains("/") || name.contains("\0") { return false }
-        return true
+        if name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) { return false }
+        return name.utf8.count <= 255
     }
 
-    /// Joins `relativePath` onto `root` and verifies parent resolution stays inside `root` without
-    /// following a symlink on the final path component (so callers can reject symlink targets).
+    /// Joins `relativePath` onto `root`, rejects any existing symbolic link in parent segments
+    /// (including symlinks pointing elsewhere inside `root`), and does not follow a symlink on
+    /// the final path component so callers can explicitly reject symlink targets.
     public static func resolveSafeChildURL(root: URL, relativePath: String) -> URL? {
         guard !relativePath.isEmpty else { return nil }
         let segments = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard !segments.isEmpty, segments.allSatisfy(isSafeDriveEntryName) else { return nil }
 
+        let fm = FileManager.default
         let rootResolved = root.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = rootResolved.path.hasSuffix("/") ? rootResolved.path : rootResolved.path + "/"
 
-        let parentSegments = segments.dropLast()
-        let parentURL = parentSegments.reduce(rootResolved) { $0.appendingPathComponent($1) }
-            .resolvingSymlinksInPath()
-            .standardizedFileURL
-        guard parentURL.path == rootResolved.path || parentURL.path.hasPrefix(rootPrefix) else {
-            return nil
+        var parentURL = rootResolved
+        for segment in segments.dropLast() {
+            parentURL = parentURL.appendingPathComponent(segment).standardizedFileURL
+            guard parentURL.path.hasPrefix(rootPrefix) else { return nil }
+            if let attrs = try? fm.attributesOfItem(atPath: parentURL.path),
+               attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                return nil
+            }
         }
 
         let candidate = parentURL.appendingPathComponent(segments[segments.count - 1]).standardizedFileURL
@@ -39,34 +74,30 @@ public enum DriveHelpers {
         return candidate
     }
 
-    /// Percent-encodes a single URL path segment strictly (RFC 3986 unreserved characters only).
+    /// Percent-encodes a single URL path segment strictly (ASCII RFC 3986 unreserved characters only).
     public static func encodePathSegment(_ value: String) -> String {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._~")
-        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+        value.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? value
     }
 
     /// Encodes key-value pairs strictly per `application/x-www-form-urlencoded` (including `+`, `&`, `=`).
     public static func encodeFormURLEncoded(_ params: [String: String]) -> String {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._~")
-        return params
+        params
             .sorted { $0.key < $1.key }
             .map { key, value in
-                let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
-                let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+                let k = key.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? key
+                let v = value.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? value
                 return "\(k)=\(v)"
             }
             .joined(separator: "&")
     }
 
-    /// Parses an HTTP/1.x GET request line from the local OAuth loopback server into path + query items.
+    /// Parses an HTTP/1.0 or HTTP/1.1 GET request line from the local OAuth loopback server into path + query items.
     public static func parseHTTPRequestLine(_ line: String) -> (path: String, queryItems: [URLQueryItem])? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = trimmed.split(separator: " ", omittingEmptySubsequences: false)
         guard parts.count == 3,
               parts[0] == "GET",
-              parts[2].hasPrefix("HTTP/1.") else { return nil }
+              (parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0") else { return nil }
         var rawTarget = String(parts[1])
         guard rawTarget.hasPrefix("/") else { return nil }
         if let qIdx = rawTarget.firstIndex(of: "?") {
@@ -93,13 +124,7 @@ public enum DriveHelpers {
     /// Strict RFC 3339 parser (supports fractional and whole seconds); returns nil instead of `Date()`.
     public static func parseRFC3339(_ raw: String) -> Date? {
         guard !raw.isEmpty else { return nil }
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFrac.date(from: raw) { return date }
-
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: raw)
+        return rfc3339Parser.parse(raw)
     }
 
     /// Maps common file extensions to MIME types for cleaner Drive previews/icons.

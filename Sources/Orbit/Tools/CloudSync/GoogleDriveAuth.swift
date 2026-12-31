@@ -79,7 +79,8 @@ final class GoogleDriveAuth: ObservableObject {
         case .notFound, .failure: hasRefresh = false
         }
         let hasUnexpiredAccess: Bool = {
-            guard KeychainStore.load(account: Keys.accessToken) != nil,
+            guard case .found(let token) = KeychainStore.loadResult(account: Keys.accessToken),
+                  !token.isEmpty,
                   let expiresStr = KeychainStore.load(account: Keys.expiresAt),
                   let expiresEpoch = TimeInterval(expiresStr) else { return false }
             return Date().timeIntervalSince1970 < expiresEpoch - 60
@@ -154,6 +155,9 @@ final class GoogleDriveAuth: ObservableObject {
             }
             return true
         }
+        if generation == sessionGeneration {
+            stopListener()
+        }
 
         guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
 
@@ -171,6 +175,8 @@ final class GoogleDriveAuth: ObservableObject {
 
         guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
         saveClientCredentials(clientID: trimmedID, clientSecret: trimmedSecret)
+        accountEmail = nil
+        KeychainStore.delete(account: Keys.email)
         isSignedIn = true
 
         if let email = await Self.fetchUserEmail(accessToken: token), generation == sessionGeneration {
@@ -369,7 +375,9 @@ final class GoogleDriveAuth: ObservableObject {
                         }
                         portBox.withLock { $0 = port }
                         Task { @MainActor [weak self] in
-                            guard let self, self.sessionGeneration == generation, !Task.isCancelled else {
+                            guard let self,
+                                  self.sessionGeneration == generation,
+                                  !finishedBox.withLock({ $0 }) else {
                                 finish(.failure(GoogleAuthError.cancelled))
                                 return
                             }
@@ -388,6 +396,9 @@ final class GoogleDriveAuth: ObservableObject {
 
                 listener.newConnectionHandler = { connection in
                     connection.start(queue: queue)
+                    queue.asyncAfter(deadline: .now() + 10) {
+                        connection.cancel()
+                    }
                     Self.receiveRequestLine(on: connection, buffer: Data()) { requestLine in
                         guard let requestLine,
                               let parsed = DriveHelpers.parseHTTPRequestLine(requestLine) else {

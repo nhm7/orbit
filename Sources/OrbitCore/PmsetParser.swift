@@ -2,17 +2,20 @@ import Foundation
 
 public struct ParsedPmset: Equatable, Sendable {
     public var sleepMinutes: String = "—"
+    public var diskSleepMinutes: String = "—"
     public var displaySleepMinutes: String = "—"
     public var wakeOnNetwork: String = "—"
     public var autoRestartOnPowerLoss: String = "—"
 
     public init(
         sleepMinutes: String = "—",
+        diskSleepMinutes: String = "—",
         displaySleepMinutes: String = "—",
         wakeOnNetwork: String = "—",
         autoRestartOnPowerLoss: String = "—"
     ) {
         self.sleepMinutes = sleepMinutes
+        self.diskSleepMinutes = diskSleepMinutes
         self.displaySleepMinutes = displaySleepMinutes
         self.wakeOnNetwork = wakeOnNetwork
         self.autoRestartOnPowerLoss = autoRestartOnPowerLoss
@@ -20,17 +23,17 @@ public struct ParsedPmset: Equatable, Sendable {
 
     /// Parses either `pmset -g` or `pmset -g custom` (prefers AC Power section when present).
     public static func parse(_ rawOutput: String) -> ParsedPmset {
-        let lines = rawOutput.split(separator: "\n").map(String.init)
+        let lines = rawOutput.split(whereSeparator: { $0.isNewline }).map(String.init)
         var relevantLines: [String] = []
 
         let loweredLines = lines.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-        if let acIndex = loweredLines.firstIndex(where: { $0.hasPrefix("ac power:") }) {
+        if let acIndex = loweredLines.firstIndex(where: { $0 == "ac power:" }) {
             for line in lines[(acIndex + 1)...] {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 if trimmed.hasSuffix(":") { break }
                 relevantLines.append(trimmed)
             }
-        } else if loweredLines.contains(where: { $0.hasPrefix("battery power:") || $0.hasPrefix("ups power:") }) {
+        } else if loweredLines.contains(where: { $0 == "battery power:" || $0 == "ups power:" }) {
             // Do not mislabel Battery/UPS values as AC Power settings.
             return ParsedPmset()
         } else {
@@ -47,6 +50,10 @@ public struct ParsedPmset: Equatable, Sendable {
             case "sleep":
                 if let mins = Int(value), mins >= 0 {
                     result.sleepMinutes = mins == 0 ? "Never" : "\(mins) min"
+                }
+            case "disksleep":
+                if let mins = Int(value), mins >= 0 {
+                    result.diskSleepMinutes = mins == 0 ? "Never" : "\(mins) min"
                 }
             case "displaysleep":
                 if let mins = Int(value), mins >= 0 {
@@ -65,5 +72,93 @@ public struct ParsedPmset: Equatable, Sendable {
             }
         }
         return result
+    }
+}
+
+/// Persisted snapshot of AC Power `pmset -g custom` integer settings saved before 24×7 Mode runs.
+public struct PmsetACSnapshot: Codable, Equatable, Sendable {
+    public var sleep: Int?
+    public var disksleep: Int?
+    public var womp: Int?
+    public var autorestart: Int?
+    public var displaysleep: Int?
+    public var capturedAt: Date
+
+    public init(
+        sleep: Int? = nil,
+        disksleep: Int? = nil,
+        womp: Int? = nil,
+        autorestart: Int? = nil,
+        displaysleep: Int? = nil,
+        capturedAt: Date = Date()
+    ) {
+        self.sleep = sleep
+        self.disksleep = disksleep
+        self.womp = womp
+        self.autorestart = autorestart
+        self.displaysleep = displaysleep
+        self.capturedAt = capturedAt
+    }
+
+    /// Strictly parses only the `AC Power:` section of `pmset -g custom`.
+    /// Never falls back to `pmset -g` so Battery Power values are never backed up as AC settings.
+    public static func parseCustomOutput(_ rawOutput: String, capturedAt: Date = Date()) -> PmsetACSnapshot? {
+        let lines = rawOutput.split(whereSeparator: { $0.isNewline }).map(String.init)
+        let loweredLines = lines.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        guard let acIndex = loweredLines.firstIndex(where: { $0 == "ac power:" }) else {
+            return nil
+        }
+
+        var snapshot = PmsetACSnapshot(capturedAt: capturedAt)
+        var foundAny = false
+        for line in lines[(acIndex + 1)...] {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasSuffix(":") { break }
+            let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
+            guard parts.count >= 2 else { continue }
+            let key = String(parts[0])
+            let value = String(parts[1])
+            switch key {
+            case "sleep":
+                if let mins = Int(value), mins >= 0 { snapshot.sleep = mins; foundAny = true }
+            case "disksleep":
+                if let mins = Int(value), mins >= 0 { snapshot.disksleep = mins; foundAny = true }
+            case "displaysleep":
+                if let mins = Int(value), mins >= 0 { snapshot.displaysleep = mins; foundAny = true }
+            case "womp":
+                if value == "0" || value == "1" { snapshot.womp = Int(value); foundAny = true }
+            case "autorestart":
+                if value == "0" || value == "1" { snapshot.autorestart = Int(value); foundAny = true }
+            default:
+                break
+            }
+        }
+        return foundAny ? snapshot : nil
+    }
+
+    /// Builds validated `/usr/bin/pmset` arguments strictly from non-negative integer fields.
+    public func restoreArguments() -> [String]? {
+        var args = ["-c"]
+        if let sleep {
+            guard sleep >= 0 else { return nil }
+            args.append(contentsOf: ["sleep", String(sleep)])
+        }
+        if let disksleep {
+            guard disksleep >= 0 else { return nil }
+            args.append(contentsOf: ["disksleep", String(disksleep)])
+        }
+        if let womp {
+            guard womp == 0 || womp == 1 else { return nil }
+            args.append(contentsOf: ["womp", String(womp)])
+        }
+        if let autorestart {
+            guard autorestart == 0 || autorestart == 1 else { return nil }
+            args.append(contentsOf: ["autorestart", String(autorestart)])
+        }
+        if let displaysleep {
+            guard displaysleep >= 0 else { return nil }
+            args.append(contentsOf: ["displaysleep", String(displaysleep)])
+        }
+        return args.count > 1 ? args : nil
     }
 }

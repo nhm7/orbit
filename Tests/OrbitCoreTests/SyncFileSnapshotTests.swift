@@ -23,6 +23,19 @@ final class SyncFileSnapshotTests: XCTestCase {
     }
 
     func testDirectoriesAreNotFiles() throws {
-        XCTAssertThrowsError(try SyncFileSnapshot.capture(FileManager.default.temporaryDirectory))
+        XCTAssertThrowsError(try SyncFileSnapshot.capture(FileManager.default.temporaryDirectory)) { error in
+            XCTAssertFalse(error.localizedDescription.isEmpty)
+        }
+    }
+
+    func testSymlinksAreRejected() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("real")
+        let link = root.appendingPathComponent("link")
+        try Data("hello".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        XCTAssertThrowsError(try SyncFileSnapshot.capture(link))
     }
 }

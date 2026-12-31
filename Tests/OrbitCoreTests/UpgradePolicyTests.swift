@@ -165,4 +165,39 @@ final class UpgradePolicyTests: XCTestCase {
         XCTAssertEqual(UpgradePolicy.parseMacOSUpdateLabel(from: output), "macOS Tahoe 26.2-25C56")
         XCTAssertNil(UpgradePolicy.parseMacOSUpdateLabel(from: "No new software available."))
     }
+
+    func testEdgeCasesForCooldownPrereleasesRevisionsSafetyAndUv() {
+        XCTAssertEqual(
+            UpgradePolicy.evaluateCooldown(publishedAt: nil, cooldownHours: 0, now: baseDate, failClosedWhenUnknown: true),
+            .eligible
+        )
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.0.0.rc.1"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.0.0.alpha.2"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.0.0.beta.1"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.0.0rc.1"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.0.0-nightly.1"))
+        XCTAssertFalse(UpgradePolicy.isPrerelease("1.2.3post1"))
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3", "1.2.3post1"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3_1", "1.2.3_2"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3,100", "1.2.3,200"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3-nightly.1", "1.2.3-nightly.2"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3-nightly.1", "1.2.3-rc.1"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a2.dev1", "1.2.3a1.dev2"), 1)
+
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg\n"))
+        XCTAssertFalse(UpgradePolicy.isSafeVersion("1.2.3\n"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("../evil"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("@a/../b"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("."))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("@"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("a//b"))
+
+        XCTAssertNil(UpgradePolicy.parseUvToolEntry("error: 500 Internal Server Error"))
+        XCTAssertNil(UpgradePolicy.parseUvToolEntry("note: 2 skipped"))
+        XCTAssertNil(UpgradePolicy.parseUvToolEntry("foo v1.0.0 (from file:///tmp/foo)"))
+        XCTAssertNil(UpgradePolicy.parseUvToolEntry("foo v1.0.0 (editable)"))
+        XCTAssertEqual(UpgradePolicy.parseUvToolEntry("warning-tool v1.0.0")?.name, "warning-tool")
+        XCTAssertNil(UpgradePolicy.parseUvToolEntry("pkg vv1.2.3"))
+        XCTAssertEqual(UpgradePolicy.parseMacOSUpdateLabels(from: "* Label: macOS Tahoe 26.3\r\n"), ["macOS Tahoe 26.3"])
+    }
 }

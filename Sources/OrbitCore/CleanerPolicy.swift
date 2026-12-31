@@ -6,10 +6,16 @@ public enum CleanerPolicy {
         targetID == "claudeCode" || targetID == "cargo"
     }
 
-    /// Never follow a symbolic link; Cargo cleanup is limited to downloaded crate archives.
+    /// Never follow a symbolic link or accept traversal names; Cargo cleanup is limited to downloaded crate archives.
     public static func isAllowedFile(targetID: String, name: String, isSymbolicLink: Bool) -> Bool {
-        guard !isSymbolicLink, supportsDirectCleanup(targetID: targetID) else { return false }
-        return targetID != "cargo" || name.hasSuffix(".crate")
+        guard !isSymbolicLink,
+              supportsDirectCleanup(targetID: targetID),
+              !name.isEmpty,
+              name != ".",
+              name != "..",
+              !name.contains("/"),
+              !name.contains("\0") else { return false }
+        return targetID != "cargo" || isCargoCrateArchive(name: name)
     }
 
     /// Returns true only when `lastUsed` is strictly older than `minUnusedDays`.
@@ -23,9 +29,9 @@ public enum CleanerPolicy {
         return lastUsed < cutoff
     }
 
-    /// Returns true only for downloaded Cargo crate archives (`.crate`).
+    /// Returns true only for downloaded Cargo crate archives (`.crate`, case-insensitive).
     public static func isCargoCrateArchive(name: String) -> Bool {
-        name.lowercased().hasSuffix(".crate")
+        name.lowercased().hasSuffix(".crate") && name.count > 6
     }
 
     /// Verifies that `candidate` stays strictly inside `root` after resolving symlinks on both.
@@ -33,6 +39,6 @@ public enum CleanerPolicy {
         let rootResolved = root.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = rootResolved.path.hasSuffix("/") ? rootResolved.path : rootResolved.path + "/"
         let candidateResolved = candidate.resolvingSymlinksInPath().standardizedFileURL
-        return candidateResolved.path.hasPrefix(rootPrefix)
+        return candidateResolved.path != rootResolved.path && candidateResolved.path.hasPrefix(rootPrefix)
     }
 }

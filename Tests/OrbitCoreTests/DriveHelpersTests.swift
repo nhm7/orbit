@@ -97,4 +97,34 @@ final class DriveHelpersTests: XCTestCase {
             "Work"
         )
     }
+
+    func testRejectsControlCharsLongNamesAndInternalParentSymlinks() throws {
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName("bad\nname"))
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName("bad\rname"))
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName(String(repeating: "a", count: 256)))
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbit-parent-link-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let realDir = tempRoot.appendingPathComponent("realDir", isDirectory: true)
+        let aliasDir = tempRoot.appendingPathComponent("aliasDir", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: aliasDir, withDestinationURL: realDir)
+
+        XCTAssertNil(DriveHelpers.resolveSafeChildURL(root: tempRoot, relativePath: "aliasDir/secret.txt"))
+        XCTAssertNotNil(DriveHelpers.resolveSafeChildURL(root: tempRoot, relativePath: "realDir/file.txt"))
+    }
+
+    func testStrictASCIIEncodingAndHTTPVersionAndCanonicalPath() {
+        XCTAssertEqual(DriveHelpers.encodePathSegment("café"), "caf%C3%A9")
+        XCTAssertEqual(DriveHelpers.encodePathSegment("A-z_0.~"), "A-z_0.~")
+        XCTAssertNotNil(DriveHelpers.parseHTTPRequestLine("GET /callback HTTP/1.0"))
+        XCTAssertNil(DriveHelpers.parseHTTPRequestLine("GET /callback HTTP/1.999"))
+        XCTAssertEqual(
+            DriveHelpers.canonicalPath("Cafe\u{0301}/README.MD"),
+            DriveHelpers.canonicalPath("café/readme.md")
+        )
+    }
 }

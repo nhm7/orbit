@@ -6,7 +6,7 @@ struct ActivityLogView: View {
     @State private var showClearConfirm = false
 
     var body: some View {
-        let logExists = FileManager.default.fileExists(atPath: logger.logFileURL.path)
+        let logExists = logger.logFileExists
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -40,7 +40,7 @@ struct ActivityLogView: View {
                             .accessibilityHidden(true)
                         Text("No events yet")
                             .font(.subheadline.weight(.medium))
-                        Text("Events appear here when tools run or when you click an action.")
+                        Text("Shows events from this session. Older logs are saved on disk.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -55,10 +55,14 @@ struct ActivityLogView: View {
                                     .foregroundStyle(.secondary)
                                     .frame(minWidth: 118, alignment: .leading)
 
-                                Text(entry.category)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(color(for: entry.level))
-                                    .frame(minWidth: 84, alignment: .leading)
+                                HStack(spacing: 4) {
+                                    Text(entry.level.rawValue)
+                                        .font(.caption2.weight(.bold))
+                                    Text(entry.category)
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .foregroundStyle(color(for: entry.level))
+                                .frame(minWidth: 122, alignment: .leading)
 
                                 Text(entry.message)
                                     .font(.caption)
@@ -261,7 +265,8 @@ struct SettingsView: View {
     private func refreshLoginStatus() {
         loginEnabled = LaunchAtLogin.isEnabled
         loginRequiresApproval = LaunchAtLogin.requiresApproval
-        if !loginRequiresApproval {
+        if !loginRequiresApproval,
+           loginStatusMessage == "Approval needed in System Settings → General → Login Items." {
             loginStatusMessage = nil
         }
     }

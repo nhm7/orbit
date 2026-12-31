@@ -26,10 +26,14 @@ public enum UpgradePolicy {
         now: Date = Date(),
         failClosedWhenUnknown: Bool = false
     ) -> CooldownDecision {
-        guard let publishedAt else {
-            return failClosedWhenUnknown ? .coolingDown(hoursRemaining: max(1, cooldownHours)) : .eligible
+        let required = max(0, cooldownHours)
+        if required == 0 {
+            return .eligible
         }
-        let requiredHours = Double(max(0, cooldownHours))
+        guard let publishedAt else {
+            return failClosedWhenUnknown ? .coolingDown(hoursRemaining: required) : .eligible
+        }
+        let requiredHours = Double(required)
         let elapsedHours = now.timeIntervalSince(publishedAt) / 3600.0
         if elapsedHours >= requiredHours {
             return .eligible
@@ -51,6 +55,7 @@ public enum UpgradePolicy {
         return datedVersions
             .filter {
                 !isPrerelease($0.version)
+                    && isSafeVersion($0.version)
                     && $0.publishedAt <= cutoff
                     && compareVersions($0.version, currentVersion) > 0
                     && (latestVersion == nil || compareVersions($0.version, latestVersion!) <= 0)
@@ -60,26 +65,24 @@ public enum UpgradePolicy {
             .version
     }
 
-    private static let postSuffixPattern = #"[.-]post(\d*)$"#
-    private static let preTagPattern = #"(?:[.-]?)(dev|alpha|beta|preview|pre|rc|a|b|c)[.-]?(\d*)$"#
-    private static let pep440PreCheckPattern = #"(?:\.dev\d*|(?:\d|\.)(?:alpha|beta|preview|pre|rc|a|b|c)\d*)$"#
-    private static let safePackageSpecPattern = #"^[@A-Za-z0-9._/\[\],+-]+$"#
-    private static let safeVersionPattern = #"^[A-Za-z0-9._!+-]+$"#
+    private static let postSuffixPattern = #"(?:[.-]|(?<=\d))post(\d*)\z"#
+    private static let pep440PreCheckPattern = #"(?:\.dev\d*|(?:\d|\.)(?:alpha|beta|preview|pre|rc|nightly|canary|a|b|c)(?:\.?\d+)*)\z"#
+    private static let preTagExtractPattern = #"(?:^|[.\-_\d])(dev|nightly|canary|alpha|beta|preview|pre|rc|a|b|c)[.\-]?(\d*(?:\.\d+)*)"#
+    private static let safePackageSpecPattern = #"\A[@A-Za-z0-9._/\[\],+-]+\z"#
+    private static let safeVersionPattern = #"\A[A-Za-z0-9._!+,-]+\z"#
 
-    /// Detects semver and PEP 440 prereleases without false-positiving on post-releases or build metadata.
+    /// Detects semver and PEP 440 prereleases (including dot-separated tags like `1.0.0.rc.1`)
+    /// without false-positiving on post-releases or build metadata.
     /// Prereleases carrying a `.post` suffix (e.g. `1.0.0a1.post1`) remain classified as prereleases.
     public static func isPrerelease(_ version: String) -> Bool {
         let (_, stripped) = stripEpochAndPost(version)
-        if stripped.range(of: #"-(alpha|beta|rc|dev|pre|preview|nightly|canary)\b"#, options: .regularExpression) != nil {
-            return true
-        }
         if stripped.contains("-") {
             return true
         }
         return stripped.range(of: pep440PreCheckPattern, options: .regularExpression) != nil
     }
 
-    /// Compares dotted numeric, PEP 440 epoch/pre/post, and semver version strings.
+    /// Compares dotted numeric, PEP 440 epoch/pre/post, Homebrew `_rev`/cask `,build`, and semver version strings.
     public static func compareVersions(_ lhs: String, _ rhs: String) -> Int {
         let (aEpoch, aBody) = stripEpochAndPost(lhs)
         let (bEpoch, bBody) = stripEpochAndPost(rhs)
@@ -99,7 +102,12 @@ public enum UpgradePolicy {
         switch (aPre, bPre) {
         case let (ap?, bp?):
             if ap.phase != bp.phase { return ap.phase < bp.phase ? -1 : 1 }
-            if ap.number != bp.number { return ap.number < bp.number ? -1 : 1 }
+            let nCount = max(ap.numbers.count, bp.numbers.count)
+            for i in 0..<nCount {
+                let an = i < ap.numbers.count ? ap.numbers[i] : 0
+                let bn = i < bp.numbers.count ? bp.numbers[i] : 0
+                if an != bn { return an < bn ? -1 : 1 }
+            }
         case (_?, nil):
             return -1
         case (nil, _?):
@@ -111,6 +119,15 @@ public enum UpgradePolicy {
         let aPost = postReleaseNumber(lhs) ?? -1
         let bPost = postReleaseNumber(rhs) ?? -1
         if aPost != bPost { return aPost < bPost ? -1 : 1 }
+
+        let aRev = revisionParts(aBody)
+        let bRev = revisionParts(bBody)
+        let revCount = max(aRev.count, bRev.count)
+        for i in 0..<revCount {
+            let ar = i < aRev.count ? aRev[i] : -1
+            let br = i < bRev.count ? bRev[i] : -1
+            if ar != br { return ar < br ? -1 : 1 }
+        }
         return 0
     }
 
@@ -133,8 +150,23 @@ public enum UpgradePolicy {
 
     /// Validates a package name or spec (Homebrew, npm, uv) before passing it to a CLI tool.
     public static func isSafePackageSpec(_ spec: String) -> Bool {
-        guard !spec.isEmpty, !spec.hasPrefix("-") else { return false }
-        return spec.range(of: safePackageSpecPattern, options: .regularExpression) != nil
+        guard !spec.isEmpty,
+              !spec.hasPrefix("-"),
+              spec != ".",
+              spec != "..",
+              spec != "@",
+              !spec.hasPrefix("/"),
+              !spec.hasSuffix("/"),
+              spec.range(of: safePackageSpecPattern, options: .regularExpression) != nil else {
+            return false
+        }
+        let basePart = spec.split(separator: "[", maxSplits: 1).first.map(String.init) ?? spec
+        guard !basePart.isEmpty else { return false }
+        let segments = basePart.split(separator: "/", omittingEmptySubsequences: false)
+        for segment in segments {
+            guard !segment.isEmpty, segment != ".", segment != ".." else { return false }
+        }
+        return true
     }
 
     /// Validates a version string before passing it to a CLI tool.
@@ -144,23 +176,30 @@ public enum UpgradePolicy {
     }
 
     /// Parses a line from `uv tool list` into `(name, specWithExtras, installedVersion)`.
+    /// Skips diagnostic lines and editable/local/git tools (`parts.count != 2`).
     public static func parseUvToolEntry(_ line: String) -> (name: String, spec: String, version: String)? {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowered = trimmed.lowercased()
         guard !trimmed.isEmpty,
               !trimmed.hasPrefix("-"),
-              !trimmed.lowercased().hasPrefix("no tools"),
-              !trimmed.lowercased().hasPrefix("warning") else {
+              !lowered.hasPrefix("no tools installed"),
+              !lowered.hasPrefix("warning:"),
+              !lowered.hasPrefix("error:"),
+              !lowered.hasPrefix("note:") else {
             return nil
         }
         let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
-        guard parts.count >= 2 else { return nil }
+        guard parts.count == 2 else { return nil }
 
         let rawSpec = String(parts[0])
         let pkg = rawSpec.split(separator: "[", maxSplits: 1).first.map(String.init) ?? rawSpec
-        guard !pkg.isEmpty else { return nil }
+        guard isSafePackageSpec(rawSpec), isSafePackageSpec(pkg) else { return nil }
 
-        let rawVersion = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-        guard rawVersion.first?.isNumber == true else { return nil }
+        var rawVersion = String(parts[1])
+        if rawVersion.hasPrefix("v") || rawVersion.hasPrefix("V") {
+            rawVersion.removeFirst()
+        }
+        guard rawVersion.first?.isNumber == true, isSafeVersion(rawVersion) else { return nil }
         return (pkg, rawSpec, rawVersion)
     }
 
@@ -174,7 +213,7 @@ public enum UpgradePolicy {
     public static func parseMacOSUpdateLabels(from stdout: String) -> [String] {
         let prefix = "* Label:"
         return stdout
-            .split(separator: "\n")
+            .split(whereSeparator: { $0.isNewline })
             .compactMap { rawLine -> String? in
                 let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
                 guard trimmed.hasPrefix(prefix) else { return nil }
@@ -193,7 +232,8 @@ public enum UpgradePolicy {
 
     private static func stripEpochAndPost(_ version: String) -> (epoch: Int, body: String) {
         let withoutBuild = version.split(separator: "+", maxSplits: 1).first.map(String.init) ?? version
-        let trimmed = withoutBuild.trimmingCharacters(in: CharacterSet(charactersIn: "vV ")).lowercased()
+        var trimmed = withoutBuild.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasPrefix("v") { trimmed.removeFirst() }
         let epochParts = trimmed.split(separator: "!", maxSplits: 1)
         let epoch: Int
         let rawBody: String
@@ -210,7 +250,8 @@ public enum UpgradePolicy {
 
     private static func postReleaseNumber(_ version: String) -> Int? {
         let withoutBuild = version.split(separator: "+", maxSplits: 1).first.map(String.init) ?? version
-        let trimmed = withoutBuild.trimmingCharacters(in: CharacterSet(charactersIn: "vV ")).lowercased()
+        var trimmed = withoutBuild.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasPrefix("v") { trimmed.removeFirst() }
         guard let regex = try? NSRegularExpression(pattern: postSuffixPattern),
               let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
               match.numberOfRanges >= 2,
@@ -223,7 +264,10 @@ public enum UpgradePolicy {
 
     private static func releaseNumericParts(_ body: String) -> [Int] {
         let withoutHyphenPre = body.split(separator: "-", maxSplits: 1).first.map(String.init) ?? body
-        let withoutPep440Pre = withoutHyphenPre.replacingOccurrences(
+        let withoutRevision = withoutHyphenPre
+            .split(separator: ",", maxSplits: 1).first.map(String.init)?
+            .split(separator: "_", maxSplits: 1).first.map(String.init) ?? withoutHyphenPre
+        let withoutPep440Pre = withoutRevision.replacingOccurrences(
             of: pep440PreCheckPattern,
             with: "",
             options: .regularExpression
@@ -236,26 +280,51 @@ public enum UpgradePolicy {
             }
     }
 
-    private static func prereleaseRank(_ body: String) -> (phase: Int, number: Int)? {
-        guard isPrerelease(body) else { return nil }
-        guard let regex = try? NSRegularExpression(pattern: preTagPattern),
-              let match = regex.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)),
-              match.numberOfRanges >= 3,
-              let tagRange = Range(match.range(at: 1), in: body),
-              let numRange = Range(match.range(at: 2), in: body) else {
-            let tailDigits = body.split(separator: "-").last.flatMap { Int($0) } ?? 0
-            return (phase: 4, number: tailDigits)
+    private static func revisionParts(_ body: String) -> [Int] {
+        let base = body.split(separator: "-", maxSplits: 1).first.map(String.init) ?? body
+        var parts: [Int] = []
+        if let idx = base.firstIndex(of: "_") {
+            let tail = base[base.index(after: idx)...].prefix { $0.isNumber }
+            if let val = Int(tail) { parts.append(val) }
         }
-        let tag = String(body[tagRange]).lowercased()
-        let number = Int(body[numRange]) ?? 0
+        if let idx = base.firstIndex(of: ",") {
+            let segs = base[base.index(after: idx)...].split(separator: ".")
+            for seg in segs {
+                let digits = seg.prefix { $0.isNumber }
+                if let val = Int(digits) { parts.append(val) }
+            }
+        }
+        return parts
+    }
+
+    private static func prereleaseRank(_ body: String) -> (phase: Int, numbers: [Int])? {
+        guard isPrerelease(body) else { return nil }
+        let searchText: String
+        if let dashIdx = body.firstIndex(of: "-") {
+            searchText = String(body[body.index(after: dashIdx)...])
+        } else {
+            searchText = body
+        }
+
+        guard let regex = try? NSRegularExpression(pattern: preTagExtractPattern),
+              let match = regex.firstMatch(in: searchText, range: NSRange(searchText.startIndex..., in: searchText)),
+              match.numberOfRanges >= 3,
+              let tagRange = Range(match.range(at: 1), in: searchText),
+              let numRange = Range(match.range(at: 2), in: searchText) else {
+            let tailNumbers = searchText.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            return (phase: 0, numbers: tailNumbers.isEmpty ? [0] : tailNumbers)
+        }
+        let tag = String(searchText[tagRange]).lowercased()
+        let rawNum = String(searchText[numRange])
+        let numbers = rawNum.split(separator: ".").compactMap { Int($0) }
         let phase: Int
         switch tag {
-        case "dev": phase = 0
+        case "dev", "nightly", "canary": phase = 0
         case "a", "alpha": phase = 1
         case "b", "beta": phase = 2
         case "c", "pre", "preview", "rc": phase = 3
-        default: phase = 4
+        default: phase = 0
         }
-        return (phase: phase, number: number)
+        return (phase: phase, numbers: numbers.isEmpty ? [0] : numbers)
     }
 }

@@ -35,6 +35,7 @@ struct MainWindowView: View {
                                     .accessibilityLabel(health.label)
                             }
                         }
+                        .accessibilityElement(children: .combine)
                         .tag(SidebarItem.tool(tool))
                     }
                 }

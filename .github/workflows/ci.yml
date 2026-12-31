@@ -19,6 +19,7 @@ jobs:
   validate:
     name: Validate manifests & scripts
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository (SHA-256 compatible)
         env:
@@ -41,6 +42,7 @@ jobs:
     name: Test, Build & Release (macOS)
     needs: validate
     runs-on: macos-26
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -83,8 +85,10 @@ jobs:
       - name: Read SHA256
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: sha
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          HASH=$(awk '{print $1}' "dist/Orbit-${{ steps.ver.outputs.version }}-arm64-macos.zip.sha256")
+          HASH=$(awk '{print $1}' "dist/Orbit-${VERSION}-arm64-macos.zip.sha256")
           echo "sha256=${HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
@@ -106,37 +110,29 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          SHA: ${{ steps.sha.outputs.sha256 }}
         run: |
-          VERSION="${{ steps.ver.outputs.version }}"
-          SHA="${{ steps.sha.outputs.sha256 }}"
           AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          cat > Casks/orbit.rb <<EOF
-          cask "orbit" do
-            version "${VERSION}"
-            sha256 "${SHA}"
-
-            url "https://github.com/nhm7/orbit/releases/download/v#{version}/Orbit-#{version}-arm64-macos.zip"
-            name "Orbit"
-            desc "Lightweight native macOS utilities for cloud sync, Keep Awake, delayed upgrades, and cache cleanup"
-            homepage "https://github.com/nhm7/orbit"
-
-            depends_on arch: :arm64
-            depends_on macos: :tahoe
-
-            app "Orbit.app"
-
-            zap trash: [
-              "~/Library/Application Support/Orbit",
-              "~/Library/Logs/Orbit",
-            ]
-          end
-          EOF
+          python3 - <<'PY'
+          import os, pathlib, re
+          path = pathlib.Path("Casks/orbit.rb")
+          text = path.read_text(encoding="utf-8")
+          version = os.environ["VERSION"]
+          sha = os.environ["SHA"]
+          text, n_ver = re.subn(r'(?m)^(\s*version\s+)"[^"]*"', rf'\1"{version}"', text, count=1)
+          text, n_sha = re.subn(r'(?m)^(\s*sha256\s+)"[^"]*"', rf'\1"{sha}"', text, count=1)
+          if n_ver != 1 or n_sha != 1:
+              raise SystemExit(f"Expected 1 version and 1 sha256 replacement, got {n_ver} and {n_sha}")
+          path.write_text(text, encoding="utf-8")
+          PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Casks/orbit.rb
           if ! git diff --cached --quiet; then
             git commit -m "chore: update Homebrew cask to v${VERSION} [skip ci]"
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch --depth 5 origin main
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch --unshallow origin main || \
+              git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch origin main
             git rebase origin/main
             git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main
           fi

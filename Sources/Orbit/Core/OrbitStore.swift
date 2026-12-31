@@ -12,7 +12,6 @@ final class OrbitStore: ObservableObject {
     let power = PowerManager()
     let upgrade = UpgradeService()
     let cleaner = CleanerService()
-    let logger = OrbitLogger.shared
 
     private var cancellables: Set<AnyCancellable> = []
     nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
@@ -31,7 +30,7 @@ final class OrbitStore: ObservableObject {
         cleaner.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
 
         cloudSync.onChangePageTokenUpdate = { [weak self] token in
-            guard let self else { return }
+            guard let self, self.config.cloudSync.lastChangePageToken != token else { return }
             self.config.cloudSync.lastChangePageToken = token
             ConfigStore.save(self.config)
         }
@@ -46,13 +45,19 @@ final class OrbitStore: ObservableObject {
         }
 
         power.onActiveUntilChanged = { [weak self] deadline in
-            guard let self else { return }
+            guard let self, self.config.power.activeUntil != deadline else { return }
             self.config.power.activeUntil = deadline
             ConfigStore.save(self.config)
         }
 
+        power.onConfigPersist = { [weak self] updated in
+            guard let self, self.config.power != updated else { return }
+            self.config.power = updated
+            ConfigStore.save(self.config)
+        }
+
         upgrade.onConfigPersist = { [weak self] updated in
-            guard let self else { return }
+            guard let self, self.config.upgrade != updated else { return }
             self.config.upgrade = updated
             ConfigStore.save(self.config)
         }
@@ -207,6 +212,7 @@ final class OrbitStore: ObservableObject {
         power.stop()
         upgrade.stop()
         cleaner.stop()
+        OrbitLogger.shared.flush()
     }
 }
 
