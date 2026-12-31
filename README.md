@@ -43,8 +43,10 @@ After a release tag (e.g., `v0.1.0`) is published by GitHub Actions:
 
 ```bash
 brew tap nhm7/orbit https://github.com/nhm7/orbit
-brew install --cask orbit
+brew install --cask nhm7/orbit/orbit
 ```
+
+> Always include `nhm7/orbit/orbit` — running `brew install --cask orbit` without the tap prefix may install an unrelated app from `homebrew/cask`.
 
 ### Direct Download (DMG Installer)
 
