@@ -50,14 +50,12 @@ CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./Scripts/build
 - **`.github/workflows/ci.yml`** runs on every push and pull request to `main`:
   - `validate` job (`ubuntu-latest`): executes `./Scripts/test_local.sh`
   - `build-and-test-macos` job (`macos-15`): executes `swift test` and `swift build -c release`
-- **`.github/workflows/release.yml`** runs on `v*` tags (or manual `workflow_dispatch`):
-  - Builds a universal `Orbit.app` zip & SHA256
-  - Creates a GitHub Release with generated release notes
-  - Updates `Casks/orbit.rb` with the new version and SHA256
+- **`.github/workflows/release.yml`** runs automatically on every push to `main` (ignoring `Casks/orbit.rb`) or manual `workflow_dispatch`:
+  - Auto-versions releases as `v0.1.<run_number>`
+  - Builds `Orbit.app` (`arm64`, macOS 26+), zips it, and computes SHA256
+  - Publishes a GitHub Release marked as latest with generated release notes
+  - Updates `Casks/orbit.rb` with the new version and SHA256 (`[skip ci]`)
 
-## Cutting a Release
+## Manual Release Override
 
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
+Trigger **Release** via GitHub Actions → `workflow_dispatch` with a custom version string (e.g. `1.0.0`).
