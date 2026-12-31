@@ -13,7 +13,7 @@ struct PowerView: View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .power,
-                explanation: "Stops your Mac from falling asleep while Orbit is open — handy for long downloads or keeping a Mac reachable all day."
+                explanation: "Stops your Mac from falling asleep while Orbit is running — handy for long downloads or keeping a Mac reachable all day."
             )
 
             OrbitCard {
@@ -25,11 +25,17 @@ struct PowerView: View {
                             Text(store.power.activeSummary)
                                 .font(.subheadline.weight(.medium))
                             if let until = store.power.activeUntil {
-                                Text("Turns off in \(until, style: .relative) (\(until.formatted(date: .abbreviated, time: .shortened))).")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                if until > Date() {
+                                    Text("Turns off \(until, style: .relative) (\(until.formatted(date: .abbreviated, time: .shortened))).")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text("Turning off shortly…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             } else if store.power.isAsserting {
-                                Text("Works as long as Orbit stays open.")
+                                Text("Works as long as Orbit is running.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -55,7 +61,6 @@ struct PowerView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .disabled(!store.isEnabled(.power))
 
                         Text(store.config.power.preset.description)
                             .font(.caption)
@@ -98,8 +103,6 @@ struct PowerView: View {
                             .fixedSize()
                         }
                     }
-                    .opacity(store.isEnabled(.power) ? 1 : 0.6)
-                    .disabled(!store.isEnabled(.power))
                 }
             }
 
@@ -111,13 +114,20 @@ struct PowerView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Button("Refresh") {
+                            Button {
                                 Task { await store.power.refreshSystemPowerSnapshot() }
+                            } label: {
+                                if store.power.isRefreshingSnapshot {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Text("Refresh")
+                                }
                             }
                             .controlSize(.small)
+                            .disabled(store.power.isRefreshingSnapshot)
                         }
 
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 10)], spacing: 10) {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                             metricBox("Mac sleeps", store.power.pmsetSnapshot.sleepMinutes)
                             metricBox("Screen sleeps", store.power.pmsetSnapshot.displaySleepMinutes)
                             metricBox("Wake over network", store.power.pmsetSnapshot.wakeOnNetwork)

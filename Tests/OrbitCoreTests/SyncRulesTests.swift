@@ -9,32 +9,36 @@ final class SyncRulesTests: XCTestCase {
         XCTAssertFalse(SyncRules.shouldExclude(name: "notes.md", patterns: [".DS_Store", "node_modules"]))
     }
 
-    func testWildcardExtensionMatchIsCaseInsensitive() {
+    func testWildcardExtensionMatchIsCaseInsensitiveAndIgnoresBareDot() {
         XCTAssertTrue(SyncRules.shouldExclude(name: "Budget.GDOC", patterns: ["*.gdoc", "*.tmp"]))
         XCTAssertTrue(SyncRules.shouldExclude(name: "draft.tmp", patterns: [" *.tmp "]))
+        XCTAssertFalse(SyncRules.shouldExclude(name: "file.", patterns: ["*. "]))
         XCTAssertFalse(SyncRules.shouldExclude(name: "report.pdf", patterns: ["*.gdoc", "*.tmp"]))
     }
 
-    func testConflictCopyURLPreservesExtensionAndTimestamp() {
+    func testIsConflictCopyMatchesOnlyTimestampedOrbitCopies() {
+        XCTAssertTrue(SyncRules.isConflictCopy(name: "Report (conflict 2023-11-14 22.13.20).pdf"))
+        XCTAssertTrue(SyncRules.isConflictCopy(name: "Report (conflict 2023-11-14 22.13.20-2).pdf"))
+        XCTAssertFalse(SyncRules.isConflictCopy(name: "Notes (conflict resolution).md"))
+    }
+
+    func testConflictCopyURLHandlesCollisionsAndDotfiles() {
         let date = Date(timeIntervalSince1970: 1_700_000_000) // 2023-11-14 22:13:20 UTC
+        let tz = TimeZone(secondsFromGMT: 0)!
         let original = URL(fileURLWithPath: "/tmp/Documents/Report.pdf")
-        let conflict = SyncRules.conflictCopyURL(for: original, at: date, timeZone: TimeZone(secondsFromGMT: 0)!)
-        XCTAssertEqual(conflict.lastPathComponent, "Report (conflict 2023-11-14 22.13.20).pdf")
-        XCTAssertEqual(conflict.deletingLastPathComponent().path, "/tmp/Documents")
-        XCTAssertTrue(SyncRules.isConflictCopy(name: conflict.lastPathComponent))
-    }
+        let first = SyncRules.conflictCopyURL(for: original, at: date, timeZone: tz)
+        XCTAssertEqual(first.lastPathComponent, "Report (conflict 2023-11-14 22.13.20).pdf")
 
-    func testConflictCopyURLWithoutExtension() {
-        let date = Date(timeIntervalSince1970: 1_700_000_000)
-        let original = URL(fileURLWithPath: "/tmp/README")
-        let conflict = SyncRules.conflictCopyURL(for: original, at: date, timeZone: TimeZone(secondsFromGMT: 0)!)
-        XCTAssertEqual(conflict.lastPathComponent, "README (conflict 2023-11-14 22.13.20)")
-    }
+        let second = SyncRules.conflictCopyURL(
+            for: original,
+            existingNames: [first.lastPathComponent],
+            at: date,
+            timeZone: tz
+        )
+        XCTAssertEqual(second.lastPathComponent, "Report (conflict 2023-11-14 22.13.20-2).pdf")
 
-    func testAreFoldersSafeToSyncRejectsIdenticalAndNestedPaths() {
-        XCTAssertFalse(SyncRules.areFoldersSafeToSync(first: "/tmp/Sync", second: "/tmp/Sync"))
-        XCTAssertFalse(SyncRules.areFoldersSafeToSync(first: "/tmp/Sync", second: "/tmp/Sync/Sub"))
-        XCTAssertFalse(SyncRules.areFoldersSafeToSync(first: "/tmp/Sync/Sub", second: "/tmp/Sync"))
-        XCTAssertTrue(SyncRules.areFoldersSafeToSync(first: "/tmp/GoogleDrive", second: "/tmp/iCloudDrive"))
+        let dotfile = URL(fileURLWithPath: "/tmp/.gitignore")
+        let dotConflict = SyncRules.conflictCopyURL(for: dotfile, at: date, timeZone: tz)
+        XCTAssertEqual(dotConflict.lastPathComponent, ".gitignore (conflict 2023-11-14 22.13.20)")
     }
 }

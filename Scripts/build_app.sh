@@ -31,7 +31,9 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources" "${IC
 
 cp "${BINARY_PATH}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 cp Resources/Info.plist "${APP_BUNDLE}/Contents/Info.plist"
+BUILD_NUMBER="${BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-1}}"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_BUNDLE}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "${APP_BUNDLE}/Contents/Info.plist"
 
 # Build .icns from macOS iconset PNGs
 for png in "${SRC_ICON_DIR}"/icon_*.png; do
@@ -41,8 +43,10 @@ iconutil --convert icns "${ICONSET_DIR}" --output "${APP_BUNDLE}/Contents/Resour
 
 # Sign (Developer ID if supplied, otherwise ad-hoc)
 SIGN_ID="${CODESIGN_IDENTITY:--}"
-codesign --force --deep --options runtime --sign "${SIGN_ID}" "${APP_BUNDLE}" 2>/dev/null \
-  || codesign --force --deep --sign "${SIGN_ID}" "${APP_BUNDLE}"
+if ! codesign --force --deep --options runtime --sign "${SIGN_ID}" "${APP_BUNDLE}"; then
+  echo "Note: hardened runtime signing failed; falling back to standard signing." >&2
+  codesign --force --deep --sign "${SIGN_ID}" "${APP_BUNDLE}"
+fi
 codesign --verify --deep --strict "${APP_BUNDLE}"
 
 # 1. ZIP archive (used by Homebrew Cask)

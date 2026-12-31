@@ -26,13 +26,13 @@ Orbit is a collection of small, focused macOS utilities that quietly **orbit** a
 | Tool | Description | Default Placement |
 | :--- | :--- | :---: |
 | **Cloud Sync** | Syncs **directly via the Google Drive API v3** (OAuth 2.0 + PKCE in macOS Keychain — no Google Drive Desktop app required) with a local iCloud Drive folder using `FSEvents` and Google's lightweight Changes API. | Menu Bar + Window |
-| **Keep Awake** | Stops your Mac or screen from sleeping while Orbit is open (`Mac Only`, `Mac & Screen`, `Custom`, optional timer), plus optional 24×7 plugged-in system power settings. | Menu Bar + Window |
+| **Keep Awake** | Stops your Mac or screen from sleeping while Orbit is running (`Mac Only`, `Mac & Screen`, `Custom`, optional timer), plus optional 24×7 plugged-in system power settings. | Menu Bar + Window |
 | **Upgrades** | Checks only installed tools (Homebrew, Claude Code CLI, global npm, `uv`) plus macOS updates, waiting before installing new releases to skip early buggy versions. | Window only (pinnable) |
 | **Cleaner** | Frees space from old, unused temporary caches (only shows tools found on this Mac). Moves files to Trash by default and skips running apps. | Window only (pinnable) |
 
 ### Simple by Design
-- **One clean page per tool** — no confusing Basic/Advanced mode switch; everyday options are front and center, and rare tweaks sit quietly in a collapsed **More options** row.
-- **Customizable Menu Bar popover** — pin only the tools you want quick access to; hiding a tool keeps it working.
+- **One clean page per tool** — everyday options are front and center, and rare tweaks sit quietly in a collapsed **More options** row.
+- **Customizable Orbit Menu Bar** — pin only the tools you want quick access to; hiding a tool keeps it working.
 - **Only shows installed tools** — never clutters Upgrades or Cleaner with tools you don't use.
 
 ## Installation
@@ -72,7 +72,7 @@ Outputs `dist/Orbit-<version>-arm64-macos.zip` and `dist/Orbit-<version>-arm64.d
 ./Scripts/test_local.sh
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs a single sequential pipeline (`validate` → `macos` test, build, release, and Homebrew Cask update) with `cancel-in-progress: true` so older runs cancel automatically.
+GitHub Actions (`.github/workflows/ci.yml`) runs a sequential pipeline (`validate` → `macos` test, build, release, and Homebrew Cask update). Outdated PR runs cancel automatically, while `main` release runs run to completion.
 
 ## Documentation
 

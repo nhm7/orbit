@@ -1,12 +1,17 @@
 import SwiftUI
+import OrbitCore
 
 struct UpgradeView: View {
     @EnvironmentObject private var store: OrbitStore
     @State private var showUpgradeConfirm = false
     @State private var showMoreOptions = false
 
+    private var toolItems: [UpgradeItem] {
+        store.upgrade.items.filter { $0.source != .macOS }
+    }
+
     private var eligibleItems: [UpgradeItem] {
-        store.upgrade.items.filter {
+        toolItems.filter {
             if case .eligible = $0.status { return true }
             return false
         }
@@ -16,8 +21,16 @@ struct UpgradeView: View {
         UpgradeSource.allCases.filter { store.upgrade.installedSources.contains($0) }
     }
 
+    private var hasAnyEnabledSource: Bool {
+        availableSources.contains { sourceBinding($0).wrappedValue }
+    }
+
     private var hasCaskUpdates: Bool {
         eligibleItems.contains { $0.source == .homebrewCask }
+    }
+
+    private var isBusy: Bool {
+        store.isBusy(for: .upgrade)
     }
 
     var body: some View {
@@ -62,7 +75,7 @@ struct UpgradeView: View {
                             Text("macOS Update Available")
                                 .font(.headline)
                             Text(store.upgrade.macOSUpdateDaysSeen > 0
-                                 ? "\(macLabel) · waiting \(store.upgrade.macOSUpdateDaysSeen) days"
+                                 ? "\(macLabel) · waiting \(store.upgrade.macOSUpdateDaysSeen) day\(store.upgrade.macOSUpdateDaysSeen == 1 ? "" : "s")"
                                  : macLabel)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -72,9 +85,9 @@ struct UpgradeView: View {
                             Task { await store.upgrade.initiateMacOSUpdateDownload() }
                         }
                         .controlSize(.small)
-                        .disabled(store.upgrade.health.isBusy)
+                        .disabled(isBusy)
 
-                        Button("Open Settings") {
+                        Button("Open System Settings") {
                             store.upgrade.openMacOSSoftwareUpdateSettings()
                         }
                         .controlSize(.small)
@@ -96,7 +109,7 @@ struct UpgradeView: View {
                         }
                     }
 
-                    if store.upgrade.items.isEmpty {
+                    if toolItems.isEmpty {
                         Text(store.upgrade.lastCheckedAt == nil
                              ? "Haven't checked yet. Click Check Now to see available updates."
                              : "Everything is up to date.")
@@ -104,7 +117,7 @@ struct UpgradeView: View {
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 8)
                     } else {
-                        ForEach(store.upgrade.items) { item in
+                        ForEach(toolItems) { item in
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(alignment: .center) {
                                     VStack(alignment: .leading, spacing: 2) {
@@ -128,7 +141,7 @@ struct UpgradeView: View {
                             }
                             .padding(.vertical, 4)
 
-                            if item.id != store.upgrade.items.last?.id {
+                            if item.id != toolItems.last?.id {
                                 Divider()
                             }
                         }
@@ -182,7 +195,7 @@ struct UpgradeView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Wait before installing new updates")
                                     .font(.subheadline.weight(.medium))
-                                Text("Skips brand-new releases until they've been out for a while")
+                                Text("Skips brand-new releases until they've aged. For Homebrew, the wait starts when Orbit first sees each update.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -229,7 +242,7 @@ struct UpgradeView: View {
 
                         Divider()
 
-                        Toggle("Only check when plugged into power", isOn: binding(\.onlyOnACPower))
+                        Toggle("Only check and install when plugged into power", isOn: binding(\.onlyOnACPower))
                         Toggle("Download waiting macOS updates automatically after reminder", isOn: binding(\.autoInitiateMacOSUpdate))
                     }
                     .padding(.top, 12)
@@ -262,13 +275,13 @@ struct UpgradeView: View {
 
     private var summaryBlock: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(store.config.upgrade.cooldownHours == 0
-                 ? "Installs updates right away"
-                 : "Waits \(store.config.upgrade.cooldownHours) hours before installing new updates")
+            Text(UpgradePolicy.formatWaitDuration(hours: store.config.upgrade.cooldownHours))
                 .font(.headline)
-            Text(store.config.upgrade.autoUpgradeEnabled
-                 ? "Ready updates install automatically."
-                 : "Orbit checks and waits for you to approve.")
+            Text(!hasAnyEnabledSource
+                 ? "Select at least one tool below to check for updates."
+                 : (store.config.upgrade.autoUpgradeEnabled
+                    ? "Ready updates install automatically."
+                    : "Orbit checks and waits for you to approve."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -279,9 +292,16 @@ struct UpgradeView: View {
             Button {
                 Task { await store.upgrade.checkForUpdates(config: store.config.upgrade) }
             } label: {
-                Label("Check Now", systemImage: "arrow.clockwise")
+                if isBusy {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Checking…")
+                    }
+                } else {
+                    Label("Check Now", systemImage: "arrow.clockwise")
+                }
             }
-            .disabled(store.upgrade.health.isBusy)
+            .disabled(isBusy || !hasAnyEnabledSource)
 
             Button {
                 showUpgradeConfirm = true
@@ -290,7 +310,7 @@ struct UpgradeView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(OrbitTheme.upgradeIndigo)
-            .disabled(eligibleItems.isEmpty || store.upgrade.health.isBusy)
+            .disabled(eligibleItems.isEmpty || isBusy)
         }
     }
 

@@ -9,13 +9,14 @@ Package.swift
 ├── Sources/
 │   ├── OrbitCore/                  # Pure Foundation library (zero UI dependencies)
 │   │   ├── CleanerPolicy.swift     # Retention cutoff rules
+│   │   ├── DriveHelpers.swift      # Query escaping, safe paths, OAuth form encoding, MIME & RFC3339 helpers
 │   │   ├── PmsetParser.swift       # macOS `pmset -g` parser
 │   │   ├── SyncRules.swift         # Exclusion globs & conflict-copy naming
-│   │   └── UpgradePolicy.swift     # Security cooldown & safe-version selection
-│   └── Orbit/                      # Native macOS SwiftUI + AppKit app
+│   │   └── UpgradePolicy.swift     # Security cooldown, prerelease filtering & CLI output parsers
+│   └── Orbit/                      # Native macOS SwiftUI + AppKit app (#if os(macOS))
 │       ├── OrbitApp.swift          # Window + MenuBarExtra entry point
-│       ├── Core/                   # Store, logger, config persistence, scheduler, ProcessRunner
-│       ├── Tools/                  # CloudSync, Power, Upgrade, Cleaner services
+│       ├── Core/                   # OrbitStore, KeychainStore, OrbitMenuBarIcon, OrbitTheme, logger, config, scheduler, ProcessRunner
+│       ├── Tools/                  # CloudSync (Drive API v3 + OAuth PKCE), Power, Upgrade, Cleaner services
 │       ├── UI/                     # Reusable HIG components & SwiftUI views
 │       └── Resources/              # Assets.xcassets (AppIcon)
 └── Tests/
@@ -28,7 +29,9 @@ Package.swift
 flowchart LR
     UI["SwiftUI Window & MenuBarExtra"] --> Store["OrbitStore (@MainActor)"]
     Store --> Config["ConfigStore (config.json)"]
-    Store --> Sync["CloudSyncService (FSEvents)"]
+    Store --> Sync["CloudSyncService (FSEvents + Drive API v3)"]
+    Sync --> Auth["GoogleDriveAuth (OAuth PKCE)"]
+    Auth --> Keychain["KeychainStore"]
     Store --> Power["PowerManager (IOKit)"]
     Store --> Upgrade["UpgradeService"]
     Store --> Cleaner["CleanerService"]
@@ -44,20 +47,22 @@ flowchart LR
 ## Energy Efficiency Strategy
 
 - **No Electron or WebViews** — native SwiftUI/AppKit keeps memory footprint minimal.
-- **No busy polling** — Cloud Sync listens via macOS `FSEvents` with debounce coalescing, plus an optional low-frequency safety sweep.
+- **No busy polling** — Cloud Sync listens locally via macOS `FSEvents` with debounce coalescing and checks Google Drive via the lightweight Changes API (`startPageToken` + `/drive/v3/changes`).
 - **Coalesced wakeups** — `NSBackgroundActivityScheduler` sets a 25% tolerance window and `.background` QoS so macOS schedules work alongside other system maintenance.
-- **Native IOKit assertions** — Keep Awake uses `IOPMAssertionCreateWithName` directly instead of spawning child `caffeinate` processes, and releases assertions cleanly on quit.
+- **Native IOKit assertions** — Keep Awake uses `IOPMAssertionCreateWithName` directly instead of spawning child `caffeinate` processes, persists timer deadlines across relaunches, and releases assertions cleanly on quit.
 - **AC Power Awareness** — Heavy scheduled tasks (upgrades and cache cleanup) can automatically skip when a MacBook is on battery power while running continuously on desktop Macs (Mac mini, Studio, iMac).
 
 ## Apple HIG Design Tokens
 
-Color restraint keeps the interface calm in both Light and Dark Mode:
+Color restraint keeps the interface calm in both Light and Dark Mode (`Sources/Orbit/Core/OrbitTheme.swift`):
 
 | Token | Role |
 | :--- | :--- |
-| `orbitAccent` (Blue) | Primary brand & info status |
+| `orbitAccent` (`Color.accentColor`) | Primary system accent & info status |
 | `syncBlue` | Cloud Sync accents & actions |
-| `powerAmber` | Keep Awake mode & cooldown badges |
+| `powerOrange` | Keep Awake accents & system power actions |
 | `upgradeIndigo` | Package & macOS updates |
-| `cleanerMint` | Active/healthy state & cleanup actions |
+| `cleanerTeal` | Cleanup actions & selection highlights |
+| `statusGreen` | Active / healthy state |
+| `statusAmber` (`Color.yellow`) | Warnings, test mode, and cooldown badges |
 | `alertCoral` | Errors and destructive actions |

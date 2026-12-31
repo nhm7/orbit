@@ -4,12 +4,13 @@ import AppKit
 struct MenuBarView: View {
     @EnvironmentObject private var store: OrbitStore
     @Environment(\.openWindow) private var openWindow
+    @State private var showQuitConfirm = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 HStack(spacing: 7) {
-                    Image(nsImage: OrbitMenuBarIcon.image(active: store.hasAnyActiveTool))
+                    Image(nsImage: OrbitMenuBarIcon.image(active: store.hasAnyActiveTool, needsAttention: store.needsAttention))
                         .frame(width: 16, height: 16)
                     Text("Orbit")
                         .font(.headline)
@@ -27,7 +28,7 @@ struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("No tools selected for quick access")
                         .font(.subheadline.weight(.medium))
-                    Text("Pick the tools you want right here inside Orbit's menu bar popover.")
+                    Text("Pick the tools you want right here in Orbit Menu Bar.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button("Choose Tools…") {
@@ -75,19 +76,35 @@ struct MenuBarView: View {
                     .frame(height: 14)
 
                 Button {
-                    NSApp.terminate(nil)
+                    if store.hasAnyBusyTool {
+                        showQuitConfirm = true
+                    } else {
+                        NSApp.terminate(nil)
+                    }
                 } label: {
                     Text("Quit Orbit")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Stops Keep Awake, Cloud Sync, and scheduled checks")
+                .help("Stops Keep Awake, Cloud Sync, Upgrades, and Cleaner")
             }
             .padding(.horizontal, 4)
         }
         .padding(14)
         .frame(width: 332)
+        .confirmationDialog(
+            "Quit Orbit while a tool is running?",
+            isPresented: $showQuitConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Quit Anyway", role: .destructive) {
+                NSApp.terminate(nil)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Quitting now will interrupt the sync, update check, or cleanup currently in progress.")
+        }
     }
 
     private func openMainWindow(tab: SidebarItem? = nil) {
@@ -116,7 +133,7 @@ private struct MenuBarToolRow: View {
                             .foregroundStyle(.primary)
                         Text(statusDetail)
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(statusColor)
                             .lineLimit(2)
                     }
                 }
@@ -145,34 +162,61 @@ private struct MenuBarToolRow: View {
         )
     }
 
+    private var statusColor: Color {
+        switch store.serviceHealth(for: tool) {
+        case .warning: return OrbitTheme.statusAmber
+        case .error: return OrbitTheme.alertCoral
+        default: return .secondary
+        }
+    }
+
     private var statusDetail: String {
-        guard store.isEnabled(tool) else { return "Off" }
+        let rawHealth = store.serviceHealth(for: tool)
+        if !store.isEnabled(tool) {
+            switch rawHealth {
+            case .working(let msg), .warning(let msg), .error(let msg):
+                return msg
+            default:
+                break
+            }
+        }
+
         switch tool {
         case .cloudSync:
-            return store.cloudSync.lastSummary?.compactDescription ?? store.cloudSync.health.label
+            if rawHealth.isBusy { return rawHealth.label }
+            if let summary = store.cloudSync.lastSummary {
+                return summary.compactDescription
+            }
+            return store.isEnabled(tool) ? rawHealth.label : "Off"
         case .power:
-            return store.power.health.label
+            return store.isEnabled(tool) ? rawHealth.label : "Off"
         case .upgrade:
+            if rawHealth.isBusy { return rawHealth.label }
             let count = store.upgrade.items.filter { if case .eligible = $0.status { return true }; return false }.count
-            return count > 0 ? "\(count) ready to update" : store.upgrade.health.label
+            if count > 0 { return "\(count) ready to update" }
+            return store.isEnabled(tool) ? rawHealth.label : "Off"
         case .cleaner:
-            let bytes = store.cleaner.totalReclaimableBytes
+            if rawHealth.isBusy { return rawHealth.label }
+            let bytes = store.cleaner.reports
+                .filter { store.config.cleaner.isTargetEnabled($0.id) }
+                .reduce(Int64(0)) { $0 + $1.eligibleBytes }
             if store.cleaner.lastActionWasClean && bytes == 0 && store.cleaner.lastCleanedBytes > 0 {
                 return "Cleaned \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
             }
-            return bytes > 0
-                ? ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) + " ready"
-                : store.cleaner.health.label
+            if bytes > 0 {
+                return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) + " ready"
+            }
+            return store.isEnabled(tool) ? rawHealth.label : "Off"
         }
     }
 
     @ViewBuilder
     private var quickActionButton: some View {
-        let busy = store.health(for: tool).isBusy
+        let busy = store.isBusy(for: tool)
         switch tool {
         case .cloudSync:
             Button {
-                Task { await store.cloudSync.syncNow() }
+                Task { await store.cloudSync.syncNow(overrideConfig: store.config.cloudSync) }
             } label: {
                 if busy {
                     ProgressView().controlSize(.mini)
@@ -181,12 +225,12 @@ private struct MenuBarToolRow: View {
                 }
             }
             .buttonStyle(.borderless)
-            .disabled(busy)
+            .disabled(busy || !store.cloudSync.auth.isSignedIn || store.config.cloudSync.iCloudDrivePath.isEmpty)
             .help("Sync Now")
             .accessibilityLabel("Sync Cloud folders now")
         case .upgrade:
             Button {
-                Task { await store.upgrade.checkForUpdates() }
+                Task { await store.upgrade.checkForUpdates(config: store.config.upgrade) }
             } label: {
                 if busy {
                     ProgressView().controlSize(.mini)
@@ -200,7 +244,7 @@ private struct MenuBarToolRow: View {
             .accessibilityLabel("Check for updates")
         case .cleaner:
             Button {
-                Task { await store.cleaner.scan() }
+                Task { await store.cleaner.scan(config: store.config.cleaner) }
             } label: {
                 if busy {
                     ProgressView().controlSize(.mini)
