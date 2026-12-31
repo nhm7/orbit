@@ -8,7 +8,7 @@ cask "orbit" do
   homepage "https://github.com/nhm7/orbit"
 
   depends_on arch: :arm64
-  depends_on macos: ">= :tahoe"
+  depends_on macos: :tahoe
 
   app "Orbit.app"
 
