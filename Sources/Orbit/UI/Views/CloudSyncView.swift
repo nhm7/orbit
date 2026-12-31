@@ -191,7 +191,7 @@ struct CloudSyncView: View {
                                 .foregroundStyle(iCloudExists ? .primary : OrbitTheme.statusAmber)
                                 .help(store.config.cloudSync.iCloudDrivePath)
                             Text(iCloudExists
-                                 ? (store.isEnabled(.cloudSync) ? "Watched for changes while automatic sync is on." : "Automatic sync is off.")
+                                 ? (store.cloudSync.isWatching ? "Watching for changes." : "Not watching for changes.")
                                  : "Choose a folder, or use all of iCloud Drive.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -296,9 +296,9 @@ struct CloudSyncView: View {
                                 }
                             }
                         } else {
-                            Text(store.isEnabled(.cloudSync)
-                                 ? "Checks Google Drive quietly and watches iCloud Drive automatically."
-                                 : "Turn on Cloud Sync above to run automatically, or click Sync Now.")
+                            Text(store.cloudSync.isWatching
+                                 ? "Checks Google Drive and watches iCloud Drive for changes."
+                                 : "Turn on automatic sync to watch for changes, or click Sync Now.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

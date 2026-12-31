@@ -12,6 +12,7 @@ struct UpgradeView: View {
 
     private var eligibleItems: [UpgradeItem] {
         toolItems.filter {
+            guard store.config.upgrade.enabledSourceIDs.contains($0.source.rawValue) else { return false }
             if case .eligible = $0.status { return true }
             return false
         }

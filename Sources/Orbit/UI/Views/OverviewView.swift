@@ -71,6 +71,17 @@ private struct OverviewToolCard: View {
             }
             return tool.subtitle
         case .cleaner:
+            if store.cleaner.lastRunWasCancelled {
+                return store.cleaner.lastActionWasClean ? "Cleanup cancelled; some files may have been removed." : "Scan cancelled."
+            }
+            if store.cleaner.lastActionWasClean {
+                return store.cleaner.lastCleanedBytes > 0
+                    ? "Cleaned \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
+                    : "Scan again to check for old files."
+            }
+            let selected = Set(store.cleaner.availableTargets.filter { store.config.cleaner.isTargetEnabled($0) })
+            guard store.cleaner.lastScannedMinDays == store.config.cleaner.minUnusedDays,
+                  store.cleaner.lastScannedTargets == selected else { return "Scan to check for old files." }
             let bytes = store.cleaner.reports
                 .filter { store.config.cleaner.isTargetEnabled($0.id) }
                 .reduce(Int64(0)) { $0 + $1.eligibleBytes }

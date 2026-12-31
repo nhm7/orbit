@@ -175,7 +175,7 @@ struct SettingsView: View {
                     )) {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Notifications")
-                            Text("Alerts you about waiting macOS updates or sync errors.")
+                            Text("Alerts you about macOS updates.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

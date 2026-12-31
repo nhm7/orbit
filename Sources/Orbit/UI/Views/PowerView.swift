@@ -206,7 +206,7 @@ struct PowerView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("When plugged in, your Mac will:\n• Never go to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut")
+            Text("When plugged in, your Mac will:\n• Never put the Mac or disks to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut")
         }
         .confirmationDialog(
             "Set Suggested Power Defaults?",
@@ -218,7 +218,7 @@ struct PowerView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This sets sleep to 10 minutes and turns off wake over network and automatic restart when plugged in. It does not restore your previous settings.")
+            Text("When plugged in, the Mac, disks and screen will sleep after 10 minutes. Wake over network and automatic restart will be turned off. This does not restore your previous settings.")
         }
     }
 

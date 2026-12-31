@@ -74,6 +74,17 @@ final class UpgradePolicyTests: XCTestCase {
         XCTAssertNil(chosen)
     }
 
+    func testSafeVersionDoesNotExceedRegistryLatest() {
+        let releases = ["1.5.0", "2.0.0"].map { (version: $0, publishedAt: baseDate.addingTimeInterval(-172_800)) }
+        XCTAssertEqual(UpgradePolicy.selectSafeVersion(datedVersions: releases, currentVersion: "1.0.0", cooldownHours: 24, latestVersion: "1.5.0", now: baseDate), "1.5.0")
+    }
+
+    func testInstallRespectsCurrentSourceSelection() {
+        XCTAssertFalse(UpgradePolicy.shouldInstall(sourceID: "npmGlobal", enabledSourceIDs: [], automatic: false, targetVersion: "1.2.3"))
+        XCTAssertTrue(UpgradePolicy.shouldInstall(sourceID: "npmGlobal", enabledSourceIDs: ["npmGlobal"], automatic: true, targetVersion: "1.2.3"))
+        XCTAssertFalse(UpgradePolicy.shouldInstall(sourceID: "homebrew", enabledSourceIDs: ["homebrew"], automatic: true, targetVersion: "1.2.3"))
+    }
+
     func testPrereleaseVsFinalAndBuildMetadata() {
         XCTAssertTrue(UpgradePolicy.isPrerelease("1.2.3a1"))
         XCTAssertTrue(UpgradePolicy.isPrerelease("2.0.0-rc.1"))

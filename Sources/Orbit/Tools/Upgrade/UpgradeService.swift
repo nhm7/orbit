@@ -93,6 +93,17 @@ struct UpgradeConfig: Codable, Equatable {
     var lastNotifiedMacOSUpdateAt: Date?
     var firstSeenHomebrewVersions: [String: Date]
 
+    var enabledSourceIDs: Set<String> {
+        var ids = Set<String>()
+        if manageHomebrew { ids.insert(UpgradeSource.homebrew.rawValue) }
+        if manageHomebrewCasks { ids.insert(UpgradeSource.homebrewCask.rawValue) }
+        if manageClaudeCode { ids.insert(UpgradeSource.claudeCode.rawValue) }
+        if manageNpmGlobal { ids.insert(UpgradeSource.npmGlobal.rawValue) }
+        if manageUvTools { ids.insert(UpgradeSource.uvTools.rawValue) }
+        if checkMacOSUpdates { ids.insert(UpgradeSource.macOS.rawValue) }
+        return ids
+    }
+
     static var `default`: UpgradeConfig {
         UpgradeConfig()
     }
@@ -240,9 +251,9 @@ final class UpgradeService: ObservableObject {
     }
 
     func checkForUpdates(config: UpgradeConfig? = nil) async {
+        guard !isRunning else { return }
         var cfg = config ?? activeConfig
         activeConfig = cfg
-        guard !isRunning else { return }
         isRunning = true
         statusMessage = nil
         health = .working("Checking…")
@@ -262,20 +273,19 @@ final class UpgradeService: ObservableObject {
             discovered.append(contentsOf: brewItems)
             if updatedFirstSeen != cfg.firstSeenHomebrewVersions {
                 cfg.firstSeenHomebrewVersions = updatedFirstSeen
-                activeConfig = cfg
-                onConfigPersist?(cfg)
+                activeConfig.firstSeenHomebrewVersions = updatedFirstSeen
+                onConfigPersist?(activeConfig)
             }
             if let warning { checkWarnings.append(warning) }
         }
 
         if cfg.manageClaudeCode && installedSources.contains(.claudeCode) {
-            if let claude = await checkNpmPackage(
-                name: "@anthropic-ai/claude-code",
-                source: .claudeCode,
+            let result = await checkNpmPackage(
+                name: "@anthropic-ai/claude-code", source: .claudeCode,
                 cooldownHours: cfg.cooldownHours
-            ) {
-                discovered.append(claude)
-            }
+            )
+            if let item = result.item { discovered.append(item) }
+            if result.failed { checkWarnings.append("Couldn't check Claude Code updates.") }
         }
 
         if cfg.manageNpmGlobal && installedSources.contains(.npmGlobal) {
@@ -294,8 +304,11 @@ final class UpgradeService: ObservableObject {
             let (updatedCfg, wantsDownload, warning) = await checkMacOS(config: cfg)
             if updatedCfg != cfg {
                 cfg = updatedCfg
-                activeConfig = cfg
-                onConfigPersist?(cfg)
+                activeConfig.firstSeenMacOSUpdate = updatedCfg.firstSeenMacOSUpdate
+                activeConfig.firstSeenMacOSUpdateLabel = updatedCfg.firstSeenMacOSUpdateLabel
+                activeConfig.lastNotifiedMacOSUpdateLabel = updatedCfg.lastNotifiedMacOSUpdateLabel
+                activeConfig.lastNotifiedMacOSUpdateAt = updatedCfg.lastNotifiedMacOSUpdateAt
+                onConfigPersist?(activeConfig)
             }
             shouldAutoDownloadMacOS = wantsDownload
             if let warning { checkWarnings.append(warning) }
@@ -339,9 +352,9 @@ final class UpgradeService: ObservableObject {
         for idx in items.indices {
             let item = items[idx]
             guard case .eligible = item.status else { continue }
-            if automatic && !UpgradePolicy.canInstallAutomatically(sourceID: item.source.rawValue, targetVersion: item.targetVersion) {
-                continue
-            }
+            if automatic && (!isEnabled || !activeConfig.autoUpgradeEnabled) { break }
+            guard UpgradePolicy.shouldInstall(sourceID: item.source.rawValue, enabledSourceIDs: activeConfig.enabledSourceIDs,
+                                              automatic: automatic, targetVersion: item.targetVersion) else { continue }
 
             let result: CommandResult
             switch item.source {
@@ -515,7 +528,7 @@ final class UpgradeService: ObservableObject {
         guard let data = res.stdout.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               json["error"] == nil else {
-            return ([], res.stderr.isEmpty ? nil : "Couldn't check npm updates.")
+            return ([], "Couldn't check npm updates.")
         }
 
         var pairs: [(String, String)] = []
@@ -525,17 +538,20 @@ final class UpgradeService: ObservableObject {
         }
 
         var results: [UpgradeItem] = []
-        await withTaskGroup(of: UpgradeItem?.self) { group in
+        var failed = false
+        await withTaskGroup(of: (item: UpgradeItem?, failed: Bool).self) { group in
             for (pkg, current) in pairs {
                 group.addTask { [weak self] in
-                    await self?.checkNpmPackage(name: pkg, source: .npmGlobal, knownCurrent: current, cooldownHours: cooldownHours)
+                    guard let self else { return (nil, true) }
+                    return await self.checkNpmPackage(name: pkg, source: .npmGlobal, knownCurrent: current, cooldownHours: cooldownHours)
                 }
             }
-            for await item in group {
-                if let item { results.append(item) }
+            for await result in group {
+                if let item = result.item { results.append(item) }
+                failed = failed || result.failed
             }
         }
-        return (results.sorted { $0.name < $1.name }, nil)
+        return (results.sorted { $0.name < $1.name }, failed ? "Couldn't check some npm package versions." : nil)
     }
 
     private func checkNpmPackage(
@@ -543,8 +559,8 @@ final class UpgradeService: ObservableObject {
         source: UpgradeSource,
         knownCurrent: String? = nil,
         cooldownHours: Int
-    ) async -> UpgradeItem? {
-        guard ProcessRunner.resolveExecutable("npm") != nil else { return nil }
+    ) async -> (item: UpgradeItem?, failed: Bool) {
+        guard ProcessRunner.resolveExecutable("npm") != nil else { return (nil, true) }
 
         let current: String
         if let knownCurrent {
@@ -555,43 +571,36 @@ final class UpgradeService: ObservableObject {
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let deps = json["dependencies"] as? [String: [String: Any]],
                   let ver = deps[name]?["version"] as? String else {
-                return nil
+                return (nil, true)
             }
             current = ver
         }
 
         let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
-        guard let url = URL(string: "https://registry.npmjs.org/\(encoded)") else { return nil }
+        guard let url = URL(string: "https://registry.npmjs.org/\(encoded)") else { return (nil, true) }
         do {
             let (data, response) = try await Self.httpSession.data(from: url)
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let distTags = json["dist-tags"] as? [String: String],
                   let latest = distTags["latest"],
-                  UpgradePolicy.compareVersions(latest, current) > 0,
                   let times = json["time"] as? [String: String] else {
-                return nil
+                return (nil, true)
             }
-
+            guard UpgradePolicy.compareVersions(latest, current) > 0 else { return (nil, false) }
             let datedVersions: [(version: String, publishedAt: Date)] = times.compactMap { version, dateStr in
                 guard version != "created", version != "modified",
-                      let date = DriveHelpers.parseRFC3339(dateStr) else {
-                    return nil
-                }
+                      let date = DriveHelpers.parseRFC3339(dateStr) else { return nil }
                 return (version: version, publishedAt: date)
             }
-
-            return buildCooldownItem(
-                id: "\(source.rawValue):\(name)",
-                source: source,
-                name: name,
-                currentVersion: current,
-                latestVersion: latest,
-                datedVersions: datedVersions,
+            let item = buildCooldownItem(
+                id: "\(source.rawValue):\(name)", source: source, name: name,
+                currentVersion: current, latestVersion: latest, datedVersions: datedVersions,
                 cooldownHours: cooldownHours
             )
+            return (item, false)
         } catch {
-            return nil
+            return (nil, true)
         }
     }
 
@@ -606,8 +615,8 @@ final class UpgradeService: ObservableObject {
 
         let tools = res.stdout.split(separator: "\n").compactMap { UpgradePolicy.parseUvToolLine(String($0)) }
         var results: [UpgradeItem] = []
-
-        await withTaskGroup(of: UpgradeItem?.self) { group in
+        var failed = false
+        await withTaskGroup(of: (item: UpgradeItem?, failed: Bool).self) { group in
             for tool in tools {
                 group.addTask {
                     guard let encoded = tool.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
@@ -617,11 +626,10 @@ final class UpgradeService: ObservableObject {
                           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                           let info = json["info"] as? [String: Any],
                           let latest = info["version"] as? String,
-                          UpgradePolicy.compareVersions(latest, tool.version) > 0,
                           let releases = json["releases"] as? [String: [[String: Any]]] else {
-                        return nil
+                        return (nil, true)
                     }
-
+                    guard UpgradePolicy.compareVersions(latest, tool.version) > 0 else { return (nil, false) }
                     let datedReleases: [(version: String, publishedAt: Date)] = releases.compactMap { ver, files in
                         let validFiles = files.filter { ($0["yanked"] as? Bool) != true }
                         let earliestDate = validFiles
@@ -631,23 +639,20 @@ final class UpgradeService: ObservableObject {
                         guard let earliestDate else { return nil }
                         return (version: ver, publishedAt: earliestDate)
                     }
-
-                    return Self.buildCooldownItemStatic(
-                        id: "uv:\(tool.name)",
-                        source: .uvTools,
-                        name: tool.name,
-                        currentVersion: tool.version,
-                        latestVersion: latest,
-                        datedVersions: datedReleases,
-                        cooldownHours: cooldownHours
+                    let item = Self.buildCooldownItemStatic(
+                        id: "uv:\(tool.name)", source: .uvTools, name: tool.name,
+                        currentVersion: tool.version, latestVersion: latest,
+                        datedVersions: datedReleases, cooldownHours: cooldownHours
                     )
+                    return (item, false)
                 }
             }
-            for await item in group {
-                if let item { results.append(item) }
+            for await result in group {
+                if let item = result.item { results.append(item) }
+                failed = failed || result.failed
             }
         }
-        return (results.sorted { $0.name < $1.name }, nil)
+        return (results.sorted { $0.name < $1.name }, failed ? "Couldn't check some uv package versions." : nil)
     }
 
     private func buildCooldownItem(
@@ -680,7 +685,7 @@ final class UpgradeService: ObservableObject {
         cooldownHours: Int
     ) -> UpgradeItem? {
         let latestDate = datedVersions.first(where: { $0.version == latestVersion })?.publishedAt
-        if let safe = UpgradePolicy.selectSafeVersion(datedVersions: datedVersions, currentVersion: currentVersion, cooldownHours: cooldownHours) {
+        if let safe = UpgradePolicy.selectSafeVersion(datedVersions: datedVersions, currentVersion: currentVersion, cooldownHours: cooldownHours, latestVersion: latestVersion) {
             return UpgradeItem(
                 id: id,
                 source: source,

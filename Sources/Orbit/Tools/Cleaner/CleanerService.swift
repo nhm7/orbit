@@ -314,13 +314,20 @@ final class CleanerService: ObservableObject {
 
         let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .totalFileAllocatedSizeKey, .fileSizeKey]
         for root in target.paths where fm.fileExists(atPath: root.path) {
-            guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: nil) else {
+            guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in
+                errorCount += 1
+                return true
+            }) else {
+                errorCount += 1
                 continue
             }
             for case let url as URL in enumerator {
                 if Task.isCancelled { break }
-                guard let vals = try? url.resourceValues(forKeys: Set(keys)),
-                      vals.isRegularFile == true,
+                guard let vals = try? url.resourceValues(forKeys: Set(keys)) else {
+                    errorCount += 1
+                    continue
+                }
+                guard vals.isRegularFile == true,
                       CleanerPolicy.isAllowedFile(targetID: target.rawValue, name: url.lastPathComponent, isSymbolicLink: vals.isSymbolicLink != false),
                       let modified = vals.contentModificationDate,
                       CleanerPolicy.isEligibleForCleanup(lastUsed: modified, minUnusedDays: minUnusedDays, now: now) else {

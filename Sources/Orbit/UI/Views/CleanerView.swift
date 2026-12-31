@@ -214,7 +214,9 @@ struct CleanerView: View {
             Text(headlineText)
                 .font(.headline)
             if store.cleaner.lastRunWasCancelled {
-                Text("Cancelled. Scan again to see what can be removed.")
+                Text(store.cleaner.lastActionWasClean
+                     ? "Cleanup cancelled. Some files may have been removed. Scan again to check."
+                     : "Scan cancelled. Scan again to see what can be removed.")
                     .font(.caption)
                     .foregroundStyle(OrbitTheme.statusAmber)
             } else if isScanStale {

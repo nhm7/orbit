@@ -12,6 +12,10 @@ Orbit is a small Mac utility for people who want to complete a task without lear
 - A Cleaner scan must not present the size of an entire cache as the amount that will be removed. A cancelled scan is partial and must not approve a later cleanup. Native commands may have different retention or recovery behavior and cannot inherit the promises made for direct file cleanup.
 - Keep system power changes separate from temporary Keep Awake. Explain that fixed suggested values are not a restoration of the previous settings.
 
+## Organizing capabilities
+
+Present an ongoing service as something a person can turn on or off; present a one-time change as an action with its own explanation and confirmation. A system setting that persists after Orbit quits belongs with the related task, clearly separated from temporary behavior. Keep the underlying implementations modular so an action need not be represented as a permanently enabled tool. Do not expose a generic command runner as a shortcut for adding capabilities: each action needs a clear purpose, permissions, preview where practical, and a known recovery path.
+
 ## Sync safety
 
 Cloud Sync transfers files between a Google Drive folder and a local iCloud Drive folder. Sign-in grants access to the Google account's Drive, not just the selected folder. Sync can replace files and is not a backup. People should begin with a small pair of folders and a separate backup.

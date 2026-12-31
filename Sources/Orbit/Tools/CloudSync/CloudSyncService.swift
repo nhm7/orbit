@@ -170,6 +170,8 @@ final class CloudSyncService: ObservableObject {
     private var activeConfig: CloudSyncConfig = .default
     private var isEnabled = false
     private var pendingLocalChanges = false
+    private var retryPending = false
+    private var configurationGeneration: UInt64 = 0
 
     nonisolated static func detectICloudDrivePath() -> String? {
         let fm = FileManager.default
@@ -179,12 +181,28 @@ final class CloudSyncService: ObservableObject {
     }
 
     func apply(enabled: Bool, config: CloudSyncConfig) {
+        var previousConfig = activeConfig
+        var nextConfig = config
+        // The cursor is progress, not part of the folder pair or its sync rules.
+        previousConfig.lastChangePageToken = nil
+        nextConfig.lastChangePageToken = nil
+        let configurationChanged = previousConfig != nextConfig
+        let starting = enabled && !isEnabled
+        let invalidateRun = configurationChanged || !enabled || !auth.isSignedIn
+        if invalidateRun {
+            configurationGeneration &+= 1
+            syncTask?.cancel()
+        }
+        if starting || configurationChanged || !auth.isSignedIn {
+            // FSEvents cannot report edits made before this watcher started.
+            retryPending = true
+        }
         activeConfig = config
         isEnabled = enabled
         stopWatching()
 
         guard enabled else {
-            if isSyncing { syncTask?.cancel() } else { health = .off }
+            if !isSyncing { health = .off }
             return
         }
 
@@ -209,7 +227,9 @@ final class CloudSyncService: ObservableObject {
     }
 
     func stop() {
+        configurationGeneration &+= 1
         isEnabled = false
+        retryPending = false
         syncTask?.cancel()
         syncTask = nil
         stopWatching()
@@ -237,6 +257,10 @@ final class CloudSyncService: ObservableObject {
 
     private func pollRemoteChangesAndSync() async {
         guard isEnabled, auth.isSignedIn, !isSyncing else { return }
+        if retryPending {
+            await syncNow(overrideConfig: activeConfig)
+            return
+        }
         do {
             let token = try await auth.validAccessToken()
             if let pageToken = activeConfig.lastChangePageToken, !pageToken.isEmpty {
@@ -279,6 +303,7 @@ final class CloudSyncService: ObservableObject {
 
         isSyncing = true
         health = .working(cfg.dryRun ? "Checking…" : "Syncing…")
+        let generation = configurationGeneration
 
         let task = Task { [weak self] () -> Void in
             guard let self else { return }
@@ -286,7 +311,7 @@ final class CloudSyncService: ObservableObject {
             do {
                 token = try await self.auth.validAccessToken()
             } catch {
-                self.finishSync(summary: SyncSummary(wasDryRun: cfg.dryRun, abortedMessage: error.localizedDescription), cfg: cfg, preSyncToken: nil)
+                self.finishSync(summary: SyncSummary(wasDryRun: cfg.dryRun, abortedMessage: error.localizedDescription), cfg: cfg, preSyncToken: nil, generation: generation)
                 return
             }
 
@@ -305,13 +330,27 @@ final class CloudSyncService: ObservableObject {
                 OrbitLogger.shared.log(.warning, category: "Cloud Sync", line)
             }
 
-            self.finishSync(summary: summary, cfg: cfg, preSyncToken: preSyncToken)
+            self.finishSync(summary: summary, cfg: cfg, preSyncToken: preSyncToken, generation: generation)
         }
         syncTask = task
         await task.value
     }
 
-    private func finishSync(summary result: SyncSummary, cfg: CloudSyncConfig, preSyncToken: String?) {
+    private func finishSync(summary result: SyncSummary, cfg: CloudSyncConfig, preSyncToken: String?, generation: UInt64) {
+        isSyncing = false
+        syncTask = nil
+        // Never publish progress or a Drive cursor from an obsolete folder pair or account.
+        guard generation == configurationGeneration else {
+            pendingLocalChanges = false
+            if !isEnabled {
+                health = .off
+            } else if isWatching && auth.isSignedIn {
+                retryPending = true
+                health = .active(activeConfig.dryRun ? "Test mode" : "Watching")
+                scheduleDebouncedSync()
+            }
+            return
+        }
         var summary = result
         // URLSession can report cancellation as an error other than CancellationError.
         if Task.isCancelled {
@@ -327,9 +366,10 @@ final class CloudSyncService: ObservableObject {
             onChangePageTokenUpdate?(preSyncToken)
         }
 
-        isSyncing = false
-        syncTask = nil
         lastSummary = summary
+        // A failed local-triggered run may have no further file event or Drive change to wake it.
+        // Retry on the regular scheduled poll, not in a tight loop.
+        retryPending = summary.abortedMessage != "Sync cancelled." && (summary.abortedMessage != nil || summary.errors > 0)
 
         if summary.abortedMessage != nil || summary.errors > 0 {
             health = .warning(summary.abortedMessage != nil ? "Paused" : "Sync errors")
@@ -421,6 +461,7 @@ final class CloudSyncService: ObservableObject {
         let directories: Set<String>
         let evictedPaths: Set<String>
         let hadError: Bool
+        let cancelled: Bool
     }
 
     private nonisolated static func performAPISync(config: CloudSyncConfig, accessToken: String) async -> (SyncSummary, [String]) {
@@ -430,6 +471,10 @@ final class CloudSyncService: ObservableObject {
         let remoteRootID = config.googleDriveFolderID.isEmpty ? "root" : config.googleDriveFolderID
 
         let localScan = scanLocalDirectory(root: localRoot, excludes: config.excludePatterns)
+        if localScan.cancelled {
+            summary.abortedMessage = "Sync cancelled."
+            return (summary, logs)
+        }
         if localScan.hadError {
             summary.abortedMessage = "Skipped sync because the iCloud Drive folder couldn't be read."
             return (summary, logs)
@@ -660,13 +705,16 @@ final class CloudSyncService: ObservableObject {
                 return true
             }
         ) else {
-            return ScanResult(files: [:], directories: [], evictedPaths: [], hadError: true)
+            return ScanResult(files: [:], directories: [], evictedPaths: [], hadError: true, cancelled: Task.isCancelled)
         }
 
         let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
         let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
 
         for case let fileURL as URL in enumerator {
+            if Task.isCancelled {
+                return ScanResult(files: [:], directories: [], evictedPaths: [], hadError: false, cancelled: true)
+            }
             let name = fileURL.lastPathComponent
             if SyncRules.shouldExclude(name: name, patterns: excludes) || SyncRules.isConflictCopy(name: name) {
                 if (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
@@ -711,6 +759,6 @@ final class CloudSyncService: ObservableObject {
             }
         }
 
-        return ScanResult(files: result, directories: directories, evictedPaths: evictedPaths, hadError: hadError)
+        return ScanResult(files: result, directories: directories, evictedPaths: evictedPaths, hadError: hadError, cancelled: Task.isCancelled)
     }
 }
