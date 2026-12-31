@@ -204,6 +204,8 @@ final class UpgradePolicyTests: XCTestCase {
         XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a2.dev1", "1.2.3a2"), -1)
         XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a2", "1.2.3a2.dev1"), 1)
         XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a2.dev1", "1.2.3a2.dev2"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a2", "1.2.2"), 1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a2.dev1", "1.2.2"), 1)
 
         XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg[]"))
         XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg[../a]"))

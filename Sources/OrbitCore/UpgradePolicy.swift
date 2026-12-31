@@ -67,6 +67,7 @@ public enum UpgradePolicy {
 
     private static let postSuffixPattern = #"(?:[.-]|(?<=\d))post(\d*)\z"#
     private static let pep440PreCheckPattern = #"(?:\.dev\d*|(?:\d|\.)(?:alpha|beta|preview|pre|rc|nightly|canary|a|b|c)(?:\.?\d+)*)\z"#
+    private static let pep440PreStripPattern = #"(?:\.(?:dev|nightly|canary|alpha|beta|preview|pre|rc|a|b|c)(?:[.\-\d]|$)|(?<=\d)(?:dev|nightly|canary|alpha|beta|preview|pre|rc|a|b|c)(?:[.\-\d]|$)).*\z"#
     private static let preTagExtractPattern = #"(?:^|[.\-_\d])(dev|nightly|canary|alpha|beta|preview|pre|rc|a|b|c)[.\-]?(\d*(?:\.\d+)*)"#
     private static let safePackageSpecPattern = #"\A[@A-Za-z0-9._/\[\],+-]+\z"#
     private static let safeExtraPattern = #"\A[A-Za-z0-9._-]+\z"#
@@ -331,7 +332,7 @@ public enum UpgradePolicy {
             .split(separator: ",", maxSplits: 1).first.map(String.init)?
             .split(separator: "_", maxSplits: 1).first.map(String.init) ?? withoutHyphenPre
         let withoutPep440Pre = withoutRevision.replacingOccurrences(
-            of: pep440PreCheckPattern,
+            of: pep440PreStripPattern,
             with: "",
             options: .regularExpression
         )
