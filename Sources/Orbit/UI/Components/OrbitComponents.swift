@@ -80,14 +80,12 @@ struct ToolHeaderView: View {
 
                 Spacer(minLength: 12)
 
-                Toggle(store.isEnabled(tool) ? "On" : "Off", isOn: Binding(
+                Toggle(tool.activationLabel, isOn: Binding(
                     get: { store.isEnabled(tool) },
                     set: { store.setEnabled($0, for: tool) }
                 ))
                 .toggleStyle(.switch)
-                .labelsHidden()
-                .help(store.isEnabled(tool) ? "Turn off \(tool.title)" : "Turn on \(tool.title)")
-                .accessibilityLabel("Enable \(tool.title)")
+                .help(store.isEnabled(tool) ? "Turn off \(tool.activationLabel.lowercased())" : "Turn on \(tool.activationLabel.lowercased())")
             }
 
             if let explanation {
@@ -126,20 +124,32 @@ struct MenuBarPinToggle: View {
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Label("Show in Orbit Menu Bar", systemImage: "menubar.rectangle")
+                Label("Show in Orbit menu", systemImage: "menubar.rectangle")
                     .font(.subheadline.weight(.medium))
-                Text("Adds a quick switch in Orbit Menu Bar. Hiding it keeps the tool working.")
+                Text("Adds a shortcut to the menu bar. Hiding it does not turn the tool off.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 12)
-            Toggle("Show in Orbit Menu Bar", isOn: Binding(
+            Toggle("Show in Orbit menu", isOn: Binding(
                 get: { store.isShownInMenuBar(tool) },
                 set: { store.setShowInMenuBar($0, for: tool) }
             ))
             .toggleStyle(.switch)
             .labelsHidden()
             .accessibilityLabel("Show \(tool.title) in Orbit Menu Bar")
+        }
+    }
+}
+
+extension ToolID {
+    /// A switch controls the background schedule for these tools, not their manual actions.
+    var activationLabel: String {
+        switch self {
+        case .cloudSync: return "Automatic sync"
+        case .power: return "Keep awake"
+        case .upgrade: return "Automatic checks"
+        case .cleaner: return "Automatic cleanup"
         }
     }
 }

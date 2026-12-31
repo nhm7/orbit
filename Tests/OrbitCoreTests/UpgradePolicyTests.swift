@@ -4,6 +4,16 @@ import XCTest
 final class UpgradePolicyTests: XCTestCase {
     private let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
 
+    func testAutomaticInstallsRequireAPinnableSourceAndTarget() {
+        XCTAssertTrue(UpgradePolicy.canInstallAutomatically(sourceID: "npmGlobal", targetVersion: "1.2.3"))
+        XCTAssertTrue(UpgradePolicy.canInstallAutomatically(sourceID: "uvTools", targetVersion: "1.2.3"))
+        for source in ["homebrew", "homebrewCask", "claudeCode", "macOS", "unknown"] {
+            XCTAssertFalse(UpgradePolicy.canInstallAutomatically(sourceID: source, targetVersion: "1.2.3"), source)
+        }
+        XCTAssertFalse(UpgradePolicy.canInstallAutomatically(sourceID: "npmGlobal", targetVersion: nil))
+        XCTAssertFalse(UpgradePolicy.canInstallAutomatically(sourceID: "uvTools", targetVersion: ""))
+    }
+
     func testUnknownPublishDateIsEligibleByDefaultAndWaitingWhenFailClosed() {
         XCTAssertEqual(
             UpgradePolicy.evaluateCooldown(publishedAt: nil, cooldownHours: 24, now: baseDate),

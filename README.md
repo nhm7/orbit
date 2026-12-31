@@ -23,38 +23,29 @@ Orbit brings together four Mac utilities in one window. The menu bar provides qu
 
 ## What Orbit can do
 
-| Tool | Description | Default Placement |
-| :--- | :--- | :---: |
-| **Cloud Sync** | Syncs **directly via the Google Drive API v3** (OAuth 2.0 + PKCE in macOS Keychain — no Google Drive Desktop app required) with a local iCloud Drive folder using `FSEvents` and Google's lightweight Changes API. | Menu Bar + Window |
-| **Keep Awake** | Stops your Mac or screen from sleeping while Orbit is running (`Mac Only`, `Mac & Screen`, `Custom`, optional timer), plus optional 24×7 plugged-in system power settings. | Menu Bar + Window |
-| **Upgrades** | Checks only installed tools (Homebrew, Claude Code CLI, global npm, `uv`) plus macOS updates, waiting before installing new releases to skip early buggy versions. | Window only (pinnable) |
-| **Cleaner** | Frees space from old, unused temporary caches (only shows tools found on this Mac). Moves files to Trash by default and skips running apps. | Window only (pinnable) |
+- **Cloud Sync** copies files between Google Drive and a folder in iCloud Drive. Setup requires a Google Cloud project and OAuth client; see the [setup guide](docs/CONFIGURATION.md#setting-up-google-drive-sign-in). Sync can overwrite files and is not a backup. Deletions are not synced; in both-way mode a deleted file can return from the other drive.
+- **Keep Awake** temporarily prevents your Mac or screen from sleeping. You can also change the Mac's plugged-in power settings; those changes remain after Orbit quits.
+- **Upgrades** checks supported installed command-line tools and macOS for updates. Automatic installation is optional. Waiting before an update does not guarantee it is free of problems.
+- **Cleaner** scans Claude Code temporary files and Cargo download archives for old files. Turning Cleaner on also schedules automatic cleanup. Review its settings before enabling it.
 
-### Simple by Design
-- **One clean page per tool** — everyday options are front and center, and rare tweaks sit quietly in a collapsed **More options** row.
-- **Customizable Orbit Menu Bar** — pin only the tools you want quick access to; hiding a tool keeps it working.
-- **Only shows installed tools** — never clutters Upgrades or Cleaner with tools you don't use.
+On a new installation, all tools start off. Open a tool in the sidebar to review its settings before turning it on. Closing the window leaves Orbit running in the menu bar; choose **Quit Orbit** there to stop it.
 
 ## Installation
 
-### Homebrew (Recommended)
+### Download
+
+Download `Orbit-<version>-arm64.dmg` from the [latest GitHub Release](https://github.com/nhm7/orbit/releases/latest), open it, and drag **Orbit.app** into **Applications**.
+
+### Homebrew
+
+If you use Homebrew, install with:
 
 ```bash
 brew tap nhm7/orbit https://github.com/nhm7/orbit
 brew install --cask nhm7/orbit/orbit
 ```
 
-Upgrade later with:
-
-```bash
-brew update && brew upgrade --cask nhm7/orbit/orbit
-```
-
-> Always include `nhm7/orbit/orbit` — running `brew install --cask orbit` without the tap prefix may install an unrelated app from `homebrew/cask`.
-
-### Direct Download (DMG Installer)
-
-Download `Orbit-<version>-arm64.dmg` from the [latest GitHub Release](https://github.com/nhm7/orbit/releases/latest), open it, and drag **Orbit.app** into **Applications**.
+Upgrade later with `brew update && brew upgrade --cask nhm7/orbit/orbit`. Use the full tap name: `brew install --cask orbit` may install an unrelated app.
 
 ### First launch
 
@@ -86,6 +77,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs a sequential pipeline (`validat
 
 ## Documentation
 
+- [Product concept](docs/PRODUCT-CONCEPT.md) — Design principles, sync safety and release verification
 - [Architecture](docs/ARCHITECTURE.md) — Module layout, energy efficiency design, and HIG tokens
 - [Configuration](docs/CONFIGURATION.md) — Settings reference, Google Drive API setup, and safety rules
 - [Development & Releases](docs/DEVELOPMENT.md) — Local tests, builds, CI/CD, and Homebrew Cask updates

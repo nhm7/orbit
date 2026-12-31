@@ -23,7 +23,7 @@ struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("No tools selected for quick access")
                         .font(.subheadline.weight(.medium))
-                    Text("Pick the tools you want right here in Orbit Menu Bar.")
+                    Text("Choose which tools appear in this menu.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button("Choose Tools…") {
@@ -147,7 +147,8 @@ private struct MenuBarToolRow: View {
             .toggleStyle(.switch)
             .controlSize(.mini)
             .labelsHidden()
-            .accessibilityLabel("Enable \(tool.title)")
+            .accessibilityLabel("\(tool.title): \(tool.activationLabel)")
+            .help(tool.activationLabel)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)

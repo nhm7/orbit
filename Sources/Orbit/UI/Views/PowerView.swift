@@ -83,7 +83,7 @@ struct PowerView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Keep awake for")
                                     .font(.subheadline.weight(.medium))
-                                Text("Automatically goes back to normal sleep afterward.")
+                                Text("Your Mac returns to its usual sleep settings afterward.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -107,7 +107,7 @@ struct PowerView: View {
             }
 
             OrbitCard {
-                DisclosureGroup("Keep Mac awake even when Orbit is closed", isExpanded: $showPermanentSettings) {
+                DisclosureGroup("Keep Mac awake when Orbit is not running", isExpanded: $showPermanentSettings) {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(alignment: .top) {
                             Text("Changes your Mac's built-in power settings for when it's plugged in. Useful for a Mac mini that should run 24×7.")

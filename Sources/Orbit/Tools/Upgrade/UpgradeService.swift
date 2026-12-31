@@ -227,7 +227,7 @@ final class UpgradeService: ObservableObject {
             await self.checkForUpdates(config: cfg)
             let stillEnabledAndAuto = await MainActor.run { self.isEnabled && self.activeConfig.autoUpgradeEnabled }
             if stillEnabledAndAuto {
-                await self.upgradeEligible(config: self.activeConfig)
+                await self.upgradeEligible(config: self.activeConfig, automatic: true)
             }
         }
         if !isRunning { health = .active("Scheduled") }
@@ -314,13 +314,16 @@ final class UpgradeService: ObservableObject {
 
         isRunning = false
         updateHealthFromItems()
+        if !checkWarnings.isEmpty {
+            health = .warning("Some checks failed")
+        }
 
         let eligibleCount = items.filter { if case .eligible = $0.status { return true }; return false }.count
         let waitingCount = items.filter { if case .coolingDown = $0.status { return true }; return false }.count
         OrbitLogger.shared.log(.info, category: "Upgrades", "Check finished: \(eligibleCount) ready, \(waitingCount) waiting")
     }
 
-    func upgradeEligible(config: UpgradeConfig? = nil, ignoreBattery: Bool = false) async {
+    func upgradeEligible(config: UpgradeConfig? = nil, ignoreBattery: Bool = false, automatic: Bool = false) async {
         let cfg = config ?? activeConfig
         guard !isRunning else { return }
         if !ignoreBattery && cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
@@ -336,6 +339,9 @@ final class UpgradeService: ObservableObject {
         for idx in items.indices {
             let item = items[idx]
             guard case .eligible = item.status else { continue }
+            if automatic && !UpgradePolicy.canInstallAutomatically(sourceID: item.source.rawValue, targetVersion: item.targetVersion) {
+                continue
+            }
 
             let result: CommandResult
             switch item.source {
@@ -362,7 +368,7 @@ final class UpgradeService: ObservableObject {
 
             if result.succeeded {
                 items[idx].status = .upgraded
-                OrbitLogger.shared.log(.info, category: "Upgrades", "Updated \(item.name) to \(item.targetVersion ?? item.latestVersion)")
+                OrbitLogger.shared.log(.info, category: "Upgrades", "Update command completed for \(item.name)")
             } else {
                 let errText = result.stderr.isEmpty ? "Update command failed (exit \(result.exitCode))" : result.stderr
                 items[idx].status = .failed(errText)

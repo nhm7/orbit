@@ -92,6 +92,7 @@ enum CacheTargetID: String, CaseIterable, Codable, Identifiable {
 
     /// True only if the owning tool is installed OR its cache folder already exists on this Mac.
     nonisolated func isAvailableOnThisMac() -> Bool {
+        guard CleanerPolicy.supportsDirectCleanup(targetID: rawValue) else { return false }
         let fm = FileManager.default
         if paths.contains(where: { fm.fileExists(atPath: $0.path) }) {
             return true
@@ -163,10 +164,8 @@ struct CacheTargetReport: Identifiable, Equatable {
     }
 }
 
-/// Safe background cache cleaner:
-/// - Uses native tool prune commands for structured caches (`uv`, `brew`, `npm`, `pnpm`, `pip`) so internal indices stay intact.
-/// - Removes only whole inactive project folders for Xcode `DerivedData`.
-/// - Uses age-based deletion/Trash only for flat temp folders (`~/.claude/debug`, `~/.claude/shell-snapshots`).
+/// Cleans only selected files for which the age and Trash settings can be honored.
+/// Legacy cache targets remain decodable but are not run.
 @MainActor
 final class CleanerService: ObservableObject {
     @Published private(set) var health: ToolHealth = .off
@@ -174,7 +173,9 @@ final class CleanerService: ObservableObject {
     @Published private(set) var reports: [CacheTargetReport] = []
     @Published private(set) var lastRunAt: Date?
     @Published private(set) var lastActionWasClean = false
+    @Published private(set) var lastRunWasCancelled = false
     @Published private(set) var lastScannedMinDays: Int?
+    @Published private(set) var lastScannedTargets: Set<CacheTargetID>?
     @Published private(set) var totalReclaimableBytes: Int64 = 0
     @Published private(set) var lastCleanedBytes: Int64 = 0
 
@@ -243,8 +244,10 @@ final class CleanerService: ObservableObject {
             let results = await Self.execute(targets: targetsToRun, config: cfg, dryRun: dryRun)
 
             self.reports = results
+            self.lastRunWasCancelled = Task.isCancelled
             self.lastActionWasClean = !dryRun
             self.lastScannedMinDays = cfg.minUnusedDays
+            self.lastScannedTargets = Set(targetsToRun)
             if dryRun {
                 self.totalReclaimableBytes = results.reduce(0) { $0 + $1.eligibleBytes }
             } else {
@@ -262,7 +265,9 @@ final class CleanerService: ObservableObject {
             )
             let actionLabel = dryRun ? "Ready to remove" : "Cleaned"
             OrbitLogger.shared.log(totalErrors > 0 ? .warning : .info, category: "Cleaner", "\(actionLabel): \(formatted)")
-            if totalErrors > 0 {
+            if self.lastRunWasCancelled {
+                self.health = .warning("Cancelled")
+            } else if totalErrors > 0 {
                 self.health = .warning("\(totalErrors) skipped")
             } else {
                 self.health = self.isEnabled ? .active("Scheduled") : .off
@@ -288,104 +293,10 @@ final class CleanerService: ObservableObject {
                 continue
             }
 
-            switch target {
-            case .uv:
-                reports.append(await runNativeCacheCleaner(target: target, command: "uv", args: ["cache", "prune"], dryRun: dryRun))
-            case .homebrew:
-                let days = max(1, config.minUnusedDays)
-                let args = dryRun ? ["cleanup", "--dry-run", "--prune=\(days)"] : ["cleanup", "--prune=\(days)"]
-                reports.append(await runNativeCacheCleaner(target: target, command: "brew", args: args, dryRun: dryRun))
-            case .npm:
-                let args = dryRun ? ["cache", "ls"] : ["cache", "verify"]
-                reports.append(await runNativeCacheCleaner(target: target, command: "npm", args: args, dryRun: dryRun))
-            case .pnpm:
-                reports.append(await runNativeCacheCleaner(target: target, command: "pnpm", args: ["store", "prune"], dryRun: dryRun))
-            case .pip:
-                let args = dryRun ? ["cache", "info"] : ["cache", "purge"]
-                reports.append(await runNativeCacheCleaner(target: target, command: "pip3", args: args, dryRun: dryRun))
-            case .xcodeDerivedData:
-                reports.append(cleanWholeSubdirectories(target: target, minUnusedDays: config.minUnusedDays, moveToTrash: config.moveToTrash, dryRun: dryRun, now: now))
-            case .cargo:
-                reports.append(cleanFlatFiles(target: target, minUnusedDays: config.minUnusedDays, moveToTrash: config.moveToTrash, dryRun: dryRun, now: now))
-            case .claudeCode:
-                reports.append(cleanFlatFiles(target: target, minUnusedDays: config.minUnusedDays, moveToTrash: config.moveToTrash, dryRun: dryRun, now: now))
-            }
+            guard CleanerPolicy.supportsDirectCleanup(targetID: target.rawValue) else { continue }
+            reports.append(cleanFlatFiles(target: target, minUnusedDays: config.minUnusedDays, moveToTrash: config.moveToTrash, dryRun: dryRun, now: now))
         }
         return reports
-    }
-
-    private nonisolated static func runNativeCacheCleaner(
-        target: CacheTargetID,
-        command: String,
-        args: [String],
-        dryRun: Bool
-    ) async -> CacheTargetReport {
-        let beforeBytes = directoryAllocatedBytes(for: target.paths)
-        if dryRun {
-            return CacheTargetReport(id: target, eligibleBytes: beforeBytes, eligibleFiles: 0, skippedBecauseBusy: false, cleanedBytes: 0, errorCount: 0)
-        }
-        guard ProcessRunner.resolveExecutable(command) != nil else {
-            return CacheTargetReport(id: target, eligibleBytes: 0, eligibleFiles: 0, skippedBecauseBusy: false, cleanedBytes: 0, errorCount: 0)
-        }
-        let result = await ProcessRunner.run(command, arguments: args, timeout: 180)
-        let afterBytes = directoryAllocatedBytes(for: target.paths)
-        let freed = max(0, beforeBytes - afterBytes)
-        return CacheTargetReport(
-            id: target,
-            eligibleBytes: beforeBytes,
-            eligibleFiles: 0,
-            skippedBecauseBusy: false,
-            cleanedBytes: freed,
-            errorCount: result.succeeded ? 0 : 1
-        )
-    }
-
-    private nonisolated static func cleanWholeSubdirectories(
-        target: CacheTargetID,
-        minUnusedDays: Int,
-        moveToTrash: Bool,
-        dryRun: Bool,
-        now: Date
-    ) -> CacheTargetReport {
-        let fm = FileManager.default
-        var eligibleBytes: Int64 = 0
-        var eligibleDirs = 0
-        var cleanedBytes: Int64 = 0
-        var errorCount = 0
-
-        for root in target.paths where fm.fileExists(atPath: root.path) {
-            guard let children = try? fm.contentsOfDirectory(
-                at: root,
-                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-
-            for dir in children {
-                if Task.isCancelled { break }
-                guard let vals = try? dir.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey]),
-                      vals.isDirectory == true,
-                      let mod = vals.contentModificationDate,
-                      CleanerPolicy.isEligibleForCleanup(lastUsed: mod, minUnusedDays: minUnusedDays, now: now) else {
-                    continue
-                }
-                let size = directoryAllocatedBytes(for: [dir])
-                eligibleBytes += size
-                eligibleDirs += 1
-                if !dryRun {
-                    do {
-                        if moveToTrash {
-                            try fm.trashItem(at: dir, resultingItemURL: nil)
-                        } else {
-                            try fm.removeItem(at: dir)
-                        }
-                        cleanedBytes += size
-                    } catch {
-                        errorCount += 1
-                    }
-                }
-            }
-        }
-        return CacheTargetReport(id: target, eligibleBytes: eligibleBytes, eligibleFiles: eligibleDirs, skippedBecauseBusy: false, cleanedBytes: cleanedBytes, errorCount: errorCount)
     }
 
     private nonisolated static func cleanFlatFiles(
@@ -401,7 +312,7 @@ final class CleanerService: ObservableObject {
         var cleanedBytes: Int64 = 0
         var errorCount = 0
 
-        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .totalFileAllocatedSizeKey, .fileSizeKey]
         for root in target.paths where fm.fileExists(atPath: root.path) {
             guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: nil) else {
                 continue
@@ -410,6 +321,7 @@ final class CleanerService: ObservableObject {
                 if Task.isCancelled { break }
                 guard let vals = try? url.resourceValues(forKeys: Set(keys)),
                       vals.isRegularFile == true,
+                      CleanerPolicy.isAllowedFile(targetID: target.rawValue, name: url.lastPathComponent, isSymbolicLink: vals.isSymbolicLink != false),
                       let modified = vals.contentModificationDate,
                       CleanerPolicy.isEligibleForCleanup(lastUsed: modified, minUnusedDays: minUnusedDays, now: now) else {
                     continue
@@ -419,6 +331,13 @@ final class CleanerService: ObservableObject {
                 eligibleFiles += 1
                 if !dryRun {
                     do {
+                        // Recheck before removing: a scan is only a preview, and files may change.
+                        let current = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey])
+                        guard current.isRegularFile == true, current.isSymbolicLink == false,
+                              current.contentModificationDate == modified, current.fileSize == vals.fileSize else {
+                            errorCount += 1
+                            continue
+                        }
                         if moveToTrash {
                             try fm.trashItem(at: url, resultingItemURL: nil)
                         } else {
@@ -434,19 +353,4 @@ final class CleanerService: ObservableObject {
         return CacheTargetReport(id: target, eligibleBytes: eligibleBytes, eligibleFiles: eligibleFiles, skippedBecauseBusy: false, cleanedBytes: cleanedBytes, errorCount: errorCount)
     }
 
-    private nonisolated static func directoryAllocatedBytes(for roots: [URL]) -> Int64 {
-        let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]
-        var total: Int64 = 0
-        for root in roots where fm.fileExists(atPath: root.path) {
-            guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: nil) else {
-                continue
-            }
-            for case let url as URL in enumerator {
-                guard let vals = try? url.resourceValues(forKeys: Set(keys)), vals.isRegularFile == true else { continue }
-                total += Int64(vals.totalFileAllocatedSize ?? vals.fileSize ?? 0)
-            }
-        }
-        return total
-    }
 }

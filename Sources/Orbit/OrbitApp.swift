@@ -76,20 +76,3 @@ struct OrbitApp: App {
         .menuBarExtraStyle(.window)
     }
 }
-
-
-private struct OrbitCommands: Commands {
-    @Environment(\.openWindow) private var openWindow
-    @ObservedObject var store: OrbitStore
-
-    var body: some Commands {
-        CommandGroup(replacing: .appSettings) {
-            Button("Settings…") {
-                store.selectedSidebarItem = .settings
-                openWindow(id: "main")
-                NSApp.activate()
-            }
-            .keyboardShortcut(",", modifiers: .command)
-        }
-    }
-}

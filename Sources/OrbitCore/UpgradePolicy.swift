@@ -6,6 +6,13 @@ public enum CooldownDecision: Equatable, Sendable {
 }
 
 public enum UpgradePolicy {
+    /// Background installs are limited to sources that can install a selected version.
+    /// Claude Code stays manual until its installation method can be identified reliably.
+    public static func canInstallAutomatically(sourceID: String, targetVersion: String?) -> Bool {
+        guard let targetVersion, !targetVersion.isEmpty else { return false }
+        return sourceID == "npmGlobal" || sourceID == "uvTools"
+    }
+
     /// Returns `.eligible` only if `publishedAt` is nil (unknown age) or at least `cooldownHours` old.
     /// Pass `failClosedWhenUnknown: true` to keep unknown-age releases waiting until verified.
     public static func evaluateCooldown(

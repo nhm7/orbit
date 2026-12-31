@@ -37,22 +37,6 @@ struct OverviewView: View {
                     OverviewToolCard(tool: tool)
                 }
             }
-
-            OrbitCard {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Orbit Menu Bar")
-                            .font(.headline)
-                        Text("\(store.pinnedMenuBarTools.count) of \(ToolID.allCases.count) tools shown in Orbit Menu Bar.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Customize…") {
-                        store.selectedSidebarItem = .settings
-                    }
-                }
-            }
         }
         .onAppear {
             store.refreshPowerSource()
@@ -101,69 +85,28 @@ private struct OverviewToolCard: View {
     var body: some View {
         OrbitCard {
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Button {
-                        store.selectedSidebarItem = .tool(tool)
-                    } label: {
-                        ToolIconBadge(symbolName: tool.symbolName, color: tool.accentColor, size: 36)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Open \(tool.title)")
+                ToolIconBadge(symbolName: tool.symbolName, color: tool.accentColor, size: 36)
 
-                    Spacer()
-
-                    Toggle(store.isEnabled(tool) ? "On" : "Off", isOn: Binding(
-                        get: { store.isEnabled(tool) },
-                        set: { store.setEnabled($0, for: tool) }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .labelsHidden()
-                    .accessibilityLabel("Enable \(tool.title)")
-                    .help(store.isEnabled(tool) ? "Turn off \(tool.title)" : "Turn on \(tool.title)")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(tool.title)
+                        .font(.headline)
+                    Text(summaryText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
-
-                Button {
-                    store.selectedSidebarItem = .tool(tool)
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(tool.title)
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                        Text(summaryText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack {
                     StatusPill(health: store.health(for: tool))
                     Spacer()
-                    Button {
-                        store.setShowInMenuBar(!store.isShownInMenuBar(tool), for: tool)
-                    } label: {
-                        Image(systemName: store.isShownInMenuBar(tool) ? "menubar.rectangle" : "menubar.arrow.up.rectangle")
-                            .font(.caption)
-                            .foregroundStyle(store.isShownInMenuBar(tool) ? tool.accentColor : .secondary)
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.borderless)
-                    .help(store.isShownInMenuBar(tool) ? "Hide from Orbit Menu Bar" : "Show in Orbit Menu Bar")
-                    .accessibilityLabel(store.isShownInMenuBar(tool) ? "Hide \(tool.title) from Orbit Menu Bar" : "Show \(tool.title) in Orbit Menu Bar")
-
                     Button("Open") {
                         store.selectedSidebarItem = .tool(tool)
                     }
                     .controlSize(.small)
+                    .accessibilityLabel("Open \(tool.title)")
                 }
             }
         }
-        .onHover { isHovered = $0 }
-        .brightness(isHovered ? 0.015 : 0)
     }
 }

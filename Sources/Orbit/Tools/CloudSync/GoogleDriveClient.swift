@@ -21,6 +21,8 @@ enum GoogleDriveAPIError: LocalizedError {
     case httpError(Int, String)
     case invalidResponse
     case unsafePath(String)
+    case duplicateName(String)
+    case localFileChanged
 
     var errorDescription: String? {
         switch self {
@@ -29,7 +31,11 @@ enum GoogleDriveAPIError: LocalizedError {
         case .invalidResponse:
             return "Received an unexpected response from Google Drive."
         case .unsafePath(let name):
-            return "Skipped unsafe Drive filename: \(name)"
+            return "A Drive item has an unsafe name: \(name)"
+        case .duplicateName(let name):
+            return "Drive has conflicting item names: \(name). Rename them before syncing."
+        case .localFileChanged:
+            return "A local file changed during sync; it was left in place."
         }
     }
 }
@@ -92,10 +98,11 @@ enum GoogleDriveClient {
         rootFolderID: String,
         accessToken: String,
         shouldExclude: (String) -> Bool
-    ) async throws -> (files: [String: RemoteDriveFile], folderIDs: [String: String], warnings: [String]) {
+    ) async throws -> (files: [String: RemoteDriveFile], folderIDs: [String: String], nativePaths: Set<String>) {
         var filesMap: [String: RemoteDriveFile] = [:]
         var folderIDs: [String: String] = ["": rootFolderID]
-        var warnings: [String] = []
+        var seenPaths = Set<String>()
+        var nativePaths = Set<String>()
 
         var queue: [(id: String, prefix: String)] = [(rootFolderID, "")]
         var cursor = 0
@@ -130,74 +137,47 @@ enum GoogleDriveClient {
                 for entry in entries {
                     guard let id = entry["id"] as? String,
                           let name = entry["name"] as? String,
-                          let mimeType = entry["mimeType"] as? String else { continue }
-
+                          let mimeType = entry["mimeType"] as? String else {
+                        throw GoogleDriveAPIError.invalidResponse
+                    }
                     guard DriveHelpers.isSafeDriveEntryName(name) else {
-                        warnings.append("Skipped unsafe Drive name: \(name)")
-                        continue
+                        throw GoogleDriveAPIError.unsafePath(name)
                     }
                     if shouldExclude(name) { continue }
-
-                    guard SyncRules.isSafePathComponent(name) else { throw GoogleDriveAPIError.unsafeName }
                     let relativePath = current.prefix.isEmpty ? name : "\(current.prefix)/\(name)"
-                    guard seenPaths.insert(relativePath.precomposedStringWithCanonicalMapping.lowercased()).inserted else { throw GoogleDriveAPIError.duplicateName }
+                    let canonicalPath = relativePath.precomposedStringWithCanonicalMapping.lowercased()
+                    guard seenPaths.insert(canonicalPath).inserted else {
+                        throw GoogleDriveAPIError.duplicateName(relativePath)
+                    }
 
                     if mimeType == folderMimeType {
-                        if folderIDs[relativePath] == nil {
-                            folderIDs[relativePath] = id
-                            queue.append((id, relativePath))
-                        } else {
-                            warnings.append("Duplicate Drive folder skipped: \(relativePath)")
-                        }
+                        folderIDs[relativePath] = id
+                        queue.append((id, relativePath))
                         continue
                     }
-
-                    // Skip native Google Docs/Sheets/Slides (not downloadable as raw files)
+                    // Native Drive documents cannot be downloaded as ordinary files.
                     if mimeType.hasPrefix("application/vnd.google-apps.") {
+                        nativePaths.insert(relativePath)
                         continue
                     }
-
                     guard let modStr = entry["modifiedTime"] as? String,
-                          let modifiedTime = DriveHelpers.parseRFC3339(modStr) else {
-                        warnings.append("Skipped file with missing timestamp: \(relativePath)")
-                        continue
+                          let modifiedTime = DriveHelpers.parseRFC3339(modStr),
+                          let sizeString = entry["size"] as? String,
+                          let size = Int64(sizeString), size >= 0 else {
+                        throw GoogleDriveAPIError.invalidResponse
                     }
-                    let size = (entry["size"] as? String).flatMap(Int64.init) ?? 0
-
-                    let file = RemoteDriveFile(
-                        id: id,
-                        name: name,
-                        relativePath: relativePath,
-                        parentID: current.id,
-                        mimeType: mimeType,
-                        modifiedTime: modifiedTime,
-                        size: size,
+                    filesMap[relativePath] = RemoteDriveFile(
+                        id: id, name: name, relativePath: relativePath, parentID: current.id,
+                        mimeType: mimeType, modifiedTime: modifiedTime, size: size,
                         isAmbiguousDuplicate: false
                     )
-
-                    if let existing = filesMap[relativePath] {
-                        warnings.append("Duplicate Drive filename detected: \(relativePath)")
-                        let newest = file.modifiedTime >= existing.modifiedTime ? file : existing
-                        filesMap[relativePath] = RemoteDriveFile(
-                            id: newest.id,
-                            name: newest.name,
-                            relativePath: newest.relativePath,
-                            parentID: newest.parentID,
-                            mimeType: newest.mimeType,
-                            modifiedTime: newest.modifiedTime,
-                            size: newest.size,
-                            isAmbiguousDuplicate: true
-                        )
-                    } else {
-                        filesMap[relativePath] = file
-                    }
                 }
 
                 pageToken = json["nextPageToken"] as? String
             } while pageToken != nil
         }
 
-        return (filesMap, folderIDs, warnings)
+        return (filesMap, folderIDs, nativePaths)
     }
 
     // MARK: - Changes API (Paginated)
@@ -250,7 +230,10 @@ enum GoogleDriveClient {
 
     // MARK: - Streaming File Operations
 
-    static func downloadFile(id: String, to destination: URL, modifiedTime: Date, accessToken: String) async throws {
+    static func downloadFile(
+        id: String, to destination: URL, modifiedTime: Date, accessToken: String,
+        expectedLocal: SyncFileSnapshot? = nil
+    ) async throws {
         guard let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files/\(encodedID)") else {
             throw GoogleDriveAPIError.invalidResponse
@@ -282,7 +265,11 @@ enum GoogleDriveClient {
             try? fm.removeItem(at: staged)
         }
         try fm.moveItem(at: tempDownloadedURL, to: staged)
-        if fm.fileExists(atPath: destination.path) {
+        try Task.checkCancellation()
+        guard try SyncFileSnapshot.capture(destination) == expectedLocal else {
+            throw GoogleDriveAPIError.localFileChanged
+        }
+        if expectedLocal != nil {
             _ = try fm.replaceItemAt(destination, withItemAt: staged)
         } else {
             try fm.moveItem(at: staged, to: destination)
@@ -447,7 +434,7 @@ enum GoogleDriveClient {
             let retryable = http.statusCode == 429 || (500...503).contains(http.statusCode)
             if retryable && attempt < maxAttempts {
                 let delaySeconds = Double(1 << (attempt - 1))
-                try? await Task.sleep(for: .seconds(delaySeconds))
+                try await Task.sleep(for: .seconds(delaySeconds))
                 continue
             }
             let msg = parseErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)

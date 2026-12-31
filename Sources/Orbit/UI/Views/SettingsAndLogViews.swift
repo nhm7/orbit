@@ -100,7 +100,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Settings")
                     .font(.title2.weight(.semibold))
-                Text("Startup, notifications, and which tools appear in Orbit Menu Bar.")
+                Text("Startup, notifications, and the menu bar.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -186,9 +186,9 @@ struct SettingsView: View {
             OrbitCard {
                 VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Orbit Menu Bar")
+                        Text("Menu Bar")
                             .font(.headline)
-                        Text("Choose which tools get a quick switch in Orbit Menu Bar. Hiding a tool keeps it working.")
+                        Text("Choose which tools appear in the Orbit menu. Hiding a tool does not turn it off.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -204,7 +204,7 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Toggle("Show in Orbit Menu Bar", isOn: Binding(
+                            Toggle("Show in Orbit menu", isOn: Binding(
                                 get: { store.isShownInMenuBar(tool) },
                                 set: { store.setShowInMenuBar($0, for: tool) }
                             ))
