@@ -1,6 +1,6 @@
 cask "orbit" do
-  version "0.1.4"
-  sha256 "629a87b60ae291dd091ed657b463e00615824a52653ec660a513f831dea5faca"
+  version "0.1.16"
+  sha256 "5e6eefc3ceaa447fe7a6177c1d31a323fcf7531bc30307b303e28ef17a75be7b"
 
   url "https://github.com/nhm7/orbit/releases/download/v#{version}/Orbit-#{version}-arm64-macos.zip"
   name "Orbit"
