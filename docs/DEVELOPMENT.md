@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - **macOS 26+ (Tahoe)** on **Apple Silicon (`arm64`)** with Xcode Command Line Tools (`xcode-select --install`) for building and running the app.
-- **Linux or macOS** with Python 3 and Ruby for running static/manifest validations and Swift unit tests.
+- **Linux or macOS** with Python 3 and Ruby for running static/manifest validations (`swift test` runs whenever Swift is installed; GitHub Actions executes `swift test` on `macos-26`).
 
 ## Running Local Tests
 
@@ -15,7 +15,7 @@ Run the unified verification script:
 
 What it checks:
 1. Shell script syntax (`bash -n Scripts/*.sh`)
-2. `Resources/Info.plist` schema and required keys
+2. `Resources/Info.plist` schema and macOS 26 / `arm64` / `:tahoe` consistency across `Package.swift` and `Casks/orbit.rb`
 3. Asset Catalog `Contents.json` validity and all referenced icon files
 4. Homebrew Cask syntax (`ruby -c Casks/orbit.rb`)
 5. GitHub Actions workflow YAML syntax
@@ -37,23 +37,24 @@ swift test
 Outputs:
 - `dist/Orbit.app`
 - `dist/Orbit-<version>-arm64-macos.zip` (+ `.sha256`)
-- `dist/Orbit-<version>-arm64.dmg` (+ `.sha256`)
+- `dist/Orbit-<version>-arm64.dmg` (+ `.sha256`, verified with `hdiutil verify`)
 
-Override version metadata with `VERSION` and `BUILD_NUMBER` env vars, and sign with a Developer ID certificate instead of ad-hoc signing via `CODESIGN_IDENTITY`:
+Override version metadata with `VERSION` and `BUILD_NUMBER` env vars (validated before updating `Info.plist`), and sign with a Developer ID certificate instead of ad-hoc signing via `CODESIGN_IDENTITY`:
 
 ```bash
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./Scripts/build_app.sh
 ```
 
-CI builds are ad-hoc signed (not notarized); on first launch from a direct download, macOS Gatekeeper may ask you to allow Orbit in **System Settings → Privacy & Security**.
+CI builds are ad-hoc signed (not notarized); on first launch from a direct download, macOS Gatekeeper may ask you to allow Orbit in **System Settings → Privacy & Security**, and upgrading ad-hoc builds may re-prompt for Keychain access.
 
 ## CI/CD Pipelines
 
-- **`.github/workflows/ci.yml`** (`CI & Release`) runs sequentially under a shared concurrency group (`orbit-<ref>`). Outdated pull request runs are cancelled automatically (`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`), while `main` release runs run to completion:
-  1. `validate` (`ubuntu-latest`): runs `./Scripts/test_local.sh`
-  2. `macos` (`macos-26`, needs `validate`): runs `swift test`, builds `arm64`, and on `main` pushes packages `Orbit.app` + `.dmg`, publishes the GitHub Release via `softprops/action-gh-release@v2`, and patches `version` / `sha256` in `Casks/orbit.rb` (`[skip ci]`)
-- **`.github/workflows/release.yml`** (`Manual Release`) is a `workflow_dispatch` override that validates a stable `X.Y.Z` semver version input, runs `swift test`, uses a monotonic `YYYYMMDD.HHMM` build number, and shares the `orbit-refs/heads/main` concurrency group so it never collides with automatic releases.
+- **`.github/workflows/ci.yml`** (`CI & Release`) runs under a shared concurrency group (`orbit-<ref>`). Outdated pull request runs are cancelled automatically (`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`), while `main` release runs run to completion:
+  1. `validate` (`ubuntu-latest`, `contents: read`): runs `./Scripts/test_local.sh`
+  2. `macos` (`macos-26`, `contents: read`, needs `validate`): runs `swift test` and `swift build -c release --arch arm64`
+  3. `release` (`macos-26`, `contents: write`, `main` pushes only, needs `macos`): computes `0.1.<run_number>` (skipping auto-release if a higher `vX.Y.Z` tag already exists), packages `Orbit.app` + `.dmg`, publishes the GitHub Release via `softprops/action-gh-release@v2`, and patches `version` / `sha256` in `Casks/orbit.rb` (`[skip ci]`)
+- **`.github/workflows/release.yml`** (`Manual Release`) is a `workflow_dispatch` override restricted to `refs/heads/main`. It validates a stable `X.Y.Z` semver input, runs `./Scripts/test_local.sh` and `swift test`, uses a monotonic `YYYYMMDD.HHMM` build number, and shares the `orbit-refs/heads/main` concurrency group so it never collides with automatic releases.
 
 ## Manual Release Override
 
-Trigger **Manual Release** via GitHub Actions → `workflow_dispatch` with a custom stable version string (e.g. `1.0.0`). Note that subsequent automatic pushes to `main` currently compute `0.1.<run_number>`, so bump `ci.yml` if you move permanently past `0.1.x`.
+Trigger **Manual Release** from `main` via GitHub Actions → `workflow_dispatch` with a custom stable version string (e.g. `1.0.0`). Automatic pushes to `main` skip publishing `0.1.<run_number>` once a higher semver tag exists, so use **Manual Release** or update the base version in `ci.yml` for subsequent releases.

@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-enum KeychainLoadResult: Equatable {
+enum KeychainLoadResult: Equatable, Sendable {
     case found(String)
     case notFound
     case failure(OSStatus)
@@ -14,6 +14,10 @@ enum KeychainStore {
 
     @discardableResult
     static func save(_ value: String, account: String) -> Bool {
+        saveStatus(value, account: account) == errSecSuccess
+    }
+
+    static func saveStatus(_ value: String, account: String) -> OSStatus {
         let data = Data(value.utf8)
         let matchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -26,11 +30,11 @@ enum KeychainStore {
         ]
         let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttributes as CFDictionary)
         if updateStatus == errSecSuccess {
-            return true
+            return errSecSuccess
         }
         if updateStatus != errSecItemNotFound {
             OrbitLogger.shared.log(.warning, category: "Keychain", "Failed to update '\(account)' (status \(updateStatus))")
-            return false
+            return updateStatus
         }
 
         var addAttributes = matchQuery
@@ -39,15 +43,15 @@ enum KeychainStore {
         let addStatus = SecItemAdd(addAttributes as CFDictionary, nil)
         if addStatus == errSecDuplicateItem {
             let retryStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttributes as CFDictionary)
-            if retryStatus == errSecSuccess { return true }
+            if retryStatus == errSecSuccess { return errSecSuccess }
             OrbitLogger.shared.log(.warning, category: "Keychain", "Failed to update '\(account)' after duplicate race (status \(retryStatus))")
-            return false
+            return retryStatus
         }
         if addStatus != errSecSuccess {
             OrbitLogger.shared.log(.warning, category: "Keychain", "Failed to store '\(account)' (status \(addStatus))")
-            return false
+            return addStatus
         }
-        return true
+        return errSecSuccess
     }
 
     static func loadResult(account: String) -> KeychainLoadResult {

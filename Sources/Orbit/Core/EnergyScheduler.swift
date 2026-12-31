@@ -18,7 +18,7 @@ final class EnergyScheduler {
         interval: TimeInterval,
         toleranceRatio: Double = 0.25,
         qos: QualityOfService = .background,
-        action: @escaping () async -> Void
+        action: @escaping @Sendable () async -> Void
     ) {
         cancel(identifier: identifier)
 
@@ -29,7 +29,11 @@ final class EnergyScheduler {
         scheduler.tolerance = max(15, clampedInterval * toleranceRatio)
         scheduler.qualityOfService = qos
         scheduler.schedule { [weak scheduler] completion in
-            if scheduler?.shouldDefer == true {
+            guard let scheduler else {
+                completion(.finished)
+                return
+            }
+            if scheduler.shouldDefer {
                 completion(.deferred)
                 return
             }
@@ -46,29 +50,72 @@ final class EnergyScheduler {
         schedulers.removeValue(forKey: identifier)
     }
 
-    func cancelAll() {
-        for (_, scheduler) in schedulers {
-            scheduler.invalidate()
-        }
-        schedulers.removeAll()
-    }
-
-    /// Returns true on desktop Macs (Mac mini, Studio, iMac) or when a MacBook is plugged in.
+    /// Returns true on desktop Macs (Mac mini, Studio, iMac) or when a MacBook is plugged into AC power.
     nonisolated static func isOnACPower() -> Bool {
         guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef],
-              !sources.isEmpty else {
+              let powerType = IOPSGetProvidingPowerSourceType(snapshot)?.takeUnretainedValue() as String? else {
             return true
         }
-        for source in sources {
-            guard let desc = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any],
-                  let state = desc[kIOPSPowerSourceStateKey as String] as? String else {
-                continue
-            }
-            if state == kIOPSACPowerValue as String {
-                return true
+        return powerType == (kIOPSACPowerValue as String)
+    }
+}
+
+/// Live IOKit power-source observer using `IOPSNotificationCreateRunLoopSource` on the main run loop.
+@MainActor
+final class PowerSourceMonitor {
+    private final class WeakBox: @unchecked Sendable {
+        weak var monitor: PowerSourceMonitor?
+        init(_ monitor: PowerSourceMonitor) { self.monitor = monitor }
+    }
+
+    nonisolated(unsafe) private var source: CFRunLoopSource?
+    nonisolated(unsafe) private var box: Unmanaged<WeakBox>?
+    private let onChange: (Bool) -> Void
+
+    init(onChange: @escaping (Bool) -> Void) {
+        self.onChange = onChange
+        let weakBox = WeakBox(self)
+        let retained = Unmanaged.passRetained(weakBox)
+        let callback: IOPowerSourceCallbackType = { context in
+            guard let context else { return }
+            let box = Unmanaged<WeakBox>.fromOpaque(context).takeUnretainedValue()
+            let isAC = EnergyScheduler.isOnACPower()
+            DispatchQueue.main.async {
+                box.monitor?.onChange(isAC)
             }
         }
-        return false
+        if let created = IOPSNotificationCreateRunLoopSource(callback, retained.toOpaque())?.takeRetainedValue() {
+            self.source = created
+            self.box = retained
+            CFRunLoopAddSource(CFRunLoopGetMain(), created, .commonModes)
+        } else {
+            retained.release()
+        }
+    }
+
+    deinit {
+        if let source {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFRunLoopSourceInvalidate(source)
+        }
+        if let box {
+            DispatchQueue.main.async {
+                box.release()
+            }
+        }
+    }
+
+    func stop() {
+        if let source {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFRunLoopSourceInvalidate(source)
+            self.source = nil
+        }
+        if let box {
+            self.box = nil
+            DispatchQueue.main.async {
+                box.release()
+            }
+        }
     }
 }

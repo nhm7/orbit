@@ -23,9 +23,23 @@ if [[ "$(uname -m)" != "arm64" ]]; then
   exit 1
 fi
 
+BUILD_NUMBER="${BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-1}}"
+if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?([+-][0-9A-Za-z.-]+)?$ ]]; then
+  echo "Error: invalid VERSION '${VERSION}'" >&2
+  exit 1
+fi
+if [[ ! "${BUILD_NUMBER}" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+  echo "Error: invalid BUILD_NUMBER '${BUILD_NUMBER}'" >&2
+  exit 1
+fi
+
 echo "Building ${APP_NAME} v${VERSION} (arm64, macOS 26+)..."
 swift build -c release --arch arm64
-BINARY_PATH=".build/arm64-apple-macosx/release/${APP_NAME}"
+BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path)"
+BINARY_PATH="${BIN_DIR}/${APP_NAME}"
+if [[ ! -f "${BINARY_PATH}" ]]; then
+  BINARY_PATH=".build/arm64-apple-macosx/release/${APP_NAME}"
+fi
 if [[ ! -f "${BINARY_PATH}" ]]; then
   BINARY_PATH=".build/release/${APP_NAME}"
 fi
@@ -35,7 +49,6 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources" "${IC
 
 cp "${BINARY_PATH}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 cp Resources/Info.plist "${APP_BUNDLE}/Contents/Info.plist"
-BUILD_NUMBER="${BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-1}}"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_BUNDLE}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "${APP_BUNDLE}/Contents/Info.plist"
 
@@ -76,6 +89,7 @@ mkdir -p "${DMG_STAGING}"
 cp -R "${APP_BUNDLE}" "${DMG_STAGING}/${APP_NAME}.app"
 ln -s /Applications "${DMG_STAGING}/Applications"
 hdiutil create -volname "${APP_NAME}" -srcfolder "${DMG_STAGING}" -ov -format UDZO "${DIST_DIR}/${DMG_NAME}"
+hdiutil verify "${DIST_DIR}/${DMG_NAME}"
 (cd "${DIST_DIR}" && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
 cat "${DIST_DIR}/${DMG_NAME}.sha256"
 rm -rf "${DMG_STAGING}"

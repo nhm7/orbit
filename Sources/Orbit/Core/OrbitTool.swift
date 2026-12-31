@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum ToolID: String, CaseIterable, Identifiable, Codable {
+enum ToolID: String, CaseIterable, Identifiable, Codable, Sendable {
     case cloudSync
     case power
     case upgrade
@@ -55,7 +55,7 @@ enum ToolID: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-enum ToolHealth: Equatable {
+enum ToolHealth: Equatable, Sendable {
     case off
     case idle
     case active(String = "Active")
@@ -91,7 +91,7 @@ enum ToolHealth: Equatable {
     }
 }
 
-struct ToolPreferences: Codable, Equatable {
+struct ToolPreferences: Codable, Equatable, Sendable {
     var enabled: Bool
     var showInMenuBar: Bool
 
@@ -119,7 +119,7 @@ struct ToolPreferences: Codable, Equatable {
     }
 }
 
-struct OrbitConfig: Codable, Equatable {
+struct OrbitConfig: Codable, Equatable, Sendable {
     var version: Int = 1
     var notificationsEnabled: Bool = true
     var showDockIconWhenWindowOpen: Bool = true

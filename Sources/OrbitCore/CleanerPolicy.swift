@@ -6,7 +6,7 @@ public enum CleanerPolicy {
         targetID == "claudeCode" || targetID == "cargo"
     }
 
-    /// Never follow a symbolic link or accept traversal names; Cargo cleanup is limited to downloaded crate archives.
+    /// Never follow a symbolic link or accept traversal/control-char names; Cargo cleanup is limited to downloaded crate archives.
     public static func isAllowedFile(targetID: String, name: String, isSymbolicLink: Bool) -> Bool {
         guard !isSymbolicLink,
               supportsDirectCleanup(targetID: targetID),
@@ -14,7 +14,8 @@ public enum CleanerPolicy {
               name != ".",
               name != "..",
               !name.contains("/"),
-              !name.contains("\0") else { return false }
+              !name.contains("\0"),
+              !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else { return false }
         return targetID != "cargo" || isCargoCrateArchive(name: name)
     }
 

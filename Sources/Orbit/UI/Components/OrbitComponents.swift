@@ -63,30 +63,16 @@ struct ToolHeaderView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 14) {
-                ToolIconBadge(symbolName: tool.symbolName, color: tool.accentColor, size: 42)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text(tool.title)
-                            .font(.title2.weight(.semibold))
-                            .layoutPriority(1)
-                        StatusPill(health: store.health(for: tool))
-                    }
-                    Text(tool.subtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 14) {
+                    headerIdentity
+                    Spacer(minLength: 12)
+                    activationToggle.fixedSize()
                 }
-
-                Spacer(minLength: 12)
-
-                Toggle(tool.activationLabel, isOn: Binding(
-                    get: { store.isEnabled(tool) },
-                    set: { store.setEnabled($0, for: tool) }
-                ))
-                .toggleStyle(.switch)
-                .help(store.isEnabled(tool) ? "Turn off \(tool.activationLabel.lowercased())" : "Turn on \(tool.activationLabel.lowercased())")
+                VStack(alignment: .leading, spacing: 10) {
+                    headerIdentity
+                    activationToggle
+                }
             }
 
             if let explanation {
@@ -97,6 +83,34 @@ struct ToolHeaderView: View {
             }
         }
         .padding(.bottom, 4)
+    }
+
+    private var headerIdentity: some View {
+        HStack(alignment: .center, spacing: 14) {
+            ToolIconBadge(symbolName: tool.symbolName, color: tool.accentColor, size: 42)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(tool.title)
+                        .font(.title2.weight(.semibold))
+                        .layoutPriority(1)
+                    StatusPill(health: store.health(for: tool))
+                }
+                Text(tool.subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+    }
+
+    private var activationToggle: some View {
+        Toggle(tool.activationLabel, isOn: Binding(
+            get: { store.isEnabled(tool) },
+            set: { store.setEnabled($0, for: tool) }
+        ))
+        .toggleStyle(.switch)
+        .help(store.isEnabled(tool) ? "Turn off \(tool.activationLabel.lowercased())" : "Turn on \(tool.activationLabel.lowercased())")
     }
 }
 
@@ -122,12 +136,14 @@ struct MenuBarPinToggle: View {
     @EnvironmentObject private var store: OrbitStore
     let tool: ToolID
 
+    private let hintText = "Adds a shortcut to the menu bar. Hiding it does not turn the tool off."
+
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Label("Show in Orbit menu", systemImage: "menubar.rectangle")
                     .font(.subheadline.weight(.medium))
-                Text("Adds a shortcut to the menu bar. Hiding it does not turn the tool off.")
+                Text(hintText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -138,7 +154,8 @@ struct MenuBarPinToggle: View {
             ))
             .toggleStyle(.switch)
             .labelsHidden()
-            .accessibilityLabel("Show \(tool.title) in Orbit Menu Bar")
+            .accessibilityLabel("Show \(tool.title) in Orbit menu")
+            .accessibilityHint(hintText)
         }
     }
 }
@@ -152,5 +169,59 @@ extension ToolID {
         case .upgrade: return "Automatic checks"
         case .cleaner: return "Automatic cleanup"
         }
+    }
+}
+
+@MainActor
+enum ToolSummaryFormatter {
+    static func cleanerSummary(store: OrbitStore, fallbackWhenOff: String) -> String {
+        let cleaner = store.cleaner
+        let rawHealth = store.serviceHealth(for: .cleaner)
+        if rawHealth.isBusy { return rawHealth.label }
+        if cleaner.lastRunWasCancelled {
+            return cleaner.lastActionWasClean
+                ? "Cleanup cancelled; some files may have been removed."
+                : "Scan cancelled."
+        }
+        let selectedReports = cleaner.reports.filter { store.config.cleaner.isTargetEnabled($0.id) }
+        let errorCount = selectedReports.reduce(0) { $0 + $1.errorCount }
+        let skippedBusy = selectedReports.contains { $0.skippedBecauseBusy }
+
+        if cleaner.lastActionWasClean {
+            if cleaner.lastCleanedBytes > 0 {
+                let verb = cleaner.lastCleanedMovedToTrash == true ? "Moved to Trash" : "Cleaned"
+                let base = "\(verb) \(ByteCountFormatter.string(fromByteCount: cleaner.lastCleanedBytes, countStyle: .file))"
+                if errorCount > 0 {
+                    return "\(base) · \(errorCount) error\(errorCount == 1 ? "" : "s")"
+                }
+                return base
+            }
+            if errorCount > 0 {
+                return "Some files couldn't be removed."
+            }
+            if skippedBusy {
+                return "Skipped — app appears to be running."
+            }
+            return "Scan again to check for old files."
+        }
+
+        let selected = Set(cleaner.availableTargets.filter { store.config.cleaner.isTargetEnabled($0) })
+        let clampedMinDays = max(1, store.config.cleaner.minUnusedDays)
+        guard cleaner.lastScannedMinDays == clampedMinDays,
+              cleaner.lastScannedTargets == selected else {
+            return store.isEnabled(.cleaner) ? "Scan to check for old files." : fallbackWhenOff
+        }
+        let bytes = selectedReports.reduce(Int64(0)) { $0 + $1.remainingBytes }
+        if bytes > 0 {
+            let formatted = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            return "\(formatted) ready to clean"
+        }
+        if errorCount > 0 {
+            return "Some items couldn't be scanned."
+        }
+        if skippedBusy {
+            return "Skipped — app appears to be running."
+        }
+        return store.isEnabled(.cleaner) ? rawHealth.label : fallbackWhenOff
     }
 }

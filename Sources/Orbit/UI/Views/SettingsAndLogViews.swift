@@ -11,7 +11,7 @@ struct ActivityLogView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Activity Log")
-                        .font(.title2.weight(.semibold))
+                        .font(.largeTitle.weight(.bold))
                     Text("A history of syncs, updates, cleanups, and status changes.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -47,7 +47,7 @@ struct ActivityLogView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 20)
                 } else {
-                    VStack(alignment: .leading, spacing: 8) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(logger.entries) { entry in
                             HStack(alignment: .top, spacing: 12) {
                                 Text(entry.timestamp.formatted(date: .abbreviated, time: .shortened))
@@ -90,7 +90,7 @@ struct ActivityLogView: View {
 
     private func color(for level: LogEntry.Level) -> Color {
         switch level {
-        case .info: return OrbitTheme.orbitAccent
+        case .info: return .secondary
         case .warning: return OrbitTheme.statusAmber
         case .error: return OrbitTheme.alertCoral
         }
@@ -99,15 +99,26 @@ struct ActivityLogView: View {
 
 struct SettingsView: View {
     @EnvironmentObject private var store: OrbitStore
+    @ObservedObject private var notifications = NotificationService.shared
     @State private var loginStatusMessage: String?
     @State private var loginEnabled = LaunchAtLogin.isEnabled
     @State private var loginRequiresApproval = LaunchAtLogin.requiresApproval
+    @State private var configExists = false
+
+    private var appVersionLine: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+        if let build, !build.isEmpty {
+            return "Orbit \(short) (build \(build))"
+        }
+        return "Orbit \(short)"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Settings")
-                    .font(.title2.weight(.semibold))
+                    .font(.largeTitle.weight(.bold))
                 Text("Startup, notifications, and the menu bar.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -130,7 +141,7 @@ struct SettingsView: View {
                                         ? "Approval needed in System Settings → General → Login Items."
                                         : nil
                                 case .failure(let error):
-                                    refreshLoginStatus()
+                                    refreshLoginStatus(clearMessage: false)
                                     loginStatusMessage = "Couldn't change login item: \(error.localizedDescription)"
                                 }
                             }
@@ -173,19 +184,35 @@ struct SettingsView: View {
                         }
                     }
 
-                    Toggle(isOn: Binding(
-                        get: { store.config.notificationsEnabled },
-                        set: {
-                            store.config.notificationsEnabled = $0
-                            if $0 { NotificationService.shared.requestAuthorizationIfNeeded() }
-                            ConfigStore.save(store.config)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle(isOn: Binding(
+                            get: { store.config.notificationsEnabled },
+                            set: {
+                                store.config.notificationsEnabled = $0
+                                if $0 { NotificationService.shared.requestAuthorizationIfNeeded() }
+                                ConfigStore.save(store.config)
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Notifications")
+                                Text("Alerts you about waiting or downloaded macOS updates.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                    )) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Notifications")
-                            Text("Alerts you about waiting or downloaded macOS updates.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        if store.config.notificationsEnabled && notifications.authorizationStatus == .denied {
+                            HStack(spacing: 8) {
+                                Image(systemName: "bell.slash")
+                                    .foregroundStyle(OrbitTheme.statusAmber)
+                                    .accessibilityHidden(true)
+                                Text("Notifications are turned off for Orbit in System Settings.")
+                                    .font(.caption)
+                                    .foregroundStyle(OrbitTheme.statusAmber)
+                                Button("Open Notification Settings…") {
+                                    notifications.openSystemNotificationSettings()
+                                }
+                                .controlSize(.small)
+                            }
                         }
                     }
                 }
@@ -219,7 +246,7 @@ struct SettingsView: View {
                             .toggleStyle(.switch)
                             .controlSize(.small)
                             .labelsHidden()
-                            .accessibilityLabel("Show \(tool.title) in Orbit Menu Bar")
+                            .accessibilityLabel("Show \(tool.title) in Orbit menu")
                         }
                         if tool != ToolID.allCases.last {
                             Divider()
@@ -229,12 +256,11 @@ struct SettingsView: View {
             }
 
             OrbitCard {
-                let configExists = FileManager.default.fileExists(atPath: ConfigStore.configURL.path)
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Settings File")
                             .font(.subheadline.weight(.medium))
-                        Text("Saved locally on your Mac.")
+                        Text("Saved locally on your Mac · \(appVersionLine)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Text(ConfigStore.configURL.path)
@@ -255,18 +281,21 @@ struct SettingsView: View {
             }
         }
         .onAppear {
-            refreshLoginStatus()
+            refreshLoginStatus(clearMessage: true)
+            notifications.refreshAuthorizationStatus()
+            configExists = FileManager.default.fileExists(atPath: ConfigStore.configURL.path)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refreshLoginStatus()
+            refreshLoginStatus(clearMessage: true)
+            notifications.refreshAuthorizationStatus()
+            configExists = FileManager.default.fileExists(atPath: ConfigStore.configURL.path)
         }
     }
 
-    private func refreshLoginStatus() {
+    private func refreshLoginStatus(clearMessage: Bool) {
         loginEnabled = LaunchAtLogin.isEnabled
         loginRequiresApproval = LaunchAtLogin.requiresApproval
-        if !loginRequiresApproval,
-           loginStatusMessage == "Approval needed in System Settings → General → Login Items." {
+        if clearMessage && !loginRequiresApproval {
             loginStatusMessage = nil
         }
     }

@@ -49,7 +49,7 @@ Upgrade later with `brew update && brew upgrade --cask nhm7/orbit/orbit`. Use th
 
 ### First launch
 
-Release builds may be ad-hoc signed rather than signed with an Apple Developer ID, and are not notarized by the build process. macOS may block them because Apple cannot verify the developer or check the app for malicious software. Only continue if you trust the download and its source.
+Release builds may be ad-hoc signed rather than signed with an Apple Developer ID, and are not notarized by the build process. macOS may block them because Apple cannot verify the developer or check the app for malicious software. Only continue if you trust the download and its source. Upgrading an ad-hoc signed build may prompt again for macOS Keychain access.
 
 1. Try to open Orbit from Applications and dismiss the warning.
 2. Open **System Settings → Privacy & Security**, scroll down, and select **Open Anyway** if it is offered.
@@ -73,7 +73,7 @@ Outputs `dist/Orbit-<version>-arm64-macos.zip` and `dist/Orbit-<version>-arm64.d
 ./Scripts/test_local.sh
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs a sequential pipeline (`validate` → `macos` tests and build; `main` pushes also release and update the Homebrew Cask). Outdated PR runs cancel automatically, while `main` release runs run to completion.
+GitHub Actions (`.github/workflows/ci.yml`) runs a sequential pipeline (`validate` → read-only `macos` tests/build → `main`-only `release` packaging, GitHub Release, and Homebrew Cask update). Outdated PR runs cancel automatically, while `main` release runs run to completion.
 
 ## Documentation
 
@@ -86,7 +86,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs a sequential pipeline (`validat
 
 Orbit has no telemetry or Orbit cloud backend. It does contact Google when you connect Drive, and contacts the relevant update services when checking for updates. Google sign-in requests access to your entire Drive, even if you select one folder to sync. You can disconnect from Orbit and revoke its access in your Google account.
 
-Settings are stored at `~/Library/Application Support/Orbit/config.json`; Google credentials and tokens are stored in macOS Keychain. Activity logs are stored at `~/Library/Logs/Orbit/` and may include error details and file paths. Clearing the activity list in the app does not delete the saved log files.
+Settings are stored at `~/Library/Application Support/Orbit/config.json`, sync baselines at `~/Library/Application Support/Orbit/manifests/`, and Google credentials/tokens in macOS Keychain. Activity logs are stored at `~/Library/Logs/Orbit/` and may include error details and file paths. Clearing the activity list in the app does not delete the saved log files.
 
 ## License
 

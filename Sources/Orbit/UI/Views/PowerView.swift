@@ -86,6 +86,11 @@ struct PowerView: View {
                                     store.applyService(.power, preservePowerDeadline: true)
                                 }
                             ))
+                            if !store.config.power.preventSystemSleep && !store.config.power.preventDisplaySleep {
+                                Text("Turn on at least one option above so Keep Awake can prevent sleep.")
+                                    .font(.caption)
+                                    .foregroundStyle(OrbitTheme.statusAmber)
+                            }
                         }
 
                         Divider()
@@ -138,6 +143,17 @@ struct PowerView: View {
                             .disabled(store.power.isRefreshingSnapshot)
                         }
 
+                        if store.power.snapshotReadFailed {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .foregroundStyle(OrbitTheme.statusAmber)
+                                    .accessibilityHidden(true)
+                                Text("Couldn't read plugged-in power settings from macOS. Click Refresh to try again.")
+                                    .font(.caption)
+                                    .foregroundStyle(OrbitTheme.statusAmber)
+                            }
+                        }
+
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                             metricBox("Mac sleeps", store.power.pmsetSnapshot.sleepMinutes)
                             metricBox("Disks sleep", store.power.pmsetSnapshot.diskSleepMinutes)
@@ -157,7 +173,7 @@ struct PowerView: View {
                                 }
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(OrbitTheme.powerOrange)
+                            .tint(OrbitTheme.powerButtonTint)
                             .disabled(store.power.isApplyingSystemProfile)
 
                             Button(store.power.hasSavedACSnapshot ? "Restore Previous Settings…" : "Set Suggested Defaults…") {
@@ -167,13 +183,21 @@ struct PowerView: View {
                         }
 
                         if let feedback = store.power.systemProfileFeedback {
-                            Text(feedback)
-                                .font(.caption)
-                                .foregroundStyle(store.power.systemProfileIsError ? OrbitTheme.alertCoral : .secondary)
+                            HStack(spacing: 6) {
+                                Image(systemName: store.power.systemProfileIsError ? "exclamationmark.circle.fill" : "checkmark.circle")
+                                    .foregroundStyle(store.power.systemProfileIsError ? OrbitTheme.alertCoral : .secondary)
+                                    .accessibilityHidden(true)
+                                Text(feedback)
+                                    .font(.caption)
+                                    .foregroundStyle(store.power.systemProfileIsError ? OrbitTheme.alertCoral : .secondary)
+                            }
                         }
 
                         DisclosureGroup("Show Terminal command", isExpanded: $showTerminalCommand) {
                             VStack(alignment: .leading, spacing: 8) {
+                                Text("Running this command manually will not save a backup for Orbit's Restore button.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                                 Text(PowerManager.recommendedAlwaysOnCommand)
                                     .font(.system(.caption, design: .monospaced))
                                     .foregroundStyle(.secondary)
@@ -203,6 +227,8 @@ struct PowerView: View {
                 .onChange(of: showPermanentSettings) { _, expanded in
                     if expanded {
                         Task { await store.power.refreshSystemPowerSnapshot() }
+                    } else {
+                        store.power.systemProfileFeedback = nil
                     }
                 }
             }
@@ -210,6 +236,10 @@ struct PowerView: View {
             OrbitCard {
                 MenuBarPinToggle(tool: .power)
             }
+        }
+        .onDisappear {
+            copyResetWorkItem?.cancel()
+            copyResetWorkItem = nil
         }
         .confirmationDialog(
             "Turn On 24×7 Mode?",
@@ -221,7 +251,7 @@ struct PowerView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Orbit saves your current plugged-in settings first, then updates plugged-in power to:\n• Never put the Mac or disks to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut")
+            Text("Orbit backs up your current plugged-in settings first (aborting if backup fails), then updates plugged-in power to:\n• Never put the Mac or disks to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut")
         }
         .confirmationDialog(
             store.power.hasSavedACSnapshot ? "Restore Previous Power Settings?" : "Set Suggested Power Defaults?",
@@ -233,10 +263,22 @@ struct PowerView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(store.power.hasSavedACSnapshot
-                 ? "Restores the plugged-in power settings saved before 24×7 Mode was turned on."
-                 : "When plugged in, the Mac, disks and screen will sleep after 10 minutes. Wake over network and automatic restart will be turned off. No prior backup was found.")
+            Text(restoreConfirmMessage)
         }
+    }
+
+    private var restoreConfirmMessage: String {
+        guard let snapshot = store.power.savedACSnapshot else {
+            return "When plugged in, the Mac, disks and screen will sleep after 10 minutes. Wake over network and automatic restart will be turned off. No prior backup was found."
+        }
+        let parts: [String] = [
+            snapshot.sleep.map { "sleep \($0 == 0 ? "Never" : "\($0)m")" },
+            snapshot.disksleep.map { "disk \($0 == 0 ? "Never" : "\($0)m")" },
+            snapshot.displaysleep.map { "screen \($0 == 0 ? "Never" : "\($0)m")" },
+            snapshot.womp.map { "wake on network \($0 == 1 ? "On" : "Off")" },
+            snapshot.autorestart.map { "auto-restart \($0 == 1 ? "On" : "Off")" }
+        ].compactMap { $0 }
+        return "Restores the plugged-in settings saved \(snapshot.capturedAt.formatted(date: .abbreviated, time: .shortened)): \(parts.joined(separator: ", "))."
     }
 
     private func metricBox(_ label: String, _ value: String) -> some View {

@@ -39,12 +39,12 @@ jobs:
           ./Scripts/test_local.sh
 
   macos:
-    name: Test, Build & Release (macOS)
+    name: Test & Build (macOS)
     needs: validate
     runs-on: macos-26
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout repository (SHA-256 compatible)
         env:
@@ -64,17 +64,62 @@ jobs:
       - name: Run XCTest suite (OrbitCoreTests)
         run: swift test
 
-      - name: Build release binary (PR check)
-        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+      - name: Build release binary (arm64)
         run: swift build -c release --arch arm64
 
-      - name: Determine version
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  release:
+    name: Package, Release & Update Cask
+    needs: macos
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -rf ./* ./.??* 2>/dev/null || true
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" \
+            fetch --depth 1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Determine version (skip if older than latest semver tag)
         id: ver
-        run: echo "version=0.1.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CANDIDATE="0.1.${{ github.run_number }}"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" \
+            fetch --tags --force origin || true
+          python3 - <<'PY'
+          import os, re, subprocess
+          candidate = os.environ.get("CANDIDATE", "0.1.0")
+          cand_tuple = tuple(int(p) for p in candidate.split("."))
+          tags = subprocess.check_output(["git", "tag", "--list", "v*.*.*"], text=True).splitlines()
+          highest = (0, 0, 0)
+          for tag in tags:
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag.strip())
+              if m:
+                  val = tuple(int(x) for x in m.groups())
+                  if val > highest:
+                      highest = val
+          should_release = cand_tuple > highest
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={candidate}\n")
+              out.write(f"should_release={'true' if should_release else 'false'}\n")
+          if not should_release:
+              print(f"::warning::Skipping auto-release v{candidate} because higher tag v{highest[0]}.{highest[1]}.{highest[2]} already exists. Use Manual Release or update ci.yml base version.")
+          PY
+        shell: bash
 
       - name: Build Apple Silicon Orbit.app & DMG
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.ver.outputs.should_release == 'true'
         env:
           VERSION: ${{ steps.ver.outputs.version }}
           BUILD_NUMBER: ${{ github.run_number }}
@@ -83,7 +128,7 @@ jobs:
           ./Scripts/build_app.sh
 
       - name: Read SHA256
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.ver.outputs.should_release == 'true'
         id: sha
         env:
           VERSION: ${{ steps.ver.outputs.version }}
@@ -92,7 +137,7 @@ jobs:
           echo "sha256=${HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.ver.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}
@@ -107,7 +152,7 @@ jobs:
             dist/Orbit-${{ steps.ver.outputs.version }}-arm64-macos.zip.sha256
 
       - name: Update Homebrew Cask
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.ver.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.ver.outputs.version }}

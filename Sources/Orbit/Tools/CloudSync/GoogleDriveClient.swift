@@ -20,9 +20,11 @@ struct RemoteDriveFile: Equatable, Sendable {
 enum GoogleDriveAPIError: LocalizedError {
     case httpError(Int, String)
     case invalidResponse
+    case incompleteListing
     case unsafePath(String)
     case duplicateName(String)
     case localFileChanged
+    case remoteFileChanged(String)
 
     var errorDescription: String? {
         switch self {
@@ -30,20 +32,25 @@ enum GoogleDriveAPIError: LocalizedError {
             return "Google Drive API error (\(code)): \(message)"
         case .invalidResponse:
             return "Received an unexpected response from Google Drive."
+        case .incompleteListing:
+            return "Google Drive returned an incomplete folder listing. Try syncing again."
         case .unsafePath(let name):
             return "A Drive item has an unsafe name: \(name)"
         case .duplicateName(let name):
             return "Drive has conflicting item names: \(name). Rename them before syncing."
         case .localFileChanged:
             return "A local file changed during sync; it was left in place."
+        case .remoteFileChanged(let name):
+            return "'\(name)' changed on Google Drive during sync; it will retry next pass."
         }
     }
 }
 
 /// Zero-dependency Google Drive REST API v3 client using streaming URLSession transfers,
-/// query escaping, duplicate detection, retry/backoff on 429/5xx, and safe path validation.
+/// query escaping, duplicate detection, 401 token refresh, retry/backoff, and safe path validation.
 enum GoogleDriveClient {
     static let folderMimeType = "application/vnd.google-apps.folder"
+    typealias TokenRefresher = @Sendable () async throws -> String
 
     private static let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -56,7 +63,11 @@ enum GoogleDriveClient {
 
     // MARK: - Folder Browsing
 
-    static func listFolders(parentID: String = "root", accessToken: String) async throws -> [RemoteDriveFolder] {
+    static func listFolders(
+        parentID: String = "root",
+        accessToken: String,
+        tokenRefresher: TokenRefresher? = nil
+    ) async throws -> [RemoteDriveFolder] {
         var folders: [RemoteDriveFolder] = []
         var pageToken: String?
         let safeParent = DriveHelpers.escapeQueryLiteral(parentID)
@@ -77,7 +88,7 @@ enum GoogleDriveClient {
             comps.queryItems = items
             guard let url = comps.url else { throw GoogleDriveAPIError.invalidResponse }
 
-            let (data, _) = try await authorizedRequest(url: url, accessToken: accessToken)
+            let (data, _) = try await authorizedRequest(url: url, accessToken: accessToken, tokenRefresher: tokenRefresher)
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let files = json["files"] as? [[String: Any]] else {
                 throw GoogleDriveAPIError.invalidResponse
@@ -105,6 +116,7 @@ enum GoogleDriveClient {
     static func listTree(
         rootFolderID: String,
         accessToken: String,
+        tokenRefresher: TokenRefresher? = nil,
         shouldExclude: (String) -> Bool
     ) async throws -> (files: [String: RemoteDriveFile], folderIDs: [String: String], nativePaths: Set<String>) {
         var filesMap: [String: RemoteDriveFile] = [:]
@@ -131,7 +143,7 @@ enum GoogleDriveClient {
                 }
                 var items = [
                     URLQueryItem(name: "q", value: "'\(safeParent)' in parents and trashed = false"),
-                    URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,mimeType,modifiedTime,size,md5Checksum)"),
+                    URLQueryItem(name: "fields", value: "nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,size,md5Checksum)"),
                     URLQueryItem(name: "pageSize", value: "1000")
                 ]
                 if let pageToken {
@@ -140,10 +152,13 @@ enum GoogleDriveClient {
                 comps.queryItems = items
                 guard let url = comps.url else { throw GoogleDriveAPIError.invalidResponse }
 
-                let (data, _) = try await authorizedRequest(url: url, accessToken: accessToken)
+                let (data, _) = try await authorizedRequest(url: url, accessToken: accessToken, tokenRefresher: tokenRefresher)
                 guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let entries = json["files"] as? [[String: Any]] else {
                     throw GoogleDriveAPIError.invalidResponse
+                }
+                if (json["incompleteSearch"] as? Bool) == true {
+                    throw GoogleDriveAPIError.incompleteListing
                 }
 
                 for entry in entries {
@@ -171,6 +186,17 @@ enum GoogleDriveClient {
                         continue
                     }
 
+                    // Some third-party Drive items have no stored binary blob (`size` omitted); skip safely
+                    // without letting duplicate sizeless items abort sync.
+                    if mimeType != folderMimeType && (entry["size"] as? String) == nil {
+                        if seenRegularPaths.contains(canonicalPath) {
+                            throw GoogleDriveAPIError.duplicateName(relativePath)
+                        }
+                        nativeCanonicalPaths.insert(canonicalPath)
+                        nativePaths.insert(relativePath)
+                        continue
+                    }
+
                     guard !nativeCanonicalPaths.contains(canonicalPath),
                           seenRegularPaths.insert(canonicalPath).inserted else {
                         throw GoogleDriveAPIError.duplicateName(relativePath)
@@ -183,14 +209,8 @@ enum GoogleDriveClient {
                         }
                         continue
                     }
-                    // Some third-party Drive items have no stored binary blob (`size` omitted); skip safely.
-                    guard let sizeString = entry["size"] as? String else {
-                        nativeCanonicalPaths.insert(canonicalPath)
-                        seenRegularPaths.remove(canonicalPath)
-                        nativePaths.insert(relativePath)
-                        continue
-                    }
-                    guard let modStr = entry["modifiedTime"] as? String,
+                    guard let sizeString = entry["size"] as? String,
+                          let modStr = entry["modifiedTime"] as? String,
                           let modifiedTime = DriveHelpers.parseRFC3339(modStr),
                           let size = Int64(sizeString), size >= 0 else {
                         throw GoogleDriveAPIError.invalidResponse
@@ -215,11 +235,14 @@ enum GoogleDriveClient {
 
     // MARK: - Changes API (Paginated)
 
-    static func getStartPageToken(accessToken: String) async throws -> String {
+    static func getStartPageToken(
+        accessToken: String,
+        tokenRefresher: TokenRefresher? = nil
+    ) async throws -> String {
         guard let url = URL(string: "https://www.googleapis.com/drive/v3/changes/startPageToken") else {
             throw GoogleDriveAPIError.invalidResponse
         }
-        let (data, _) = try await authorizedRequest(url: url, accessToken: accessToken)
+        let (data, _) = try await authorizedRequest(url: url, accessToken: accessToken, tokenRefresher: tokenRefresher)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let token = json["startPageToken"] as? String,
               !token.isEmpty else {
@@ -228,7 +251,11 @@ enum GoogleDriveClient {
         return token
     }
 
-    static func checkForChanges(since startToken: String, accessToken: String) async throws -> (hasChanges: Bool, newPageToken: String) {
+    static func checkForChanges(
+        since startToken: String,
+        accessToken: String,
+        tokenRefresher: TokenRefresher? = nil
+    ) async throws -> (hasChanges: Bool, newPageToken: String) {
         var pageToken: String? = startToken
         var finalToken = startToken
         var foundChanges = false
@@ -245,7 +272,7 @@ enum GoogleDriveClient {
                 URLQueryItem(name: "pageSize", value: "100")
             ]
             guard let url = comps.url else { throw GoogleDriveAPIError.invalidResponse }
-            let (data, _) = try await authorizedRequest(url: url, accessToken: accessToken)
+            let (data, _) = try await authorizedRequest(url: url, accessToken: accessToken, tokenRefresher: tokenRefresher)
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw GoogleDriveAPIError.invalidResponse
             }
@@ -276,6 +303,7 @@ enum GoogleDriveClient {
         to destination: URL,
         modifiedTime: Date,
         accessToken: String,
+        tokenRefresher: TokenRefresher? = nil,
         expectedLocal: SyncFileSnapshot? = nil,
         expectedSize: Int64? = nil
     ) async throws {
@@ -289,7 +317,7 @@ enum GoogleDriveClient {
         var request = URLRequest(url: url)
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
 
-        let (tempDownloadedURL, http) = try await downloadWithRetry(request)
+        let (tempDownloadedURL, http) = try await downloadWithRetry(request, tokenRefresher: tokenRefresher)
         let fm = FileManager.default
         let dir = destination.deletingLastPathComponent()
         let staged = dir.appendingPathComponent(".\(UUID().uuidString).orbit-tmp")
@@ -298,9 +326,10 @@ enum GoogleDriveClient {
             try? fm.removeItem(at: staged)
         }
 
-        // Refuse to replace a symlink or directory at destination.
-        if let vals = try? destination.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]),
-           vals.isSymbolicLink == true || vals.isDirectory == true {
+        // Refuse to replace a symlink or directory at destination (using uncached lstat via attributesOfItem).
+        if let attrs = try? fm.attributesOfItem(atPath: destination.path),
+           let type = attrs[.type] as? FileAttributeType,
+           type == .typeSymbolicLink || type == .typeDirectory {
             throw GoogleDriveAPIError.unsafePath(destination.lastPathComponent)
         }
 
@@ -334,7 +363,8 @@ enum GoogleDriveClient {
         _ relativeDir: String,
         rootFolderID: String,
         folderCache: inout [String: String],
-        accessToken: String
+        accessToken: String,
+        tokenRefresher: TokenRefresher? = nil
     ) async throws -> String {
         if relativeDir.isEmpty { return rootFolderID }
         if let existing = folderCache[relativeDir] { return existing }
@@ -352,14 +382,19 @@ enum GoogleDriveClient {
                 parentID = existing
                 continue
             }
-            let createdID = try await createFolder(name: part, parentID: parentID, accessToken: accessToken)
+            let createdID = try await createFolder(name: part, parentID: parentID, accessToken: accessToken, tokenRefresher: tokenRefresher)
             folderCache[currentPath] = createdID
             parentID = createdID
         }
         return parentID
     }
 
-    static func createFolder(name: String, parentID: String, accessToken: String) async throws -> String {
+    static func createFolder(
+        name: String,
+        parentID: String,
+        accessToken: String,
+        tokenRefresher: TokenRefresher? = nil
+    ) async throws -> String {
         guard let url = URL(string: "https://www.googleapis.com/drive/v3/files?fields=id") else {
             throw GoogleDriveAPIError.invalidResponse
         }
@@ -374,14 +409,39 @@ enum GoogleDriveClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: metadata)
 
-        // Do not retry non-idempotent folder creation to avoid duplicates on transient 5xx after creation.
-        let (data, _) = try await performWithRetry(request, maxAttempts: 1)
+        // Do not retry non-idempotent folder creation on 5xx to avoid duplicates (401 refresh is safe because auth rejected before creation).
+        let (data, _) = try await performWithRetry(request, maxAttempts: 1, tokenRefresher: tokenRefresher)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let id = json["id"] as? String,
               !id.isEmpty else {
             throw GoogleDriveAPIError.invalidResponse
         }
         return id
+    }
+
+    private static func verifyRemoteUnchanged(
+        fileID: String,
+        name: String,
+        expectedModified: Date,
+        accessToken: String,
+        tokenRefresher: TokenRefresher?
+    ) async throws {
+        let encodedID = DriveHelpers.encodePathSegment(fileID)
+        guard let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(encodedID)?fields=trashed,modifiedTime") else {
+            throw GoogleDriveAPIError.invalidResponse
+        }
+        let (data, _) = try await authorizedRequest(url: url, accessToken: accessToken, tokenRefresher: tokenRefresher)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw GoogleDriveAPIError.invalidResponse
+        }
+        if (json["trashed"] as? Bool) == true {
+            throw GoogleDriveAPIError.remoteFileChanged(name)
+        }
+        guard let modStr = json["modifiedTime"] as? String,
+              let remoteModified = DriveHelpers.parseRFC3339(modStr),
+              abs(remoteModified.timeIntervalSince(expectedModified)) < 2.0 else {
+            throw GoogleDriveAPIError.remoteFileChanged(name)
+        }
     }
 
     /// Uses Google Drive's resumable upload protocol with `URLSession.upload(for:fromFile:)`
@@ -392,29 +452,38 @@ enum GoogleDriveClient {
         name: String,
         parentID: String,
         existingFileID: String?,
+        expectedRemoteModified: Date? = nil,
         modifiedTime: Date,
-        accessToken: String
-    ) async throws -> Date? {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        accessToken: String,
+        tokenRefresher: TokenRefresher? = nil
+    ) async throws -> (id: String?, modifiedTime: Date?, md5Checksum: String?) {
+        if let existingFileID, let expectedRemoteModified {
+            try await verifyRemoteUnchanged(
+                fileID: existingFileID,
+                name: name,
+                expectedModified: expectedRemoteModified,
+                accessToken: accessToken,
+                tokenRefresher: tokenRefresher
+            )
+        }
 
         var metadata: [String: Any] = [
             "name": name,
-            "modifiedTime": iso.string(from: modifiedTime)
+            "modifiedTime": DriveHelpers.formatRFC3339(modifiedTime)
         ]
 
         let initURL: URL
         let method: String
         if let existingFileID {
             let encodedID = DriveHelpers.encodePathSegment(existingFileID)
-            guard let url = URL(string: "https://www.googleapis.com/upload/drive/v3/files/\(encodedID)?uploadType=resumable&fields=id,modifiedTime,size") else {
+            guard let url = URL(string: "https://www.googleapis.com/upload/drive/v3/files/\(encodedID)?uploadType=resumable&fields=id,modifiedTime,size,md5Checksum") else {
                 throw GoogleDriveAPIError.invalidResponse
             }
             initURL = url
             method = "PATCH"
         } else {
             metadata["parents"] = [parentID]
-            guard let url = URL(string: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,modifiedTime,size") else {
+            guard let url = URL(string: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,modifiedTime,size,md5Checksum") else {
                 throw GoogleDriveAPIError.invalidResponse
             }
             initURL = url
@@ -432,7 +501,7 @@ enum GoogleDriveClient {
         }
         initRequest.httpBody = try JSONSerialization.data(withJSONObject: metadata)
 
-        let (_, initResponse) = try await performWithRetry(initRequest)
+        let (_, initResponse) = try await performWithRetry(initRequest, tokenRefresher: tokenRefresher)
         guard let sessionURLString = initResponse.value(forHTTPHeaderField: "Location"),
               let sessionURL = URL(string: sessionURLString),
               sessionURL.scheme?.lowercased() == "https",
@@ -445,6 +514,7 @@ enum GoogleDriveClient {
         uploadRequest.httpMethod = "PUT"
         uploadRequest.setValue(mimeType, forHTTPHeaderField: "Content-Type")
 
+        try Task.checkCancellation()
         let (data, response) = try await session.upload(for: uploadRequest, fromFile: localURL)
         guard let http = response as? HTTPURLResponse else {
             throw GoogleDriveAPIError.invalidResponse
@@ -453,27 +523,50 @@ enum GoogleDriveClient {
             let msg = parseErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
             throw GoogleDriveAPIError.httpError(http.statusCode, msg)
         }
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let modStr = json["modifiedTime"] as? String {
-            return DriveHelpers.parseRFC3339(modStr)
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let remoteID = json["id"] as? String
+            let modDate = (json["modifiedTime"] as? String).flatMap(DriveHelpers.parseRFC3339)
+            let md5 = json["md5Checksum"] as? String
+            return (remoteID, modDate, md5)
         }
-        return nil
+        return (nil, nil, nil)
     }
 
-    // MARK: - HTTP Helper with Backoff on 429 / 403 Rate Limit / 5xx
+    // MARK: - HTTP Helper with 401 Refresh & Backoff on 429 / 403 Rate Limit / 5xx / Transient URLErrors
 
-    private static func authorizedRequest(url: URL, accessToken: String) async throws -> (Data, HTTPURLResponse) {
+    private static func authorizedRequest(
+        url: URL,
+        accessToken: String,
+        tokenRefresher: TokenRefresher?
+    ) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url)
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        return try await performWithRetry(request)
+        return try await performWithRetry(request, tokenRefresher: tokenRefresher)
     }
 
-    private static func downloadWithRetry(_ request: URLRequest, maxAttempts: Int = 3) async throws -> (URL, HTTPURLResponse) {
+    private static func downloadWithRetry(
+        _ initialRequest: URLRequest,
+        maxAttempts: Int = 3,
+        tokenRefresher: TokenRefresher? = nil
+    ) async throws -> (URL, HTTPURLResponse) {
+        var request = initialRequest
         var attempt = 0
+        var refreshedToken = false
         while true {
             attempt += 1
             try Task.checkCancellation()
-            let (tempURL, response) = try await session.download(for: request)
+            let tempURL: URL
+            let response: URLResponse
+            do {
+                (tempURL, response) = try await session.download(for: request)
+            } catch {
+                if isTransientNetworkError(error) && attempt < maxAttempts {
+                    let delay = min(30, Double(1 << (attempt - 1)) + Double.random(in: 0...0.5))
+                    try await Task.sleep(for: .seconds(delay))
+                    continue
+                }
+                throw error
+            }
             guard let http = response as? HTTPURLResponse else {
                 try? FileManager.default.removeItem(at: tempURL)
                 throw GoogleDriveAPIError.invalidResponse
@@ -483,6 +576,13 @@ enum GoogleDriveClient {
             }
             let errData = readPrefix(of: tempURL, maxBytes: 65_536)
             try? FileManager.default.removeItem(at: tempURL)
+            if http.statusCode == 401, !refreshedToken, let tokenRefresher {
+                refreshedToken = true
+                let fresh = try await tokenRefresher()
+                request.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
+                attempt -= 1
+                continue
+            }
             if isRetryable(statusCode: http.statusCode, data: errData) && attempt < maxAttempts {
                 let delay = retryDelaySeconds(attempt: attempt, response: http)
                 try await Task.sleep(for: .seconds(delay))
@@ -493,17 +593,41 @@ enum GoogleDriveClient {
         }
     }
 
-    private static func performWithRetry(_ request: URLRequest, maxAttempts: Int = 3) async throws -> (Data, HTTPURLResponse) {
+    private static func performWithRetry(
+        _ initialRequest: URLRequest,
+        maxAttempts: Int = 3,
+        tokenRefresher: TokenRefresher? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
+        var request = initialRequest
         var attempt = 0
+        var refreshedToken = false
         while true {
             attempt += 1
             try Task.checkCancellation()
-            let (data, response) = try await session.data(for: request)
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch {
+                if isTransientNetworkError(error) && attempt < maxAttempts {
+                    let delay = min(30, Double(1 << (attempt - 1)) + Double.random(in: 0...0.5))
+                    try await Task.sleep(for: .seconds(delay))
+                    continue
+                }
+                throw error
+            }
             guard let http = response as? HTTPURLResponse else {
                 throw GoogleDriveAPIError.invalidResponse
             }
             if (200...299).contains(http.statusCode) {
                 return (data, http)
+            }
+            if http.statusCode == 401, !refreshedToken, let tokenRefresher {
+                refreshedToken = true
+                let fresh = try await tokenRefresher()
+                request.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
+                attempt -= 1
+                continue
             }
             if isRetryable(statusCode: http.statusCode, data: data) && attempt < maxAttempts {
                 let delay = retryDelaySeconds(attempt: attempt, response: http)
@@ -512,6 +636,16 @@ enum GoogleDriveClient {
             }
             let msg = parseErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
             throw GoogleDriveAPIError.httpError(http.statusCode, msg)
+        }
+    }
+
+    private static func isTransientNetworkError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+            return true
+        default:
+            return false
         }
     }
 
@@ -525,7 +659,11 @@ enum GoogleDriveClient {
            let errors = err["errors"] as? [[String: Any]] {
             return errors.contains { item in
                 let reason = (item["reason"] as? String) ?? ""
-                return reason == "rateLimitExceeded" || reason == "userRateLimitExceeded"
+                return reason == "rateLimitExceeded"
+                    || reason == "userRateLimitExceeded"
+                    || reason == "sharingRateLimitExceeded"
+                    || reason == "backendError"
+                    || reason == "internalError"
             }
         }
         return false

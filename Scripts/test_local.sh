@@ -10,7 +10,7 @@ for script in Scripts/*.sh; do
   echo "    OK: ${script}"
 done
 
-echo "==> 2. Validating Info.plist"
+echo "==> 2. Validating Info.plist & platform constraints"
 python3 - <<'EOF'
 import pathlib, plistlib
 data = plistlib.loads(pathlib.Path("Resources/Info.plist").read_bytes())
@@ -18,7 +18,16 @@ required = ["CFBundleIdentifier", "CFBundleExecutable", "CFBundleShortVersionStr
 missing = [k for k in required if not data.get(k)]
 if missing:
     raise SystemExit(f"Missing required Info.plist keys: {missing}")
-print(f"    OK: {data['CFBundleIdentifier']} v{data['CFBundleShortVersionString']} (macOS {data['LSMinimumSystemVersion']}+)")
+min_ver = data["LSMinimumSystemVersion"]
+pkg = pathlib.Path("Package.swift").read_text(encoding="utf-8")
+cask = pathlib.Path("Casks/orbit.rb").read_text(encoding="utf-8")
+if ".macOS(.v26)" not in pkg:
+    raise SystemExit("Package.swift must target .macOS(.v26)")
+if not min_ver.startswith("26."):
+    raise SystemExit(f"Info.plist LSMinimumSystemVersion must target macOS 26+, got {min_ver}")
+if "depends_on arch: :arm64" not in cask or "depends_on macos: :tahoe" not in cask:
+    raise SystemExit("Casks/orbit.rb must declare depends_on arch: :arm64 and depends_on macos: :tahoe")
+print(f"    OK: {data['CFBundleIdentifier']} v{data['CFBundleShortVersionString']} (macOS {min_ver}+, arm64, :tahoe)")
 EOF
 
 echo "==> 3. Validating Asset Catalog JSON manifests"

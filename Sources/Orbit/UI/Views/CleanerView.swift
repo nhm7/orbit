@@ -3,6 +3,8 @@ import SwiftUI
 struct CleanerView: View {
     @EnvironmentObject private var store: OrbitStore
     @State private var showCleanConfirm = false
+    @State private var showPermanentDeleteConfirm = false
+    @State private var isRedetecting = false
     @State private var showMoreOptions = false
 
     private var detectedTargets: [CacheTargetID] {
@@ -22,11 +24,16 @@ struct CleanerView: View {
     private var isScanStale: Bool {
         guard let lastMin = store.cleaner.lastScannedMinDays else { return false }
         let selected = Set(detectedTargets.filter { store.config.cleaner.isTargetEnabled($0) })
-        return lastMin != store.config.cleaner.minUnusedDays || store.cleaner.lastScannedTargets != selected
+        return lastMin != max(1, store.config.cleaner.minUnusedDays) || store.cleaner.lastScannedTargets != selected
     }
 
     private var isBusy: Bool {
         store.isBusy(for: .cleaner)
+    }
+
+    private var dayThresholdLabel: String {
+        let days = max(1, store.config.cleaner.minUnusedDays)
+        return days == 1 ? "1 day" : "\(days) days"
     }
 
     var body: some View {
@@ -56,23 +63,39 @@ struct CleanerView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("What to clean")
                                 .font(.headline)
-                            Text("Only Claude Code temporary files and Cargo downloads are supported. Other caches are left alone. Files modified in the last \(max(1, store.config.cleaner.minUnusedDays)) days are kept.")
+                            Text("Only Claude Code temporary files and Cargo downloads are supported. Other caches are left alone. Files modified in the last \(dayThresholdLabel) are kept.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Re-detect") {
-                            Task { await store.cleaner.detectAvailableTargets() }
+                        Button {
+                            guard !isRedetecting else { return }
+                            isRedetecting = true
+                            Task {
+                                await store.cleaner.detectAvailableTargets()
+                                isRedetecting = false
+                            }
+                        } label: {
+                            if isRedetecting {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Text("Re-detect")
+                            }
                         }
                         .controlSize(.small)
-                        .disabled(isBusy)
+                        .disabled(isBusy || isRedetecting)
                     }
 
                     if detectedTargets.isEmpty {
-                        Text("No supported tool caches were found on this Mac.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 8)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("No supported tool caches were found on this Mac.")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Text("Orbit checks ~/.claude/debug, ~/.claude/shell-snapshots, and ~/.cargo/registry/cache.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 8)
                     } else {
                         ForEach(detectedTargets) { target in
                             let isChecked = store.config.cleaner.isTargetEnabled(target)
@@ -117,7 +140,14 @@ struct CleanerView: View {
 
                     Toggle(isOn: Binding(
                         get: { store.config.cleaner.moveToTrash },
-                        set: { store.config.cleaner.moveToTrash = $0; store.saveAndApply(.cleaner) }
+                        set: { newValue in
+                            if !newValue && store.config.cleaner.moveToTrash {
+                                showPermanentDeleteConfirm = true
+                            } else {
+                                store.config.cleaner.moveToTrash = newValue
+                                store.saveAndApply(.cleaner)
+                            }
+                        }
                     )) {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Move files to Trash instead of deleting right away")
@@ -198,6 +228,19 @@ struct CleanerView: View {
             await store.cleaner.detectAvailableTargets()
         }
         .confirmationDialog(
+            "Delete Files Permanently Instead of Using Trash?",
+            isPresented: $showPermanentDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Use Permanent Delete", role: .destructive) {
+                store.config.cleaner.moveToTrash = false
+                store.saveAndApply(.cleaner)
+            }
+            Button("Keep Using Trash", role: .cancel) {}
+        } message: {
+            Text("Both manual and scheduled automatic cleanups will immediately erase eligible files with no way to recover them from Trash.")
+        }
+        .confirmationDialog(
             store.config.cleaner.moveToTrash ? "Move Old Files to Trash?" : "Delete Old Files Permanently?",
             isPresented: $showCleanConfirm,
             titleVisibility: .visible
@@ -214,41 +257,52 @@ struct CleanerView: View {
                 ? ByteCountFormatter.string(fromByteCount: selectedReclaimableBytes, countStyle: .file)
                 : "old unused files"
             let action = store.config.cleaner.moveToTrash ? "moved to Trash" : "permanently deleted"
-            let days = max(1, store.config.cleaner.minUnusedDays)
-            Text("\(sizeText) from \(enabledDetectedCount) selected tool categor\(enabledDetectedCount == 1 ? "y" : "ies") last modified more than \(days) days ago will be \(action). The amount can change after a scan. Tools detected as running at the start are skipped.")
+            Text("\(sizeText) from \(enabledDetectedCount) selected tool categor\(enabledDetectedCount == 1 ? "y" : "ies") last modified more than \(dayThresholdLabel) ago will be \(action). The amount can change after a scan. Tools detected as running at the start are skipped.")
         }
     }
 
     private var summaryBlock: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let hasErrors = store.cleaner.reports
+            .filter { store.config.cleaner.isTargetEnabled($0.id) }
+            .contains { $0.errorCount > 0 }
+        return VStack(alignment: .leading, spacing: 2) {
             Text(headlineText)
                 .font(.headline)
-            if store.cleaner.lastRunWasCancelled {
-                Text(store.cleaner.lastActionWasClean
-                     ? "Partial results shown. Some files may have been removed — scan again to check."
-                     : "Partial results shown. Scan again to see what can be removed.")
+            HStack(spacing: 8) {
+                if store.cleaner.lastRunWasCancelled {
+                    Text(store.cleaner.lastActionWasClean
+                         ? "Partial results shown. Some files may have been removed — scan again to check."
+                         : "Partial results shown. Scan again to see what can be removed.")
+                        .font(.caption)
+                        .foregroundStyle(OrbitTheme.statusAmber)
+                } else if isScanStale {
+                    Text("Selection or age filter changed — scan again to refresh estimates.")
+                        .font(.caption)
+                        .foregroundStyle(OrbitTheme.statusAmber)
+                } else if let lastRun = store.cleaner.lastRunAt {
+                    let verb = store.cleaner.lastActionWasClean
+                        ? (store.cleaner.lastCleanedMovedToTrash == true ? "Last moved to Trash" : "Last cleaned")
+                        : "Last scanned"
+                    let modeNote = store.cleaner.lastActionWasClean
+                        ? (store.cleaner.lastCleanedMovedToTrash == true ? "moved to Trash" : "deleted immediately")
+                        : (store.config.cleaner.moveToTrash ? "moves to Trash first" : "deletes immediately")
+                    Text("\(verb) \(lastRun.formatted(date: .abbreviated, time: .shortened)) · \(modeNote).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(store.config.cleaner.moveToTrash
+                         ? "Removed files go to Trash first."
+                         : "Removed files are deleted immediately.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if hasErrors {
+                    Button("View Log") {
+                        store.selectedSidebarItem = .activity
+                    }
+                    .buttonStyle(.link)
                     .font(.caption)
-                    .foregroundStyle(OrbitTheme.statusAmber)
-            } else if isScanStale {
-                Text("Selection or age filter changed — scan again to refresh estimates.")
-                    .font(.caption)
-                    .foregroundStyle(OrbitTheme.statusAmber)
-            } else if let lastRun = store.cleaner.lastRunAt {
-                let verb = store.cleaner.lastActionWasClean
-                    ? (store.cleaner.lastCleanedMovedToTrash == true ? "Last moved to Trash" : "Last cleaned")
-                    : "Last scanned"
-                let modeNote = store.cleaner.lastActionWasClean
-                    ? (store.cleaner.lastCleanedMovedToTrash == true ? "moved to Trash" : "deleted immediately")
-                    : (store.config.cleaner.moveToTrash ? "moves to Trash first" : "deletes immediately")
-                Text("\(verb) \(lastRun.formatted(date: .abbreviated, time: .shortened)) · \(modeNote).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text(store.config.cleaner.moveToTrash
-                     ? "Removed files go to Trash first."
-                     : "Removed files are deleted immediately.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -279,7 +333,7 @@ struct CleanerView: View {
                 Label("Clean Old Files", systemImage: "trash")
             }
             .buttonStyle(.borderedProminent)
-            .tint(OrbitTheme.cleanerTeal)
+            .tint(OrbitTheme.cleanerButtonTint)
             .disabled(isBusy || enabledDetectedCount == 0 || selectedReclaimableBytes == 0 || isScanStale || store.cleaner.lastActionWasClean || store.cleaner.lastRunWasCancelled)
         }
     }
@@ -330,7 +384,7 @@ struct CleanerView: View {
         }
         let selectedReports = store.cleaner.reports.filter { store.config.cleaner.isTargetEnabled($0.id) }
         if selectedReclaimableBytes == 0 && selectedReports.contains(where: { $0.errorCount > 0 }) {
-            return "Some items couldn't be removed"
+            return store.cleaner.lastActionWasClean ? "Some items couldn't be removed" : "Some items couldn't be scanned"
         }
         if selectedReclaimableBytes == 0 && selectedReports.contains(where: { $0.skippedBecauseBusy }) {
             return "Some items were skipped"

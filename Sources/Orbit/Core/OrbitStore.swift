@@ -14,6 +14,7 @@ final class OrbitStore: ObservableObject {
     let cleaner = CleanerService()
 
     private var cancellables: Set<AnyCancellable> = []
+    private var powerSourceMonitor: PowerSourceMonitor?
     nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
 
     init() {
@@ -66,6 +67,16 @@ final class OrbitStore: ObservableObject {
             self?.config.notificationsEnabled ?? false
         }
 
+        NotificationService.shared.onOpenSoftwareUpdate = { [weak self] in
+            self?.selectedSidebarItem = .tool(.upgrade)
+            self?.upgrade.openMacOSSoftwareUpdateSettings()
+        }
+
+        powerSourceMonitor = PowerSourceMonitor { [weak self] isAC in
+            guard let self, self.isOnACPower != isAC else { return }
+            self.isOnACPower = isAC
+        }
+
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
@@ -95,7 +106,10 @@ final class OrbitStore: ObservableObject {
     }
 
     func refreshPowerSource() {
-        isOnACPower = EnergyScheduler.isOnACPower()
+        let current = EnergyScheduler.isOnACPower()
+        if isOnACPower != current {
+            isOnACPower = current
+        }
     }
 
     func updateDockIconVisibility(windowOpen: Bool) {
@@ -208,10 +222,13 @@ final class OrbitStore: ObservableObject {
     }
 
     func shutdown() {
+        powerSourceMonitor?.stop()
+        powerSourceMonitor = nil
         cloudSync.stop()
         power.stop()
         upgrade.stop()
         cleaner.stop()
+        ProcessRunner.terminateAllActive()
         OrbitLogger.shared.flush()
     }
 }

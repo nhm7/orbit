@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-26
     timeout-minutes: 20
     permissions:
@@ -42,6 +43,11 @@ jobs:
           git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" \
             fetch --depth 1 origin "${{ github.sha }}"
           git checkout --detach FETCH_HEAD
+
+      - name: Run local validation suite
+        run: |
+          chmod +x Scripts/test_local.sh
+          ./Scripts/test_local.sh
 
       - name: Run XCTest suite (OrbitCoreTests)
         run: swift test

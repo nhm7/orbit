@@ -1,7 +1,7 @@
 import Foundation
 import OrbitCore
 
-enum CacheTargetID: String, CaseIterable, Codable, Identifiable {
+enum CacheTargetID: String, CaseIterable, Codable, Identifiable, Sendable {
     case uv
     case npm
     case homebrew
@@ -103,7 +103,7 @@ enum CacheTargetID: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-struct CleanerConfig: Codable, Equatable {
+struct CleanerConfig: Codable, Equatable, Sendable {
     var minUnusedDays: Int
     var intervalHours: Int
     var onlyOnACPower: Bool
@@ -153,7 +153,7 @@ struct CleanerConfig: Codable, Equatable {
     }
 }
 
-struct CacheTargetReport: Identifiable, Equatable {
+struct CacheTargetReport: Identifiable, Equatable, Sendable {
     let id: CacheTargetID
     let eligibleBytes: Int64
     let eligibleFiles: Int
@@ -188,6 +188,7 @@ final class CleanerService: ObservableObject {
     private let scheduler = EnergyScheduler()
     private var activeTask: Task<Void, Never>?
     private var activeRunID: UUID?
+    private var activeRunIsScheduled = false
     private var isWorking = false
     private var isEnabled = false
     private var activeConfig: CleanerConfig = .default
@@ -204,6 +205,9 @@ final class CleanerService: ObservableObject {
         isEnabled = enabled
         scheduler.cancel(identifier: "cleaner.sweep")
         guard enabled else {
+            if activeRunIsScheduled {
+                activeTask?.cancel()
+            }
             if !isWorking { health = .off }
             return
         }
@@ -211,12 +215,15 @@ final class CleanerService: ObservableObject {
         let interval = TimeInterval(safeHours) * 3600.0
         scheduler.schedule(identifier: "cleaner.sweep", interval: interval, toleranceRatio: 0.25, qos: .background) { [weak self] in
             guard let self else { return }
-            let cfg = await MainActor.run { self.activeConfig }
+            let cfg: CleanerConfig? = await MainActor.run {
+                self.isEnabled ? self.activeConfig : nil
+            }
+            guard let cfg else { return }
             if cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
                 OrbitLogger.shared.log(.info, category: "Cleaner", "Skipped scheduled cleanup while on battery")
                 return
             }
-            await self.cleanNow(config: cfg, dryRun: false)
+            await self.cleanNow(config: cfg, dryRun: false, isScheduled: true)
         }
         if !isWorking { health = .active("Scheduled") }
     }
@@ -224,6 +231,7 @@ final class CleanerService: ObservableObject {
     func stop() {
         isEnabled = false
         activeRunID = nil
+        activeRunIsScheduled = false
         activeTask?.cancel()
         activeTask = nil
         isWorking = false
@@ -236,14 +244,15 @@ final class CleanerService: ObservableObject {
     }
 
     func scan(config: CleanerConfig? = nil) async {
-        await cleanNow(config: config ?? activeConfig, dryRun: true)
+        await cleanNow(config: config ?? activeConfig, dryRun: true, isScheduled: false)
     }
 
-    func cleanNow(config: CleanerConfig? = nil, dryRun: Bool = false) async {
+    func cleanNow(config: CleanerConfig? = nil, dryRun: Bool = false, isScheduled: Bool = false) async {
         let cfg = config ?? activeConfig
         guard !isWorking else { return }
         let runID = UUID()
         activeRunID = runID
+        activeRunIsScheduled = isScheduled
         isWorking = true
         health = .working(dryRun ? "Scanning…" : "Cleaning…")
 
@@ -254,16 +263,18 @@ final class CleanerService: ObservableObject {
                     self.isWorking = false
                     self.activeTask = nil
                     self.activeRunID = nil
+                    self.activeRunIsScheduled = false
                 }
             }
             await self.detectAvailableTargets()
             guard self.activeRunID == runID else { return }
             if Task.isCancelled {
+                self.reports = []
                 self.lastActionWasClean = !dryRun
                 self.lastRunWasCancelled = true
                 self.lastRunAt = Date()
                 OrbitLogger.shared.log(.info, category: "Cleaner", dryRun ? "Scan cancelled" : "Cleanup cancelled")
-                self.health = .warning("Cancelled")
+                self.health = self.isEnabled ? .active("Scheduled") : .off
                 return
             }
             let targetsToRun = self.availableTargets.filter { cfg.isTargetEnabled($0) }
@@ -295,7 +306,9 @@ final class CleanerService: ObservableObject {
                     category: "Cleaner",
                     dryRun ? "Scan cancelled\(errorNote)" : "Cleanup cancelled (\(formatted) removed before stopping\(errorNote))"
                 )
-                self.health = .warning("Cancelled")
+                self.health = totalErrors > 0
+                    ? .warning(totalErrors == 1 ? "1 failed" : "\(totalErrors) failed")
+                    : (self.isEnabled ? .active("Scheduled") : .off)
             } else {
                 OrbitLogger.shared.log(totalErrors > 0 ? .warning : .info, category: "Cleaner", "\(actionLabel): \(formatted)")
                 if totalErrors > 0 {
@@ -351,7 +364,10 @@ final class CleanerService: ObservableObject {
             }
 
             guard CleanerPolicy.supportsDirectCleanup(targetID: target.rawValue) else { continue }
-            reports.append(cleanFlatFiles(target: target, minUnusedDays: config.minUnusedDays, moveToTrash: config.moveToTrash, dryRun: dryRun, now: now))
+            let report = await Task.detached(priority: .utility) {
+                cleanFlatFiles(target: target, minUnusedDays: config.minUnusedDays, moveToTrash: config.moveToTrash, dryRun: dryRun, now: now)
+            }.value
+            reports.append(report)
         }
         return reports
     }
@@ -384,9 +400,18 @@ final class CleanerService: ObservableObject {
             .fileSizeKey,
             .fileResourceIdentifierKey
         ]
-        for root in target.paths where isRealDirectory(root) {
+        for rawRoot in target.paths where isRealDirectory(rawRoot) {
             if Task.isCancelled { break }
-            guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in
+            // Pin resolved root directory and its resource identifier so a swapped symlink cannot redirect cleanup.
+            let pinnedRoot = rawRoot.resolvingSymlinksInPath().standardizedFileURL
+            guard let rootVals = try? URL(fileURLWithPath: rawRoot.path).resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileResourceIdentifierKey]),
+                  rootVals.isDirectory == true,
+                  rootVals.isSymbolicLink == false,
+                  let rootID = rootVals.fileResourceIdentifier else {
+                errorCount += 1
+                continue
+            }
+            guard let enumerator = fm.enumerator(at: pinnedRoot, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in
                 errorCount += 1
                 return true
             }) else {
@@ -401,7 +426,7 @@ final class CleanerService: ObservableObject {
                 }
                 guard vals.isRegularFile == true,
                       CleanerPolicy.isAllowedFile(targetID: target.rawValue, name: url.lastPathComponent, isSymbolicLink: vals.isSymbolicLink != false),
-                      CleanerPolicy.isContainedPath(root: root, candidate: url),
+                      CleanerPolicy.isContainedPath(root: pinnedRoot, candidate: url),
                       let modified = vals.contentModificationDate,
                       CleanerPolicy.isEligibleForCleanup(lastUsed: modified, minUnusedDays: minUnusedDays, now: now) else {
                     continue
@@ -411,7 +436,16 @@ final class CleanerService: ObservableObject {
                 eligibleFiles += 1
                 if !dryRun {
                     do {
-                        // Use a fresh URL (bypassing URLResourceValues cache) to verify the file wasn't replaced or modified.
+                        // Verify neither the root folder nor the target file changed before removing.
+                        let freshRoot = try URL(fileURLWithPath: rawRoot.path).resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileResourceIdentifierKey])
+                        guard freshRoot.isDirectory == true,
+                              freshRoot.isSymbolicLink == false,
+                              let curRootID = freshRoot.fileResourceIdentifier,
+                              curRootID.isEqual(rootID) else {
+                            errorCount += 1
+                            OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(url.lastPathComponent) because its cache folder changed during cleanup")
+                            break
+                        }
                         let freshURL = URL(fileURLWithPath: url.path)
                         let current = try freshURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey])
                         let sameID: Bool
@@ -423,10 +457,11 @@ final class CleanerService: ObservableObject {
                         guard current.isRegularFile == true,
                               current.isSymbolicLink == false,
                               sameID,
-                              CleanerPolicy.isContainedPath(root: root, candidate: freshURL),
+                              CleanerPolicy.isContainedPath(root: pinnedRoot, candidate: freshURL),
                               current.contentModificationDate == modified,
                               current.fileSize == vals.fileSize else {
                             errorCount += 1
+                            OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(url.lastPathComponent) because it changed between scan and removal")
                             continue
                         }
                         if moveToTrash {

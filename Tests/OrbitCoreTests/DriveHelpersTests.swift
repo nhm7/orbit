@@ -127,4 +127,23 @@ final class DriveHelpersTests: XCTestCase {
             DriveHelpers.canonicalPath("café/readme.md")
         )
     }
+
+    func testNFDByteLimitRFC3339RoundTripAndEntireICloudCheck() {
+        let nfcUnderLimit = String(repeating: "é", count: 100) // 200 bytes NFC, 300 bytes NFD
+        XCTAssertLessThanOrEqual(nfcUnderLimit.utf8.count, 255)
+        XCTAssertGreaterThan(nfcUnderLimit.decomposedStringWithCanonicalMapping.utf8.count, 255)
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName(nfcUnderLimit))
+
+        let sample = Date(timeIntervalSince1970: 1_700_000_000.25)
+        let formatted = DriveHelpers.formatRFC3339(sample)
+        let parsed = DriveHelpers.parseRFC3339(formatted)
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(parsed!.timeIntervalSince1970, sample.timeIntervalSince1970, accuracy: 0.001)
+
+        XCTAssertTrue(DriveHelpers.isEntireICloudDrive(path: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs"))
+        XCTAssertTrue(DriveHelpers.isEntireICloudDrive(path: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/"))
+        XCTAssertFalse(DriveHelpers.isEntireICloudDrive(path: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/Work"))
+        XCTAssertFalse(DriveHelpers.isEntireICloudDrive(path: "/Users/me/Desktop/iCloud Drive"))
+        XCTAssertFalse(DriveHelpers.isEntireICloudDrive(path: ""))
+    }
 }

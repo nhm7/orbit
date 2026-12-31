@@ -70,4 +70,19 @@ final class SyncRulesTests: XCTestCase {
         XCTAssertFalse(SyncRules.shouldExclude(name: "report.axb", patterns: ["*.a*b"]))
         XCTAssertFalse(SyncRules.shouldExclude(name: "anything", patterns: ["*"]))
     }
+
+    func testConflictCopyDetectionForDotfilesExtensionlessAndDottedNames() {
+        let date = Date(timeIntervalSince1970: 1_700_000_000) // 2023-11-14 22:13:20 UTC
+        let tz = TimeZone(secondsFromGMT: 0)!
+        XCTAssertTrue(SyncRules.isConflictCopy(name: ".gitignore (conflict 2023-11-14 22.13.20)"))
+        XCTAssertTrue(SyncRules.isConflictCopy(name: "README (conflict 2023-11-14 22.13.20)"))
+        XCTAssertTrue(SyncRules.isConflictCopy(name: "README (conflict 2023-11-14 22.13.20-2)"))
+        XCTAssertTrue(SyncRules.isConflictCopy(name: "a.b (conflict 2023-11-14 22.13.20)"))
+        XCTAssertFalse(SyncRules.isConflictCopy(name: "notes (conflict 2023-11-14 22.13.20).txt.bak"))
+
+        for path in ["/tmp/.gitignore", "/tmp/README", "/tmp/archive.tar.gz", "/tmp/report.pdf"] {
+            let copyURL = SyncRules.conflictCopyURL(for: URL(fileURLWithPath: path), at: date, timeZone: tz)
+            XCTAssertTrue(SyncRules.isConflictCopy(name: copyURL.lastPathComponent), copyURL.lastPathComponent)
+        }
+    }
 }

@@ -49,8 +49,13 @@ private struct OverviewToolCard: View {
     let tool: ToolID
 
     private var summaryText: String {
+        let rawHealth = store.serviceHealth(for: tool)
         switch tool {
         case .cloudSync:
+            if store.isEnabled(.cloudSync) {
+                if case .warning(let msg) = rawHealth { return msg }
+                if case .error(let msg) = rawHealth { return msg }
+            }
             if let summary = store.cloudSync.lastSummary,
                summary.abortedMessage != nil || summary.errors > 0 || summary.totalChanges > 0 {
                 return summary.compactDescription
@@ -64,9 +69,10 @@ private struct OverviewToolCard: View {
         case .upgrade:
             let ready = store.upgrade.enabledItems.filter { if case .eligible = $0.status { return true }; return false }.count
             if let macLabel = store.upgrade.pendingMacOSUpdateLabel, store.config.upgrade.checkMacOSUpdates {
+                let downloaded = store.config.upgrade.lastDownloadedMacOSUpdateLabel == macLabel ? " · downloaded" : ""
                 return ready > 0
-                    ? "\(ready) update\(ready == 1 ? "" : "s") ready · macOS update available"
-                    : "macOS update: \(macLabel)"
+                    ? "\(ready) update\(ready == 1 ? "" : "s") ready · macOS update available\(downloaded)"
+                    : "macOS update: \(macLabel)\(downloaded)"
             }
             if ready > 0 {
                 return "\(ready) update\(ready == 1 ? "" : "s") ready to install."
@@ -77,28 +83,7 @@ private struct OverviewToolCard: View {
             }
             return tool.subtitle
         case .cleaner:
-            if store.cleaner.lastRunWasCancelled {
-                return store.cleaner.lastActionWasClean ? "Cleanup cancelled; some files may have been removed." : "Scan cancelled."
-            }
-            if store.cleaner.lastActionWasClean {
-                if store.cleaner.lastCleanedBytes > 0 {
-                    let verb = store.cleaner.lastCleanedMovedToTrash == true ? "Moved to Trash" : "Cleaned"
-                    return "\(verb) \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
-                }
-                let errorCount = store.cleaner.reports.reduce(0) { $0 + $1.errorCount }
-                return errorCount > 0 ? "Some files couldn't be removed." : "Scan again to check for old files."
-            }
-            let selected = Set(store.cleaner.availableTargets.filter { store.config.cleaner.isTargetEnabled($0) })
-            guard store.cleaner.lastScannedMinDays == store.config.cleaner.minUnusedDays,
-                  store.cleaner.lastScannedTargets == selected else { return "Scan to check for old files." }
-            let bytes = store.cleaner.reports
-                .filter { store.config.cleaner.isTargetEnabled($0.id) }
-                .reduce(Int64(0)) { $0 + $1.remainingBytes }
-            if bytes > 0 {
-                let formatted = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-                return "\(formatted) of old files ready to clean."
-            }
-            return tool.subtitle
+            return ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: tool.subtitle)
         }
     }
 
@@ -113,7 +98,7 @@ private struct OverviewToolCard: View {
                     Text(summaryText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(3)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 

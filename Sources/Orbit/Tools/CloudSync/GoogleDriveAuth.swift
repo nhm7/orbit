@@ -75,8 +75,13 @@ final class GoogleDriveAuth: ObservableObject {
         accountEmail = KeychainStore.load(account: Keys.email)
         let hasRefresh: Bool
         switch KeychainStore.loadResult(account: Keys.refreshToken) {
-        case .found(let token): hasRefresh = !token.isEmpty
-        case .notFound, .failure: hasRefresh = false
+        case .found(let token):
+            hasRefresh = !token.isEmpty
+        case .notFound:
+            hasRefresh = false
+        case .failure(let status):
+            OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not read refresh token from Keychain at launch (status \(status))")
+            hasRefresh = false
         }
         let hasUnexpiredAccess: Bool = {
             guard case .found(let token) = KeychainStore.loadResult(account: Keys.accessToken),
@@ -171,13 +176,14 @@ final class GoogleDriveAuth: ObservableObject {
             ]
             if !trimmedSecret.isEmpty { p["client_secret"] = trimmedSecret }
             return p
-        }(), generation: generation, clearOnInvalidGrant: false)
+        }(), generation: generation, clearOnInvalidGrant: false, clearRefreshIfOmitted: true)
 
         guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
         saveClientCredentials(clientID: trimmedID, clientSecret: trimmedSecret)
         accountEmail = nil
         KeychainStore.delete(account: Keys.email)
         isSignedIn = true
+        isSigningIn = false
 
         if let email = await Self.fetchUserEmail(accessToken: token), generation == sessionGeneration {
             accountEmail = email
@@ -191,11 +197,13 @@ final class GoogleDriveAuth: ObservableObject {
         refreshTask?.cancel()
         refreshTask = nil
         stopListener()
+        isSigningIn = false
         clearTokensOnly()
         OrbitLogger.shared.log(.info, category: "Cloud Sync", "Signed out of Google Drive")
     }
 
     func validAccessToken(forceRefresh: Bool = false) async throws -> String {
+        try Task.checkCancellation()
         if !forceRefresh,
            case .found(let token) = KeychainStore.loadResult(account: Keys.accessToken),
            !token.isEmpty,
@@ -206,7 +214,9 @@ final class GoogleDriveAuth: ObservableObject {
         }
 
         if let existing = refreshTask {
-            return try await existing.value
+            let value = try await existing.value
+            try Task.checkCancellation()
+            return value
         }
 
         let refreshToken: String
@@ -220,9 +230,14 @@ final class GoogleDriveAuth: ObservableObject {
             throw GoogleAuthError.keychainReadFailed(status)
         }
 
-        let clientID = savedClientID
-        guard !clientID.isEmpty else {
+        let clientID: String
+        switch KeychainStore.loadResult(account: Keys.clientID) {
+        case .found(let value) where !value.isEmpty:
+            clientID = value
+        case .found, .notFound:
             throw GoogleAuthError.missingClientID
+        case .failure(let status):
+            throw GoogleAuthError.keychainReadFailed(status)
         }
         let clientSecret = savedClientSecret
         let generation = sessionGeneration
@@ -242,10 +257,12 @@ final class GoogleDriveAuth: ObservableObject {
             if !clientSecret.isEmpty {
                 params["client_secret"] = clientSecret
             }
-            return try await self.requestToken(params: params, generation: generation, clearOnInvalidGrant: true)
+            return try await self.requestToken(params: params, generation: generation, clearOnInvalidGrant: true, clearRefreshIfOmitted: false)
         }
         refreshTask = task
-        return try await task.value
+        let value = try await task.value
+        try Task.checkCancellation()
+        return value
     }
 
     // MARK: - Token Management
@@ -262,7 +279,8 @@ final class GoogleDriveAuth: ObservableObject {
     private func requestToken(
         params: [String: String],
         generation: UInt64,
-        clearOnInvalidGrant: Bool
+        clearOnInvalidGrant: Bool,
+        clearRefreshIfOmitted: Bool
     ) async throws -> String {
         let url = URL(string: "https://oauth2.googleapis.com/token")!
         var request = URLRequest(url: url)
@@ -299,6 +317,9 @@ final class GoogleDriveAuth: ObservableObject {
             guard KeychainStore.save(refreshToken, account: Keys.refreshToken) else {
                 throw GoogleAuthError.keychainWriteFailed
             }
+        } else if clearRefreshIfOmitted {
+            // Never keep a prior account's refresh token if a new authorization exchange omitted one.
+            KeychainStore.delete(account: Keys.refreshToken)
         }
         let parsedExpires: Double = {
             if let num = json["expires_in"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
@@ -336,6 +357,7 @@ final class GoogleDriveAuth: ObservableObject {
         generation: UInt64,
         onReady: @escaping @MainActor (UInt16) -> Bool
     ) async throws -> (code: String, port: UInt16) {
+        try Task.checkCancellation()
         stopListener()
 
         let params = NWParameters.tcp
@@ -413,9 +435,18 @@ final class GoogleDriveAuth: ObservableObject {
                         }
 
                         let queryItems = parsed.queryItems
-                        let returnedError = queryItems.first(where: { $0.name == "error" })?.value
-                        let returnedState = queryItems.first(where: { $0.name == "state" })?.value
-                        let code = queryItems.first(where: { $0.name == "code" })?.value
+                        let errorValues = queryItems.filter { $0.name == "error" }
+                        let stateValues = queryItems.filter { $0.name == "state" }
+                        let codeValues = queryItems.filter { $0.name == "code" }
+                        guard stateValues.count == 1, codeValues.count <= 1, errorValues.count <= 1 else {
+                            let badHTML = Self.callbackHTML(title: "Sign-in ignored", message: "Ambiguous callback request. You can close this tab and finish signing in from the original browser tab.")
+                            Self.sendHTTPResponse(connection: connection, status: "400 Bad Request", html: badHTML)
+                            return
+                        }
+
+                        let returnedError = errorValues.first?.value
+                        let returnedState = stateValues.first?.value
+                        let code = codeValues.first?.value
                         let port = portBox.withLock { $0 }
 
                         // Do not let a stray or mismatched state request abort a legitimate in-progress sign-in.
@@ -426,18 +457,21 @@ final class GoogleDriveAuth: ObservableObject {
                         }
 
                         let html: String
+                        let result: Result<(code: String, port: UInt16), Error>
                         if let returnedError {
                             html = Self.callbackHTML(title: "Sign-in cancelled", message: "Google returned: \(returnedError). You can close this tab.")
-                            finish(.failure(GoogleAuthError.tokenExchangeFailed(returnedError)))
+                            result = .failure(GoogleAuthError.tokenExchangeFailed(returnedError))
                         } else if let code, !code.isEmpty {
                             html = Self.callbackHTML(title: "Signed in to Orbit", message: "You can close this tab and return to Orbit.")
-                            finish(.success((code: code, port: port)))
+                            result = .success((code: code, port: port))
                         } else {
                             html = Self.callbackHTML(title: "Sign-in failed", message: "No sign-in code was received.")
-                            finish(.failure(GoogleAuthError.missingCode))
+                            result = .failure(GoogleAuthError.missingCode)
                         }
 
+                        // Enqueue the browser confirmation page before resuming signIn (which immediately stops the listener).
                         Self.sendHTTPResponse(connection: connection, status: "200 OK", html: html)
+                        finish(result)
                     }
                 }
 
@@ -501,8 +535,12 @@ final class GoogleDriveAuth: ObservableObject {
     private func stopListener() {
         activeTimeoutWork?.cancel()
         activeTimeoutWork = nil
-        activeListener?.cancel()
-        activeListener = nil
+        if let listener = activeListener {
+            listener.stateUpdateHandler = nil
+            listener.newConnectionHandler = nil
+            listener.cancel()
+            activeListener = nil
+        }
     }
 
     private nonisolated static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {

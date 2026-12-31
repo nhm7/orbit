@@ -69,7 +69,42 @@ public enum UpgradePolicy {
     private static let pep440PreCheckPattern = #"(?:\.dev\d*|(?:\d|\.)(?:alpha|beta|preview|pre|rc|nightly|canary|a|b|c)(?:\.?\d+)*)\z"#
     private static let preTagExtractPattern = #"(?:^|[.\-_\d])(dev|nightly|canary|alpha|beta|preview|pre|rc|a|b|c)[.\-]?(\d*(?:\.\d+)*)"#
     private static let safePackageSpecPattern = #"\A[@A-Za-z0-9._/\[\],+-]+\z"#
+    private static let safeExtraPattern = #"\A[A-Za-z0-9._-]+\z"#
     private static let safeVersionPattern = #"\A[A-Za-z0-9._!+,-]+\z"#
+    private static let uvNonDottedVersionPattern = #"\A\d+(?:a|b|c|rc|pre|preview|alpha|beta|dev|post|nightly|canary)\d*\z"#
+    private static let postSuffixRegex = try! NSRegularExpression(pattern: postSuffixPattern)
+    private static let preTagExtractRegex = try! NSRegularExpression(pattern: preTagExtractPattern)
+
+    public enum ClaudeCodeInstallMethod: Equatable, Sendable {
+        case npm
+        case homebrewCask
+        case native
+        case unknown
+    }
+
+    /// Classifies a symlink-resolved `claude` executable path so Orbit avoids double-reporting
+    /// Homebrew cask installs or running `npm list -g` against native installs.
+    public static func classifyClaudeCodeInstall(resolvedExecutablePath: String) -> ClaudeCodeInstallMethod {
+        let lower = resolvedExecutablePath.lowercased()
+        if lower.contains("/node_modules/@anthropic-ai/claude-code/") {
+            return .npm
+        }
+        if lower.contains("/caskroom/claude-code/") {
+            return .homebrewCask
+        }
+        if lower.contains("/.local/share/claude/versions/") || lower.contains("/.local/bin/claude") {
+            return .native
+        }
+        return .unknown
+    }
+
+    /// Extracts the semantic version string from `claude --version` output.
+    public static func parseClaudeVersion(from output: String) -> String? {
+        let pattern = #"\b(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\b"#
+        guard let range = output.range(of: pattern, options: .regularExpression) else { return nil }
+        let version = String(output[range])
+        return isSafeVersion(version) ? version : nil
+    }
 
     /// Detects semver and PEP 440 prereleases (including dot-separated tags like `1.0.0.rc.1`)
     /// without false-positiving on post-releases or build metadata.
@@ -97,16 +132,27 @@ public enum UpgradePolicy {
             if av != bv { return av < bv ? -1 : 1 }
         }
 
-        let aPre = prereleaseRank(aBody)
-        let bPre = prereleaseRank(bBody)
+        let aPre = prereleaseSegments(aBody)
+        let bPre = prereleaseSegments(bBody)
         switch (aPre, bPre) {
         case let (ap?, bp?):
-            if ap.phase != bp.phase { return ap.phase < bp.phase ? -1 : 1 }
-            let nCount = max(ap.numbers.count, bp.numbers.count)
-            for i in 0..<nCount {
-                let an = i < ap.numbers.count ? ap.numbers[i] : 0
-                let bn = i < bp.numbers.count ? bp.numbers[i] : 0
-                if an != bn { return an < bn ? -1 : 1 }
+            let segCount = min(ap.count, bp.count)
+            for i in 0..<segCount {
+                if ap[i].phase != bp[i].phase { return ap[i].phase < bp[i].phase ? -1 : 1 }
+                let nCount = max(ap[i].numbers.count, bp[i].numbers.count)
+                for j in 0..<nCount {
+                    let an = j < ap[i].numbers.count ? ap[i].numbers[j] : 0
+                    let bn = j < bp[i].numbers.count ? bp[i].numbers[j] : 0
+                    if an != bn { return an < bn ? -1 : 1 }
+                }
+            }
+            if ap.count != bp.count {
+                // Chained `.dev` / `.nightly` / `.canary` segment (e.g. `1.2.3a2.dev1`) precedes the bare prerelease (`1.2.3a2`).
+                if ap.count > bp.count {
+                    return ap[segCount].phase == 0 ? -1 : 1
+                } else {
+                    return bp[segCount].phase == 0 ? 1 : -1
+                }
             }
         case (_?, nil):
             return -1
@@ -160,6 +206,18 @@ public enum UpgradePolicy {
               spec.range(of: safePackageSpecPattern, options: .regularExpression) != nil else {
             return false
         }
+        if let openIdx = spec.firstIndex(of: "[") {
+            let extrasPart = spec[openIdx...]
+            guard extrasPart.hasSuffix("]"), extrasPart.count >= 3 else { return false }
+            let inner = extrasPart.dropFirst().dropLast()
+            guard !inner.contains("["), !inner.contains("]") else { return false }
+            let extras = inner.split(separator: ",", omittingEmptySubsequences: false)
+            guard extras.allSatisfy({ !$0.isEmpty && String($0).range(of: safeExtraPattern, options: .regularExpression) != nil }) else {
+                return false
+            }
+        } else if spec.contains("]") {
+            return false
+        }
         let basePart = spec.split(separator: "[", maxSplits: 1).first.map(String.init) ?? spec
         guard !basePart.isEmpty else { return false }
         let segments = basePart.split(separator: "/", omittingEmptySubsequences: false)
@@ -199,7 +257,10 @@ public enum UpgradePolicy {
         if rawVersion.hasPrefix("v") || rawVersion.hasPrefix("V") {
             rawVersion.removeFirst()
         }
-        guard rawVersion.first?.isNumber == true, isSafeVersion(rawVersion) else { return nil }
+        let looksLikeVersion = rawVersion.contains(".")
+            || rawVersion.contains("!")
+            || rawVersion.range(of: uvNonDottedVersionPattern, options: [.regularExpression, .caseInsensitive]) != nil
+        guard rawVersion.first?.isNumber == true, looksLikeVersion, isSafeVersion(rawVersion) else { return nil }
         return (pkg, rawSpec, rawVersion)
     }
 
@@ -230,10 +291,15 @@ public enum UpgradePolicy {
 
     // MARK: - Version Parsing Helpers
 
-    private static func stripEpochAndPost(_ version: String) -> (epoch: Int, body: String) {
+    private static func normalizeVersionBody(_ version: String) -> String {
         let withoutBuild = version.split(separator: "+", maxSplits: 1).first.map(String.init) ?? version
         var trimmed = withoutBuild.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if trimmed.hasPrefix("v") { trimmed.removeFirst() }
+        return trimmed
+    }
+
+    private static func stripEpochAndPost(_ version: String) -> (epoch: Int, body: String) {
+        let trimmed = normalizeVersionBody(version)
         let epochParts = trimmed.split(separator: "!", maxSplits: 1)
         let epoch: Int
         let rawBody: String
@@ -249,11 +315,8 @@ public enum UpgradePolicy {
     }
 
     private static func postReleaseNumber(_ version: String) -> Int? {
-        let withoutBuild = version.split(separator: "+", maxSplits: 1).first.map(String.init) ?? version
-        var trimmed = withoutBuild.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if trimmed.hasPrefix("v") { trimmed.removeFirst() }
-        guard let regex = try? NSRegularExpression(pattern: postSuffixPattern),
-              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+        let trimmed = normalizeVersionBody(version)
+        guard let match = postSuffixRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
               match.numberOfRanges >= 2,
               let range = Range(match.range(at: 1), in: trimmed) else {
             return nil
@@ -297,7 +360,7 @@ public enum UpgradePolicy {
         return parts
     }
 
-    private static func prereleaseRank(_ body: String) -> (phase: Int, numbers: [Int])? {
+    private static func prereleaseSegments(_ body: String) -> [(phase: Int, numbers: [Int])]? {
         guard isPrerelease(body) else { return nil }
         let searchText: String
         if let dashIdx = body.firstIndex(of: "-") {
@@ -306,25 +369,33 @@ public enum UpgradePolicy {
             searchText = body
         }
 
-        guard let regex = try? NSRegularExpression(pattern: preTagExtractPattern),
-              let match = regex.firstMatch(in: searchText, range: NSRange(searchText.startIndex..., in: searchText)),
-              match.numberOfRanges >= 3,
-              let tagRange = Range(match.range(at: 1), in: searchText),
-              let numRange = Range(match.range(at: 2), in: searchText) else {
+        let matches = preTagExtractRegex.matches(in: searchText, range: NSRange(searchText.startIndex..., in: searchText))
+        guard !matches.isEmpty else {
             let tailNumbers = searchText.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
-            return (phase: 0, numbers: tailNumbers.isEmpty ? [0] : tailNumbers)
+            return [(phase: 0, numbers: tailNumbers.isEmpty ? [0] : tailNumbers)]
         }
-        let tag = String(searchText[tagRange]).lowercased()
-        let rawNum = String(searchText[numRange])
-        let numbers = rawNum.split(separator: ".").compactMap { Int($0) }
-        let phase: Int
-        switch tag {
-        case "dev", "nightly", "canary": phase = 0
-        case "a", "alpha": phase = 1
-        case "b", "beta": phase = 2
-        case "c", "pre", "preview", "rc": phase = 3
-        default: phase = 0
+
+        var segments: [(phase: Int, numbers: [Int])] = []
+        for match in matches where match.numberOfRanges >= 3 {
+            guard let tagRange = Range(match.range(at: 1), in: searchText),
+                  let numRange = Range(match.range(at: 2), in: searchText) else { continue }
+            let tag = String(searchText[tagRange]).lowercased()
+            let rawNum = String(searchText[numRange])
+            let numbers = rawNum.split(separator: ".").compactMap { Int($0) }
+            let phase: Int
+            switch tag {
+            case "dev", "nightly", "canary": phase = 0
+            case "a", "alpha": phase = 1
+            case "b", "beta": phase = 2
+            case "c", "pre", "preview", "rc": phase = 3
+            default: phase = 0
+            }
+            segments.append((phase: phase, numbers: numbers.isEmpty ? [0] : numbers))
         }
-        return (phase: phase, numbers: numbers.isEmpty ? [0] : numbers)
+        if segments.isEmpty {
+            let tailNumbers = searchText.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            return [(phase: 0, numbers: tailNumbers.isEmpty ? [0] : tailNumbers)]
+        }
+        return segments
     }
 }

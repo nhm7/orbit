@@ -3,7 +3,7 @@ import AppKit
 import IOKit.pwr_mgt
 import OrbitCore
 
-enum PowerPreset: String, CaseIterable, Codable, Identifiable {
+enum PowerPreset: String, CaseIterable, Codable, Identifiable, Sendable {
     case macOnly
     case macAndDisplay
     case custom
@@ -37,7 +37,7 @@ enum PowerPreset: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-struct PowerConfig: Codable, Equatable {
+struct PowerConfig: Codable, Equatable, Sendable {
     var preset: PowerPreset
     var preventDisplaySleep: Bool
     var preventSystemSleep: Bool
@@ -78,7 +78,7 @@ struct PowerConfig: Codable, Equatable {
 
 /// Native IOKit power assertion manager (zero child caffeinate processes needed).
 /// Persists timer end times across relaunches, checks expiration after system wake,
-/// and saves a validated `pmset -g custom` AC snapshot before 24×7 Mode changes.
+/// and saves a validated `pmset -g custom` AC snapshot only when 24×7 Mode succeeds.
 @MainActor
 final class PowerManager: ObservableObject {
     @Published private(set) var health: ToolHealth = .off
@@ -87,10 +87,12 @@ final class PowerManager: ObservableObject {
     @Published private(set) var activeUntil: Date?
     @Published private(set) var pmsetSnapshot = ParsedPmset()
     @Published private(set) var hasSavedACSnapshot = false
+    @Published private(set) var savedACSnapshot: PmsetACSnapshot?
     @Published private(set) var isRefreshingSnapshot = false
     @Published private(set) var isApplyingSystemProfile = false
     @Published var systemProfileFeedback: String?
     @Published private(set) var systemProfileIsError = false
+    @Published private(set) var snapshotReadFailed = false
 
     var onTimerExpired: (() -> Void)?
     var onActiveUntilChanged: ((Date?) -> Void)?
@@ -131,6 +133,7 @@ final class PowerManager: ObservableObject {
 
     func apply(enabled: Bool, config: PowerConfig, preserveExistingDeadline: Bool = false) {
         activeConfig = config
+        savedACSnapshot = config.previousACSnapshot
         hasSavedACSnapshot = config.previousACSnapshot != nil
         releaseAssertions()
 
@@ -240,7 +243,12 @@ final class PowerManager: ObservableObject {
                     : "Active — keeping your Mac awake while the screen sleeps."
                 health = .active("Mac awake")
             } else {
-                activeSummary = "Active — keeping your screen awake."
+                if wantSystem {
+                    OrbitLogger.shared.log(.warning, category: "Keep Awake", "System sleep assertion failed; keeping screen awake only")
+                }
+                activeSummary = wantSystem
+                    ? "Active — keeping your screen awake (Mac sleep assertion was denied)."
+                    : "Active — keeping your screen awake."
                 health = .active("Screen awake")
             }
             OrbitLogger.shared.log(.info, category: "Keep Awake", activeSummary)
@@ -303,7 +311,7 @@ final class PowerManager: ObservableObject {
         activeSummary = "Timer finished — Keep Awake is off."
         health = .off
         activeConfig.activeUntil = nil
-        onActiveUntilChanged?(nil)
+        // onTimerExpired clears both enabled and activeUntil in a single ConfigStore.save call.
         onTimerExpired?()
         OrbitLogger.shared.log(.info, category: "Keep Awake", "Timer finished; Keep Awake is off")
     }
@@ -315,8 +323,12 @@ final class PowerManager: ObservableObject {
         let result = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"])
         guard result.succeeded, !result.stdout.isEmpty else {
             pmsetSnapshot = ParsedPmset()
+            snapshotReadFailed = true
+            let detail = result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr
+            OrbitLogger.shared.log(.warning, category: "Keep Awake", "Could not read pmset -g custom: \(detail)")
             return
         }
+        snapshotReadFailed = false
         pmsetSnapshot = ParsedPmset.parse(result.stdout)
     }
 
@@ -331,13 +343,17 @@ final class PowerManager: ObservableObject {
         systemProfileIsError = false
         defer { isApplyingSystemProfile = false }
 
+        var pendingBackup: PmsetACSnapshot?
         if alwaysOn && activeConfig.previousACSnapshot == nil {
             let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"])
-            if current.succeeded, let snapshot = PmsetACSnapshot.parseCustomOutput(current.stdout) {
-                activeConfig.previousACSnapshot = snapshot
-                hasSavedACSnapshot = true
-                onConfigPersist?(activeConfig)
+            guard current.succeeded, let snapshot = PmsetACSnapshot.parseCustomOutput(current.stdout) else {
+                let msg = "Couldn't back up your current plugged-in power settings, so no changes were made."
+                systemProfileIsError = true
+                systemProfileFeedback = msg
+                OrbitLogger.shared.log(.warning, category: "Keep Awake", msg)
+                return
             }
+            pendingBackup = snapshot
         }
 
         let restoringSnapshot: Bool
@@ -357,8 +373,14 @@ final class PowerManager: ObservableObject {
         let script = "do shell script \"\(command)\" with administrator privileges"
         let result = await ProcessRunner.run("/usr/bin/osascript", arguments: ["-e", script], timeout: 180)
         if result.succeeded {
-            if restoringSnapshot {
+            if let pendingBackup {
+                activeConfig.previousACSnapshot = pendingBackup
+                savedACSnapshot = pendingBackup
+                hasSavedACSnapshot = true
+                onConfigPersist?(activeConfig)
+            } else if restoringSnapshot {
                 activeConfig.previousACSnapshot = nil
+                savedACSnapshot = nil
                 hasSavedACSnapshot = false
                 onConfigPersist?(activeConfig)
             }
@@ -374,7 +396,7 @@ final class PowerManager: ObservableObject {
             systemProfileIsError = false
             systemProfileFeedback = msg
             OrbitLogger.shared.log(.info, category: "Keep Awake", msg)
-        } else if result.stderr.contains("-128") || result.stderr.localizedCaseInsensitiveContains("user canceled") || result.stderr.localizedCaseInsensitiveContains("user cancelled") {
+        } else if result.stderr.contains("(-128)") || result.stderr.localizedCaseInsensitiveContains("user canceled") || result.stderr.localizedCaseInsensitiveContains("user cancelled") {
             systemProfileIsError = false
             systemProfileFeedback = "Cancelled — no settings were changed."
         } else {

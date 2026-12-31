@@ -4,7 +4,6 @@ import AppKit
 struct MenuBarView: View {
     @EnvironmentObject private var store: OrbitStore
     @Environment(\.openWindow) private var openWindow
-    @State private var showQuitConfirm = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -73,7 +72,7 @@ struct MenuBarView: View {
 
                 Button {
                     if store.hasAnyBusyTool || store.power.isAsserting {
-                        showQuitConfirm = true
+                        confirmQuit()
                     } else {
                         NSApp.terminate(nil)
                     }
@@ -88,20 +87,24 @@ struct MenuBarView: View {
             .padding(.horizontal, 4)
         }
         .padding(14)
-        .frame(width: 332)
-        .confirmationDialog(
-            store.hasAnyBusyTool ? "Quit Orbit while a tool is running?" : "Quit Orbit while Keep Awake is active?",
-            isPresented: $showQuitConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Quit Anyway", role: .destructive) {
-                NSApp.terminate(nil)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(store.power.isAsserting
-                 ? "Quitting stops Keep Awake immediately (permanent 24×7 power settings stay active)\(store.hasAnyBusyTool ? " and interrupts the task currently in progress" : "")."
-                 : "Quitting now will interrupt the sync, update check, or cleanup currently in progress.")
+        .frame(width: 344)
+    }
+
+    private func confirmQuit() {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = store.hasAnyBusyTool
+            ? "Quit Orbit while a tool is running?"
+            : "Quit Orbit while Keep Awake is active?"
+        alert.informativeText = store.power.isAsserting
+            ? "Quitting stops Keep Awake immediately (permanent 24×7 power settings stay active)\(store.hasAnyBusyTool ? " and interrupts the task currently in progress" : "")."
+            : "Quitting now will interrupt the sync, update check, or cleanup currently in progress."
+        alert.addButton(withTitle: "Quit Anyway")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        NSApp.activate()
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSApp.terminate(nil)
         }
     }
 
@@ -116,6 +119,7 @@ struct MenuBarView: View {
 
 private struct MenuBarToolRow: View {
     @EnvironmentObject private var store: OrbitStore
+    @State private var iCloudReady = false
     let tool: ToolID
     let onOpen: () -> Void
 
@@ -132,7 +136,7 @@ private struct MenuBarToolRow: View {
                         Text(statusDetail)
                             .font(.caption2)
                             .foregroundStyle(statusColor)
-                            .lineLimit(2)
+                            .lineLimit(3)
                     }
                 }
                 .contentShape(Rectangle())
@@ -160,6 +164,18 @@ private struct MenuBarToolRow: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color.primary.opacity(0.035))
         )
+        .onAppear {
+            refreshICloudReady()
+        }
+        .onChange(of: store.config.cloudSync.iCloudDrivePath) { _, _ in
+            refreshICloudReady()
+        }
+    }
+
+    private func refreshICloudReady() {
+        guard tool == .cloudSync else { return }
+        let path = store.config.cloudSync.iCloudDrivePath
+        iCloudReady = !path.isEmpty && FileManager.default.fileExists(atPath: path)
     }
 
     private var statusColor: Color {
@@ -189,6 +205,8 @@ private struct MenuBarToolRow: View {
         case .cloudSync:
             if rawHealth.isBusy { return rawHealth.label }
             guard store.isEnabled(tool) else { return "Off" }
+            if case .warning(let msg) = rawHealth { return msg }
+            if case .error(let msg) = rawHealth { return msg }
             if let summary = store.cloudSync.lastSummary {
                 return summary.compactDescription
             }
@@ -198,33 +216,18 @@ private struct MenuBarToolRow: View {
         case .upgrade:
             if rawHealth.isBusy { return rawHealth.label }
             let count = store.upgrade.enabledItems.filter { if case .eligible = $0.status { return true }; return false }.count
-            if count > 0 { return "\(count) ready to update" }
-            if case .warning(let msg) = rawHealth { return msg }
+            if case .warning(let msg) = rawHealth {
+                return count > 0 ? "\(count) ready · \(msg)" : msg
+            }
             if case .error(let msg) = rawHealth { return msg }
+            if count > 0 { return "\(count) ready to update" }
+            if store.config.upgrade.checkMacOSUpdates, let macLabel = store.upgrade.pendingMacOSUpdateLabel {
+                let downloaded = store.config.upgrade.lastDownloadedMacOSUpdateLabel == macLabel ? " · downloaded" : ""
+                return "macOS update available\(downloaded)"
+            }
             return store.isEnabled(tool) ? rawHealth.label : "Off"
         case .cleaner:
-            if rawHealth.isBusy { return rawHealth.label }
-            if store.cleaner.lastRunWasCancelled {
-                return store.cleaner.lastActionWasClean ? "Cleanup cancelled; some files may have been removed." : "Scan cancelled."
-            }
-            if store.cleaner.lastActionWasClean {
-                if store.cleaner.lastCleanedBytes > 0 {
-                    let verb = store.cleaner.lastCleanedMovedToTrash == true ? "Moved to Trash" : "Cleaned"
-                    return "\(verb) \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
-                }
-                let errorCount = store.cleaner.reports.reduce(0) { $0 + $1.errorCount }
-                return errorCount > 0 ? "Some files couldn't be removed." : "Scan again to check for old files."
-            }
-            let selected = Set(store.cleaner.availableTargets.filter { store.config.cleaner.isTargetEnabled($0) })
-            guard store.cleaner.lastScannedMinDays == store.config.cleaner.minUnusedDays,
-                  store.cleaner.lastScannedTargets == selected else { return "Scan to check for old files." }
-            let bytes = store.cleaner.reports
-                .filter { store.config.cleaner.isTargetEnabled($0.id) }
-                .reduce(Int64(0)) { $0 + $1.remainingBytes }
-            if bytes > 0 {
-                return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) + " ready"
-            }
-            return store.isEnabled(tool) ? rawHealth.label : "Off"
+            return ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: "Off")
         }
     }
 
@@ -242,8 +245,11 @@ private struct MenuBarToolRow: View {
         let busy = store.isBusy(for: tool)
         switch tool {
         case .cloudSync:
-            let iCloudReady = !store.config.cloudSync.iCloudDrivePath.isEmpty
-                && FileManager.default.fileExists(atPath: store.config.cloudSync.iCloudDrivePath)
+            let disabledReason: String? = busy
+                ? "Sync is already running"
+                : (!store.cloudSync.auth.isSignedIn
+                    ? "Sign in to Google Drive first"
+                    : (!iCloudReady ? "Choose an iCloud Drive folder first" : nil))
             Button {
                 Task { await store.cloudSync.syncNow(overrideConfig: store.config.cloudSync) }
             } label: {
@@ -254,10 +260,13 @@ private struct MenuBarToolRow: View {
                 }
             }
             .buttonStyle(.borderless)
-            .disabled(busy || !store.cloudSync.auth.isSignedIn || !iCloudReady)
-            .help(store.config.cloudSync.dryRun ? "Test Sync Now" : "Sync Now")
+            .disabled(disabledReason != nil)
+            .help(disabledReason ?? (store.config.cloudSync.dryRun ? "Test Sync Now" : "Sync Now"))
             .accessibilityLabel(busy ? "Syncing cloud folders" : (store.config.cloudSync.dryRun ? "Test cloud sync now" : "Sync Cloud folders now"))
         case .upgrade:
+            let disabledReason: String? = busy
+                ? "Update check is already running"
+                : (!hasEnabledUpgradeSource ? "Select at least one update source first" : nil)
             Button {
                 Task { await store.upgrade.checkForUpdates(config: store.config.upgrade) }
             } label: {
@@ -268,10 +277,13 @@ private struct MenuBarToolRow: View {
                 }
             }
             .buttonStyle(.borderless)
-            .disabled(busy || !hasEnabledUpgradeSource)
-            .help("Check for Updates")
+            .disabled(disabledReason != nil)
+            .help(disabledReason ?? "Check for Updates")
             .accessibilityLabel(busy ? "Checking for updates" : "Check for updates")
         case .cleaner:
+            let disabledReason: String? = busy
+                ? "Cleaner is already running"
+                : (!hasEnabledCleanerTarget ? "Select at least one supported cache target first" : nil)
             Button {
                 Task { await store.cleaner.scan(config: store.config.cleaner) }
             } label: {
@@ -282,8 +294,8 @@ private struct MenuBarToolRow: View {
                 }
             }
             .buttonStyle(.borderless)
-            .disabled(busy || !hasEnabledCleanerTarget)
-            .help("Scan Unused Caches")
+            .disabled(disabledReason != nil)
+            .help(disabledReason ?? "Scan Unused Caches")
             .accessibilityLabel(busy ? "Scanning unused caches" : "Scan unused caches")
         case .power:
             EmptyView()

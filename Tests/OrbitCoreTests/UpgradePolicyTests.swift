@@ -198,6 +198,36 @@ final class UpgradePolicyTests: XCTestCase {
         XCTAssertNil(UpgradePolicy.parseUvToolEntry("foo v1.0.0 (editable)"))
         XCTAssertEqual(UpgradePolicy.parseUvToolEntry("warning-tool v1.0.0")?.name, "warning-tool")
         XCTAssertNil(UpgradePolicy.parseUvToolEntry("pkg vv1.2.3"))
+        XCTAssertNil(UpgradePolicy.parseUvToolEntry("Installed 2"))
         XCTAssertEqual(UpgradePolicy.parseMacOSUpdateLabels(from: "* Label: macOS Tahoe 26.3\r\n"), ["macOS Tahoe 26.3"])
+
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a2.dev1", "1.2.3a2"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a2", "1.2.3a2.dev1"), 1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a2.dev1", "1.2.3a2.dev2"), -1)
+
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg[]"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg[../a]"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg[[a]"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg]"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg[a]extra"))
+
+        XCTAssertEqual(
+            UpgradePolicy.classifyClaudeCodeInstall(resolvedExecutablePath: "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+            .npm
+        )
+        XCTAssertEqual(
+            UpgradePolicy.classifyClaudeCodeInstall(resolvedExecutablePath: "/opt/homebrew/Caskroom/claude-code/2.1.0/claude"),
+            .homebrewCask
+        )
+        XCTAssertEqual(
+            UpgradePolicy.classifyClaudeCodeInstall(resolvedExecutablePath: "/Users/alice/.local/share/claude/versions/2.1.0"),
+            .native
+        )
+        XCTAssertEqual(
+            UpgradePolicy.classifyClaudeCodeInstall(resolvedExecutablePath: "/usr/local/bin/claude"),
+            .unknown
+        )
+        XCTAssertEqual(UpgradePolicy.parseClaudeVersion(from: "2.1.12 (Claude Code)"), "2.1.12")
+        XCTAssertNil(UpgradePolicy.parseClaudeVersion(from: "Claude Code"))
     }
 }

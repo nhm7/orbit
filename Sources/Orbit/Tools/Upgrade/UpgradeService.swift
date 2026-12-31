@@ -2,7 +2,7 @@ import Foundation
 import AppKit
 import OrbitCore
 
-enum UpgradeSource: String, Codable, CaseIterable, Identifiable {
+enum UpgradeSource: String, Codable, CaseIterable, Identifiable, Sendable {
     case homebrew
     case homebrewCask
     case claudeCode
@@ -35,11 +35,10 @@ enum UpgradeSource: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-enum UpgradeItemStatus: Equatable {
+enum UpgradeItemStatus: Equatable, Sendable {
     case eligible
     case coolingDown(hoursRemaining: Int)
     case upgraded
-    case pendingMacOS(daysSeen: Int)
     case failed(String)
 
     var badgeText: String {
@@ -47,7 +46,6 @@ enum UpgradeItemStatus: Equatable {
         case .eligible: return "Ready"
         case .coolingDown(let h): return "Waiting \(h)h"
         case .upgraded: return "Updated"
-        case .pendingMacOS(let d): return d == 0 ? "Available" : "Waiting \(d)d"
         case .failed: return "Failed"
         }
     }
@@ -58,7 +56,7 @@ enum UpgradeItemStatus: Equatable {
     }
 }
 
-struct UpgradeItem: Identifiable, Equatable {
+struct UpgradeItem: Identifiable, Equatable, Sendable {
     let id: String
     let source: UpgradeSource
     let name: String
@@ -97,7 +95,7 @@ struct UpgradeItem: Identifiable, Equatable {
     }
 }
 
-struct UpgradeConfig: Codable, Equatable {
+struct UpgradeConfig: Codable, Equatable, Sendable {
     var cooldownHours: Int
     var checkIntervalHours: Int
     var autoUpgradeEnabled: Bool
@@ -209,6 +207,7 @@ final class UpgradeService: ObservableObject {
     @Published private(set) var pendingMacOSUpdateLabel: String?
     @Published private(set) var macOSUpdateDaysSeen: Int = 0
     @Published private(set) var installedSources: Set<UpgradeSource> = [.macOS]
+    @Published private(set) var claudeCodeInstallMethod: UpgradePolicy.ClaudeCodeInstallMethod = .unknown
     @Published private(set) var statusMessage: String?
     @Published private(set) var statusIsWarning = false
 
@@ -223,6 +222,7 @@ final class UpgradeService: ObservableObject {
     private let scheduler = EnergyScheduler()
     private var activeTask: Task<Void, Never>?
     private var activeRunID: UUID?
+    private var activeRunIsScheduled = false
     private var isRunning = false
     private var isEnabled = false
     private var activeConfig: UpgradeConfig = .default
@@ -235,7 +235,7 @@ final class UpgradeService: ObservableObject {
     }()
 
     func detectInstalledSources() async {
-        let detected = await Task.detached(priority: .utility) { () -> Set<UpgradeSource> in
+        let detected = await Task.detached(priority: .utility) { () -> (Set<UpgradeSource>, UpgradePolicy.ClaudeCodeInstallMethod) in
             var sources: Set<UpgradeSource> = [.macOS]
             if ProcessRunner.resolveExecutable("brew") != nil {
                 sources.insert(.homebrew)
@@ -243,16 +243,23 @@ final class UpgradeService: ObservableObject {
             }
             if ProcessRunner.resolveExecutable("npm") != nil {
                 sources.insert(.npmGlobal)
-                if ProcessRunner.resolveExecutable("claude") != nil {
+            }
+            var claudeMethod: UpgradePolicy.ClaudeCodeInstallMethod = .unknown
+            if let claudePath = ProcessRunner.resolveExecutable("claude") {
+                let resolved = URL(fileURLWithPath: claudePath).resolvingSymlinksInPath().path
+                claudeMethod = UpgradePolicy.classifyClaudeCodeInstall(resolvedExecutablePath: resolved)
+                // Avoid double-reporting Homebrew cask installs (already tracked via .homebrewCask).
+                if claudeMethod != .homebrewCask {
                     sources.insert(.claudeCode)
                 }
             }
             if ProcessRunner.resolveExecutable("uv") != nil {
                 sources.insert(.uvTools)
             }
-            return sources
+            return (sources, claudeMethod)
         }.value
-        installedSources = detected
+        installedSources = detected.0
+        claudeCodeInstallMethod = detected.1
     }
 
     func apply(enabled: Bool, config: UpgradeConfig) {
@@ -260,6 +267,9 @@ final class UpgradeService: ObservableObject {
         isEnabled = enabled
         scheduler.cancel(identifier: "upgrade.check")
         guard enabled else {
+            if activeRunIsScheduled {
+                activeTask?.cancel()
+            }
             if !isRunning { health = .off }
             return
         }
@@ -267,17 +277,20 @@ final class UpgradeService: ObservableObject {
         let interval = TimeInterval(safeHours) * 3600.0
         scheduler.schedule(identifier: "upgrade.check", interval: interval, toleranceRatio: 0.25, qos: .background) { [weak self] in
             guard let self else { return }
-            let cfg = await MainActor.run { self.activeConfig }
+            let cfg: UpgradeConfig? = await MainActor.run {
+                self.isEnabled ? self.activeConfig : nil
+            }
+            guard let cfg else { return }
             if cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
                 OrbitLogger.shared.log(.info, category: "Upgrades", "Skipped scheduled check while on battery power")
                 return
             }
-            await self.checkForUpdates(config: cfg, allowMacOSAutoDownload: true)
+            await self.checkForUpdates(config: cfg, allowMacOSAutoDownload: true, isScheduled: true)
             let autoConfig: UpgradeConfig? = await MainActor.run {
                 (self.isEnabled && self.activeConfig.autoUpgradeEnabled && !self.statusIsWarning) ? self.activeConfig : nil
             }
             if let autoConfig {
-                await self.upgradeEligible(config: autoConfig, automatic: true)
+                await self.upgradeEligible(config: autoConfig, automatic: true, isScheduled: true)
             }
         }
         if !isRunning { updateHealthFromItems() }
@@ -286,6 +299,7 @@ final class UpgradeService: ObservableObject {
     func stop() {
         isEnabled = false
         activeRunID = nil
+        activeRunIsScheduled = false
         activeTask?.cancel()
         activeTask = nil
         isRunning = false
@@ -297,12 +311,12 @@ final class UpgradeService: ObservableObject {
         activeTask?.cancel()
     }
 
-    func checkForUpdates(config: UpgradeConfig? = nil, allowMacOSAutoDownload: Bool = false) async {
+    func checkForUpdates(config: UpgradeConfig? = nil, allowMacOSAutoDownload: Bool = false, isScheduled: Bool = false) async {
         guard !isRunning else { return }
         let initialConfig = config ?? activeConfig
-        activeConfig = initialConfig
         let runID = UUID()
         activeRunID = runID
+        activeRunIsScheduled = isScheduled
         isRunning = true
         statusMessage = nil
         statusIsWarning = false
@@ -312,15 +326,17 @@ final class UpgradeService: ObservableObject {
             guard let self else { return }
             var cfg = initialConfig
             var checkHadWarnings = false
+            var startedMacOSDownload = false
             defer {
                 if self.activeRunID == runID {
                     self.isRunning = false
                     self.activeTask = nil
                     self.activeRunID = nil
+                    self.activeRunIsScheduled = false
                     if Task.isCancelled {
-                        self.statusMessage = "Update check cancelled."
-                        self.statusIsWarning = true
-                        self.health = .warning("Cancelled")
+                        self.statusMessage = startedMacOSDownload ? "macOS download cancelled." : "Update check cancelled."
+                        self.statusIsWarning = false
+                        self.updateHealthFromItems()
                     } else {
                         self.updateHealthFromItems()
                         if checkHadWarnings {
@@ -355,28 +371,37 @@ final class UpgradeService: ObservableObject {
             }
 
             if cfg.manageClaudeCode && self.installedSources.contains(.claudeCode) {
-                let result = await Self.checkNpmPackage(
-                    name: "@anthropic-ai/claude-code",
-                    source: .claudeCode,
+                let result = await Self.checkClaudeCode(
+                    installMethod: self.claudeCodeInstallMethod,
                     cooldownHours: cfg.cooldownHours
                 )
                 guard self.activeRunID == runID, !Task.isCancelled else { return }
                 if let item = result.item { discovered.append(item) }
-                if result.failed { checkWarnings.append("Couldn't check Claude Code updates.") }
+                if result.failed {
+                    let msg = "Couldn't check Claude Code updates."
+                    checkWarnings.append(msg)
+                    OrbitLogger.shared.log(.warning, category: "Upgrades", msg)
+                }
             }
 
             if cfg.manageNpmGlobal && self.installedSources.contains(.npmGlobal) {
                 let (npmItems, warning) = await self.checkGlobalNpm(cooldownHours: cfg.cooldownHours)
                 guard self.activeRunID == runID, !Task.isCancelled else { return }
                 discovered.append(contentsOf: npmItems)
-                if let warning { checkWarnings.append(warning) }
+                if let warning {
+                    checkWarnings.append(warning)
+                    OrbitLogger.shared.log(.warning, category: "Upgrades", warning)
+                }
             }
 
             if cfg.manageUvTools && self.installedSources.contains(.uvTools) {
                 let (uvItems, warning) = await self.checkUvTools(cooldownHours: cfg.cooldownHours)
                 guard self.activeRunID == runID, !Task.isCancelled else { return }
                 discovered.append(contentsOf: uvItems)
-                if let warning { checkWarnings.append(warning) }
+                if let warning {
+                    checkWarnings.append(warning)
+                    OrbitLogger.shared.log(.warning, category: "Upgrades", warning)
+                }
             }
 
             if cfg.checkMacOSUpdates {
@@ -398,7 +423,10 @@ final class UpgradeService: ObservableObject {
                     self.onConfigPersist?(self.activeConfig)
                 }
                 shouldAutoDownloadMacOS = wantsDownload && canAutoDownload
-                if let warning { checkWarnings.append(warning) }
+                if let warning {
+                    checkWarnings.append(warning)
+                    OrbitLogger.shared.log(.warning, category: "Upgrades", warning)
+                }
             } else {
                 self.pendingMacOSUpdateLabel = nil
                 self.macOSUpdateDaysSeen = 0
@@ -413,6 +441,7 @@ final class UpgradeService: ObservableObject {
             }
 
             if shouldAutoDownloadMacOS {
+                startedMacOSDownload = true
                 await self.performMacOSUpdateDownload(label: self.pendingMacOSUpdateLabel, openSettingsOnFailure: false)
             }
 
@@ -433,18 +462,19 @@ final class UpgradeService: ObservableObject {
         }
     }
 
-    func upgradeEligible(config: UpgradeConfig? = nil, ignoreBattery: Bool = false, automatic: Bool = false) async {
+    func upgradeEligible(config: UpgradeConfig? = nil, ignoreBattery: Bool = false, automatic: Bool = false, isScheduled: Bool = false) async {
         let cfg = config ?? activeConfig
         guard !isRunning else { return }
         if !ignoreBattery && cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
             statusIsWarning = true
-            statusMessage = "Plug in your Mac to install updates, or turn off \"Only check and install when plugged into power\"."
+            statusMessage = "Plug in your Mac to install updates, or turn off \"Only run scheduled checks and installs when plugged into power\"."
             health = .warning("On battery")
             return
         }
 
         let runID = UUID()
         activeRunID = runID
+        activeRunIsScheduled = isScheduled
         isRunning = true
         statusMessage = nil
         statusIsWarning = false
@@ -457,13 +487,12 @@ final class UpgradeService: ObservableObject {
                     self.isRunning = false
                     self.activeTask = nil
                     self.activeRunID = nil
+                    self.activeRunIsScheduled = false
                     if Task.isCancelled {
                         self.statusMessage = "Update cancelled."
-                        self.statusIsWarning = true
-                        self.health = .warning("Cancelled")
-                    } else {
-                        self.updateHealthFromItems()
+                        self.statusIsWarning = false
                     }
+                    self.updateHealthFromItems()
                 }
             }
 
@@ -487,13 +516,28 @@ final class UpgradeService: ObservableObject {
                 case .homebrewCask:
                     result = await ProcessRunner.run("brew", arguments: ["upgrade", "--cask", "--", item.name], timeout: 300)
                 case .claudeCode:
-                    guard let target = item.targetVersion, UpgradePolicy.isSafeVersion(target) else { continue }
-                    result = await ProcessRunner.run("npm", arguments: ["install", "-g", "--", "@anthropic-ai/claude-code@\(target)"], timeout: 240)
+                    if self.claudeCodeInstallMethod == .npm {
+                        guard let target = item.targetVersion, UpgradePolicy.isSafeVersion(target) else {
+                            self.items[idx].status = .failed("No verified target version available.")
+                            continue
+                        }
+                        result = await ProcessRunner.run("npm", arguments: ["install", "-g", "--", "@anthropic-ai/claude-code@\(target)"], timeout: 240)
+                    } else {
+                        self.items[idx].status = .failed("Native Claude Code installs cannot pin versions; run \"claude update\" in Terminal.")
+                        OrbitLogger.shared.log(.info, category: "Upgrades", "Skipped automatic update for non-npm Claude Code; run 'claude update' in Terminal")
+                        continue
+                    }
                 case .npmGlobal:
-                    guard let target = item.targetVersion, UpgradePolicy.isSafeVersion(target) else { continue }
+                    guard let target = item.targetVersion, UpgradePolicy.isSafeVersion(target) else {
+                        self.items[idx].status = .failed("No verified target version available.")
+                        continue
+                    }
                     result = await ProcessRunner.run("npm", arguments: ["install", "-g", "--", "\(item.name)@\(target)"], timeout: 240)
                 case .uvTools:
-                    guard let target = item.targetVersion, UpgradePolicy.isSafeVersion(target) else { continue }
+                    guard let target = item.targetVersion, UpgradePolicy.isSafeVersion(target) else {
+                        self.items[idx].status = .failed("No verified target version available.")
+                        continue
+                    }
                     let spec = item.installSpec ?? item.name
                     result = await ProcessRunner.run("uv", arguments: ["tool", "install", "--upgrade", "--", "\(spec)==\(target)"], timeout: 240)
                 case .macOS:
@@ -535,9 +579,11 @@ final class UpgradeService: ObservableObject {
         guard !isRunning else { return }
         let runID = UUID()
         activeRunID = runID
+        activeRunIsScheduled = false
         isRunning = true
         statusMessage = nil
         statusIsWarning = false
+        health = .working("Downloading macOS update…")
 
         let task = Task { [weak self] () -> Void in
             guard let self else { return }
@@ -546,13 +592,12 @@ final class UpgradeService: ObservableObject {
                     self.isRunning = false
                     self.activeTask = nil
                     self.activeRunID = nil
+                    self.activeRunIsScheduled = false
                     if Task.isCancelled {
                         self.statusMessage = "macOS download cancelled."
-                        self.statusIsWarning = true
-                        self.health = .warning("Cancelled")
-                    } else {
-                        self.updateHealthFromItems()
+                        self.statusIsWarning = false
                     }
+                    self.updateHealthFromItems()
                 }
             }
             await self.performMacOSUpdateDownload(label: self.pendingMacOSUpdateLabel, openSettingsOnFailure: true)
@@ -588,10 +633,11 @@ final class UpgradeService: ObservableObject {
             let msg = "macOS update downloaded. Open System Settings to finish installing."
             appendStatusMessage(msg, isWarning: false)
             OrbitLogger.shared.log(.info, category: "Upgrades", msg)
-            NotificationService.shared.send(
+            await NotificationService.shared.send(
                 title: "macOS Update Ready",
                 body: "Downloaded and ready to install in System Settings.",
-                enabled: notificationsEnabledProvider?() ?? false
+                enabled: notificationsEnabledProvider?() ?? false,
+                identifier: "dev.nhm7.orbit.macos-update"
             )
         } else {
             let msg = openSettingsOnFailure
@@ -627,7 +673,11 @@ final class UpgradeService: ObservableObject {
         } else if waitingCount > 0 {
             health = .active("\(waitingCount) waiting")
         } else if activeConfig.checkMacOSUpdates && pendingMacOSUpdateLabel != nil {
-            health = .warning("macOS update")
+            if macOSUpdateDaysSeen >= activeConfig.macOSReminderDays {
+                health = .warning("macOS update")
+            } else {
+                health = .active("macOS update available")
+            }
         } else {
             health = isEnabled ? .active("Up to date") : .off
         }
@@ -722,6 +772,25 @@ final class UpgradeService: ObservableObject {
 
     // MARK: - npm / Claude Code CLI
 
+    private nonisolated static func checkClaudeCode(
+        installMethod: UpgradePolicy.ClaudeCodeInstallMethod,
+        cooldownHours: Int
+    ) async -> (item: UpgradeItem?, failed: Bool) {
+        if installMethod == .npm {
+            return await checkNpmPackage(name: "@anthropic-ai/claude-code", source: .claudeCode, cooldownHours: cooldownHours)
+        }
+        let verRes = await ProcessRunner.run("claude", arguments: ["--version"], timeout: 15)
+        guard verRes.succeeded, let current = UpgradePolicy.parseClaudeVersion(from: verRes.stdout) else {
+            return (nil, true)
+        }
+        return await checkNpmPackage(
+            name: "@anthropic-ai/claude-code",
+            source: .claudeCode,
+            knownCurrent: current,
+            cooldownHours: cooldownHours
+        )
+    }
+
     private func checkGlobalNpm(cooldownHours: Int) async -> ([UpgradeItem], String?) {
         guard ProcessRunner.resolveExecutable("npm") != nil else { return ([], nil) }
         let res = await ProcessRunner.run("npm", arguments: ["outdated", "-g", "--json"], timeout: 60)
@@ -765,13 +834,13 @@ final class UpgradeService: ObservableObject {
         knownCurrent: String? = nil,
         cooldownHours: Int
     ) async -> (item: UpgradeItem?, failed: Bool) {
-        guard ProcessRunner.resolveExecutable("npm") != nil,
-              UpgradePolicy.isSafePackageSpec(name) else { return (nil, true) }
+        guard UpgradePolicy.isSafePackageSpec(name) else { return (nil, true) }
 
         let current: String
         if let knownCurrent {
             current = knownCurrent
         } else {
+            guard ProcessRunner.resolveExecutable("npm") != nil else { return (nil, true) }
             let listRes = await ProcessRunner.run("npm", arguments: ["list", "-g", name, "--depth=0", "--json"], timeout: 20)
             guard let data = listRes.stdout.data(using: .utf8),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -971,13 +1040,16 @@ final class UpgradeService: ObservableObject {
             }()
             if !alreadyNotifiedRecently {
                 let dayWord = days == 1 ? "day" : "days"
-                NotificationService.shared.send(
+                let delivered = await NotificationService.shared.send(
                     title: "macOS Update Waiting",
                     body: "\(label) has been available for \(days) \(dayWord).",
-                    enabled: notificationsEnabledProvider?() ?? false
+                    enabled: notificationsEnabledProvider?() ?? false,
+                    identifier: "dev.nhm7.orbit.macos-update"
                 )
-                cfg.lastNotifiedMacOSUpdateLabel = label
-                cfg.lastNotifiedMacOSUpdateAt = Date()
+                if delivered {
+                    cfg.lastNotifiedMacOSUpdateLabel = label
+                    cfg.lastNotifiedMacOSUpdateAt = Date()
+                }
             }
         }
         return (cfg, false, nil)

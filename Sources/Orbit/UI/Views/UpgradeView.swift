@@ -5,16 +5,24 @@ struct UpgradeView: View {
     @EnvironmentObject private var store: OrbitStore
     @State private var showUpgradeConfirm = false
     @State private var showMacOSDownloadConfirm = false
+    @State private var showAutoUpgradeNoWaitConfirm = false
     @State private var showMoreOptions = false
 
     private var toolItems: [UpgradeItem] {
         store.upgrade.enabledItems.filter { $0.source != .macOS }
     }
 
+    private var isNativeClaudeCode: Bool {
+        store.upgrade.claudeCodeInstallMethod != .npm
+    }
+
     private var eligibleItems: [UpgradeItem] {
-        toolItems.filter {
-            if case .eligible = $0.status { return true }
-            return false
+        toolItems.filter { item in
+            guard case .eligible = item.status else { return false }
+            if item.source == .claudeCode && isNativeClaudeCode {
+                return false
+            }
+            return true
         }
     }
 
@@ -34,8 +42,27 @@ struct UpgradeView: View {
         eligibleItems.contains { $0.source == .homebrew || $0.source == .homebrewCask }
     }
 
+    private var hasPinnedUpdates: Bool {
+        eligibleItems.contains { $0.source == .npmGlobal || $0.source == .uvTools || ($0.source == .claudeCode && !isNativeClaudeCode) }
+    }
+
     private var isBusy: Bool {
         store.isBusy(for: .upgrade)
+    }
+
+    private var upgradeConfirmMessage: String {
+        var notes: [String] = []
+        if hasCaskUpdates {
+            notes.append("Some apps may close while updating.")
+        }
+        if hasHomebrewUpdates {
+            notes.append("Homebrew may install a newer version than the one checked.")
+        }
+        if hasPinnedUpdates {
+            notes.append("Selected npm, uv, and npm-installed Claude Code updates install the checked version.")
+        }
+        notes.append("Review the results after updating.")
+        return notes.joined(separator: " ")
     }
 
     var body: some View {
@@ -64,10 +91,18 @@ struct UpgradeView: View {
                 OrbitCard {
                     HStack(spacing: 8) {
                         Image(systemName: isWarning ? "exclamationmark.triangle" : "info.circle")
-                            .foregroundStyle(isWarning ? OrbitTheme.statusAmber : OrbitTheme.upgradeIndigo)
+                            .foregroundStyle(isWarning ? OrbitTheme.statusAmber : OrbitTheme.upgradeIndigoText)
                             .accessibilityHidden(true)
                         Text(statusMessage)
                             .font(.caption)
+                        Spacer(minLength: 8)
+                        if isWarning {
+                            Button("View Log") {
+                                store.selectedSidebarItem = .activity
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
                     }
                 }
             }
@@ -77,7 +112,7 @@ struct UpgradeView: View {
                 OrbitCard {
                     HStack {
                         Image(systemName: "desktopcomputer.and.arrow.down")
-                            .foregroundStyle(OrbitTheme.upgradeIndigo)
+                            .foregroundStyle(OrbitTheme.upgradeIndigoText)
                             .font(.title3)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
@@ -103,7 +138,7 @@ struct UpgradeView: View {
                         }
                         .controlSize(.small)
                         .buttonStyle(.borderedProminent)
-                        .tint(OrbitTheme.upgradeIndigo)
+                        .tint(OrbitTheme.upgradeButtonTint)
                     }
                 }
             }
@@ -124,9 +159,15 @@ struct UpgradeView: View {
                     if toolItems.isEmpty {
                         Text(isBusy && store.upgrade.lastCheckedAt == nil
                              ? "Checking for updates…"
-                             : (store.upgrade.lastCheckedAt == nil
-                                ? "Haven't checked yet. Click Check Now to see available updates."
-                                : (store.upgrade.statusIsWarning ? "Some checks may not have finished. See the message above." : "No updates found.")))
+                             : (!hasAnyEnabledSource
+                                ? "Select at least one tool below to check for updates."
+                                : (store.upgrade.lastCheckedAt == nil
+                                   ? "Haven't checked yet. Click Check Now to see available updates."
+                                   : (store.upgrade.statusIsWarning
+                                      ? "Some checks may not have finished. See the message above."
+                                      : (store.config.upgrade.checkMacOSUpdates && store.upgrade.pendingMacOSUpdateLabel != nil
+                                         ? "No app or command-line tool updates found."
+                                         : "No updates found.")))))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 8)
@@ -140,6 +181,11 @@ struct UpgradeView: View {
                                         Text(versionLine(for: item))
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
+                                        if item.source == .claudeCode && isNativeClaudeCode {
+                                            Text("Run \"claude update\" in Terminal to update a non-npm install.")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
                                     Spacer(minLength: 10)
                                     statusBadge(item.status)
@@ -178,7 +224,9 @@ struct UpgradeView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(source.label)
                                     .font(.subheadline.weight(.medium))
-                                Text(source.description)
+                                Text(source == .claudeCode && isNativeClaudeCode
+                                     ? "Checks version updates read-only (update with claude update)"
+                                     : source.description)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -190,7 +238,17 @@ struct UpgradeView: View {
 
                     Divider()
 
-                    Toggle(isOn: binding(\.autoUpgradeEnabled)) {
+                    Toggle(isOn: Binding(
+                        get: { store.config.upgrade.autoUpgradeEnabled },
+                        set: { newValue in
+                            if newValue && store.config.upgrade.cooldownHours < 1 {
+                                showAutoUpgradeNoWaitConfirm = true
+                            } else {
+                                store.config.upgrade.autoUpgradeEnabled = newValue
+                                store.saveAndApply(.upgrade)
+                            }
+                        }
+                    )) {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Install updates automatically")
                                 .font(.subheadline)
@@ -198,6 +256,11 @@ struct UpgradeView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                    }
+                    if store.config.upgrade.onlyOnACPower && !store.isOnACPower {
+                        Text("On battery power — scheduled checks and installs will wait until plugged in.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -272,6 +335,19 @@ struct UpgradeView: View {
             await store.upgrade.detectInstalledSources()
         }
         .confirmationDialog(
+            "Enable Automatic Updates With No Wait Period?",
+            isPresented: $showAutoUpgradeNoWaitConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Turn On") {
+                store.config.upgrade.autoUpgradeEnabled = true
+                store.saveAndApply(.upgrade)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Ready npm and uv releases will install immediately during scheduled checks without waiting for new releases to settle.")
+        }
+        .confirmationDialog(
             "Install \(eligibleItems.count) Ready Update\(eligibleItems.count == 1 ? "" : "s")?",
             isPresented: $showUpgradeConfirm,
             titleVisibility: .visible
@@ -281,10 +357,7 @@ struct UpgradeView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text((hasCaskUpdates ? "Some apps may close while updating. " : "")
-                 + (hasHomebrewUpdates
-                    ? "Homebrew may install a newer version than the one checked. Review the results after updating."
-                    : "Selected npm, uv, and Claude Code updates install the checked version."))
+            Text(upgradeConfirmMessage)
         }
         .confirmationDialog(
             "Download macOS Update?",
@@ -343,7 +416,7 @@ struct UpgradeView: View {
                 Label("Update (\(eligibleItems.count))", systemImage: "arrow.down.circle.fill")
             }
             .buttonStyle(.borderedProminent)
-            .tint(OrbitTheme.upgradeIndigo)
+            .tint(OrbitTheme.upgradeButtonTint)
             .disabled(eligibleItems.isEmpty || isBusy)
         }
     }
@@ -360,10 +433,9 @@ struct UpgradeView: View {
     private func statusBadge(_ status: UpgradeItemStatus) -> some View {
         let color: Color = {
             switch status {
-            case .eligible: return OrbitTheme.upgradeIndigo
+            case .eligible: return OrbitTheme.upgradeIndigoText
             case .coolingDown: return OrbitTheme.statusAmber
             case .upgraded: return OrbitTheme.statusGreen
-            case .pendingMacOS: return OrbitTheme.syncBlue
             case .failed: return OrbitTheme.alertCoral
             }
         }()
@@ -373,7 +445,7 @@ struct UpgradeView: View {
             .lineLimit(1)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(Capsule().fill(color.opacity(0.12)))
+            .background(Capsule().fill(color.opacity(0.14)))
     }
 
     private func sourceBinding(_ source: UpgradeSource) -> Binding<Bool> {

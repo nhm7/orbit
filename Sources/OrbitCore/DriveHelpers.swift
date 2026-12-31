@@ -24,6 +24,12 @@ public enum DriveHelpers {
             defer { lock.unlock() }
             return withFractional.date(from: raw) ?? standard.date(from: raw)
         }
+
+        func format(_ date: Date) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return withFractional.string(from: date)
+        }
     }
 
     /// Canonical NFC-lowercased relative path key for APFS case-insensitive & Unicode-safe collision checks.
@@ -44,7 +50,8 @@ public enum DriveHelpers {
         guard !name.isEmpty, name != ".", name != ".." else { return false }
         if name.contains("/") || name.contains("\0") { return false }
         if name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) { return false }
-        return name.utf8.count <= 255
+        let maxBytes = max(name.utf8.count, name.decomposedStringWithCanonicalMapping.utf8.count)
+        return maxBytes <= 255
     }
 
     /// Joins `relativePath` onto `root`, rejects any existing symbolic link in parent segments
@@ -127,6 +134,11 @@ public enum DriveHelpers {
         return rfc3339Parser.parse(raw)
     }
 
+    /// Formats a `Date` as RFC 3339 with fractional seconds (UTC).
+    public static func formatRFC3339(_ date: Date) -> String {
+        rfc3339Parser.format(date)
+    }
+
     /// Maps common file extensions to MIME types for cleaner Drive previews/icons.
     public static func mimeType(forFilename name: String) -> String {
         let ext = (name as NSString).pathExtension.lowercased()
@@ -172,5 +184,15 @@ public enum DriveHelpers {
             return remainder.isEmpty ? "iCloud Drive" : "iCloud Drive / \(remainder.joined(separator: "/"))"
         }
         return URL(fileURLWithPath: path).lastPathComponent
+    }
+
+    /// Returns true only when `path` points to the root `com~apple~CloudDocs` directory itself
+    /// (avoiding false positives on unrelated local folders named "iCloud Drive").
+    public static func isEntireICloudDrive(path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
+        guard let idx = components.firstIndex(of: "com~apple~CloudDocs") else { return false }
+        let remainder = components[(idx + 1)...].filter { !$0.isEmpty && $0 != "/" }
+        return remainder.isEmpty
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 
 public enum SyncRules {
-    private static let conflictCopySuffixRegex = #" \(conflict \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}(?:-\d+)?\)$"#
+    private static let conflictCopyFullNameRegex = #" \(conflict \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}(?:-\d+)?\)(?:\.[^./]*)?$"#
     private static let maxFilenameBytes = 255
 
     /// Matches exact filenames (case-insensitive) and simple `*` prefix/suffix globs (e.g. `*.gdoc`, `~$*`, `._*`).
@@ -33,10 +33,9 @@ public enum SyncRules {
         return false
     }
 
-    /// Returns true only for Orbit-generated timestamped conflict backup copies (anchored at base-name end).
+    /// Returns true only for Orbit-generated timestamped conflict backup copies (including dotfiles and extensionless names).
     public static func isConflictCopy(name: String) -> Bool {
-        let (base, _) = splitBaseAndExtension(name)
-        return base.range(of: conflictCopySuffixRegex, options: .regularExpression) != nil
+        name.range(of: conflictCopyFullNameRegex, options: .regularExpression) != nil
     }
 
     /// Builds a collision-safe conflict copy filename beside the original file using POSIX locale formatting,
