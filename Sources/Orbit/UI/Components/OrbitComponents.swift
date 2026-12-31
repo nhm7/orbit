@@ -69,7 +69,8 @@ struct ToolHeaderView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(width: 164)
+            .labelsHidden()
+            .fixedSize()
 
             Toggle("Enabled", isOn: Binding(
                 get: { store.isEnabled(tool) },
@@ -106,11 +107,16 @@ struct MenuBarPinToggle: View {
     let tool: ToolID
 
     var body: some View {
-        Toggle(isOn: Binding(
-            get: { store.isShownInMenuBar(tool) },
-            set: { store.setShowInMenuBar($0, for: tool) }
-        )) {
+        HStack {
             Label("Show in Menu Bar", systemImage: "menubar.rectangle")
+                .font(.subheadline.weight(.medium))
+            Spacer()
+            Toggle("Show in Menu Bar", isOn: Binding(
+                get: { store.isShownInMenuBar(tool) },
+                set: { store.setShowInMenuBar($0, for: tool) }
+            ))
+            .toggleStyle(.switch)
+            .labelsHidden()
         }
     }
 }

@@ -57,7 +57,8 @@ struct CloudSyncView: View {
                                 Text(dir.label).tag(dir)
                             }
                         }
-                        .frame(width: 210)
+                        .labelsHidden()
+                        .fixedSize()
                     }
 
                     Divider()

@@ -42,7 +42,6 @@ struct MainWindowView: View {
             ScrollView {
                 detailView
                     .padding(OrbitTheme.contentPadding)
-                    .frame(maxWidth: 760, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             }
             .background(Color(nsColor: .windowBackgroundColor))

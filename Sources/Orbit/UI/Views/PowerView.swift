@@ -34,6 +34,7 @@ struct PowerView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .labelsHidden()
 
                     Text(store.config.power.preset.description)
                         .font(.caption)
@@ -68,7 +69,8 @@ struct PowerView: View {
                             Text("4 hours").tag(240)
                             Text("8 hours").tag(480)
                         }
-                        .frame(width: 190)
+                        .labelsHidden()
+                        .fixedSize()
                     }
 
                     if let until = store.power.activeUntil {

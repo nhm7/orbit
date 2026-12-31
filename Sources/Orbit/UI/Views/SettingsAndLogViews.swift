@@ -127,7 +127,7 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Picker("", selection: Binding(
+                            Picker("Mode", selection: Binding(
                                 get: { store.configMode(for: tool) },
                                 set: { store.setConfigMode($0, for: tool) }
                             )) {
@@ -136,7 +136,8 @@ struct SettingsView: View {
                                 }
                             }
                             .pickerStyle(.segmented)
-                            .frame(width: 136)
+                            .labelsHidden()
+                            .fixedSize()
 
                             Toggle("Pin", isOn: Binding(
                                 get: { store.isShownInMenuBar(tool) },
