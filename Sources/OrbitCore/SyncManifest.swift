@@ -101,7 +101,7 @@ public struct SyncManifest: Codable, Equatable, Sendable {
             return false
         }
         if let md5, !md5.isEmpty, let baseMD5 = baseline.remoteMD5, !baseMD5.isEmpty {
-            return md5.caseInsensitiveCompare(baseMD5) == .orderedSame
+            return md5.lowercased() == baseMD5.lowercased()
         }
         return true
     }

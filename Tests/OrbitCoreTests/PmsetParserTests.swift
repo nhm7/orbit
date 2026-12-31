@@ -90,8 +90,9 @@ final class PmsetParserTests: XCTestCase {
         XCTAssertNil(PmsetACSnapshot(sleep: 999_999).restoreArguments())
         XCTAssertNil(PmsetACSnapshot().restoreArguments())
 
-        let encoded = try? JSONEncoder().encode(snapshot)
+        let unwrapped = try? XCTUnwrap(snapshot)
+        let encoded = unwrapped.flatMap { try? JSONEncoder().encode($0) }
         let decoded = encoded.flatMap { try? JSONDecoder().decode(PmsetACSnapshot.self, from: $0) }
-        XCTAssertEqual(decoded, snapshot)
+        XCTAssertEqual(decoded, unwrapped)
     }
 }

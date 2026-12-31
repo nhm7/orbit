@@ -20,15 +20,46 @@ public enum DriveHelpers {
         }()
 
         func parse(_ raw: String) -> Date? {
+            // Handle fractional seconds explicitly so macOS and Linux Foundation behave identically.
+            if let dotIdx = raw.lastIndex(of: "."),
+               let tIdx = raw.firstIndex(of: "T") ?? raw.firstIndex(of: "t"),
+               dotIdx > tIdx {
+                let afterDot = raw[raw.index(after: dotIdx)...]
+                let digits = afterDot.prefix { $0.isNumber }
+                let tz = afterDot.dropFirst(digits.count)
+                if !digits.isEmpty && (tz == "Z" || tz == "z" || tz.hasPrefix("+") || tz.hasPrefix("-")) {
+                    let whole = String(raw[..<dotIdx]) + String(tz)
+                    lock.lock()
+                    let base = standard.date(from: whole)
+                    lock.unlock()
+                    if let base, let fraction = Double("0." + digits) {
+                        return base.addingTimeInterval(fraction)
+                    }
+                    return nil
+                }
+            }
             lock.lock()
             defer { lock.unlock() }
             return withFractional.date(from: raw) ?? standard.date(from: raw)
         }
 
         func format(_ date: Date) -> String {
+            let secs = date.timeIntervalSince1970
+            guard secs.isFinite, abs(secs) < 1e12 else {
+                lock.lock()
+                defer { lock.unlock() }
+                return withFractional.string(from: date)
+            }
+            let totalMillis = Int64((secs * 1000.0).rounded())
+            let wholeSeconds = totalMillis >= 0 ? totalMillis / 1000 : (totalMillis - 999) / 1000
+            let millis = Int(totalMillis - wholeSeconds * 1000)
+            let wholeDate = Date(timeIntervalSince1970: TimeInterval(wholeSeconds))
             lock.lock()
-            defer { lock.unlock() }
-            return withFractional.string(from: date)
+            let base = standard.string(from: wholeDate)
+            lock.unlock()
+            guard base.hasSuffix("Z") else { return base }
+            let ms = String(1000 + millis).dropFirst()
+            return "\(base.dropLast()).\(ms)Z"
         }
     }
 
