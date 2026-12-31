@@ -236,7 +236,9 @@ final class UpgradeService: ObservableObject {
                 return
             }
             await self.checkForUpdates(config: cfg)
-            let stillEnabledAndAuto = await MainActor.run { self.isEnabled && self.activeConfig.autoUpgradeEnabled }
+            let stillEnabledAndAuto = await MainActor.run {
+                self.isEnabled && self.activeConfig.autoUpgradeEnabled && self.statusMessage == nil
+            }
             if stillEnabledAndAuto {
                 await self.upgradeEligible(config: self.activeConfig, automatic: true)
             }
