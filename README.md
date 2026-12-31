@@ -19,7 +19,7 @@
 
 ---
 
-Orbit is a calm, Apple HIG-inspired macOS utility suite built with **pure SwiftUI + AppKit** — no Electron, no WebViews, and zero external dependencies. Background tasks are event-driven (`FSEvents`) and coalesced through `NSBackgroundActivityScheduler` so idle energy draw stays near zero.
+Orbit is a collection of small, focused macOS utilities that quietly **orbit** around your Mac — staying out of the way until you need them. Built with **pure SwiftUI + AppKit** (no Electron, no WebViews, zero external dependencies), background work is event-driven (`FSEvents`) and coalesced through `NSBackgroundActivityScheduler` so idle energy draw stays near zero.
 
 ## Features
 
