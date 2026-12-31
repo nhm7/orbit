@@ -19,6 +19,7 @@ final class OrbitLogger: ObservableObject {
 
     @Published private(set) var entries: [LogEntry] = []
 
+    let logFileURL: URL
     private let maxMemoryEntries = 250
     private let maxFileBytes: UInt64 = 1_048_576 // 1 MB rolling cap
     private let queue = DispatchQueue(label: "dev.nhm7.orbit.logger", qos: .background)
@@ -28,13 +29,11 @@ final class OrbitLogger: ObservableObject {
         return f
     }()
 
-    var logFileURL: URL {
+    private init() {
         let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library", isDirectory: true)
-        return base.appendingPathComponent("Logs/Orbit/orbit.log", isDirectory: false)
+        self.logFileURL = base.appendingPathComponent("Logs/Orbit/orbit.log", isDirectory: false)
     }
-
-    private init() {}
 
     func log(_ level: LogEntry.Level, category: String, _ message: String) {
         let entry = LogEntry(timestamp: Date(), level: level, category: category, message: message)

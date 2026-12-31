@@ -19,18 +19,34 @@ jobs:
   release:
     runs-on: macos-26
     steps:
+      - name: Validate version format
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: invalid semver version '${VERSION}' (expected e.g. 1.0.0)" >&2
+            exit 1
+          fi
+
       - name: Checkout repository (SHA-256 compatible)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           rm -rf ./* ./.??* 2>/dev/null || true
           AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}.git"
           git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" \
-            clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://github.com/${{ github.repository }}.git" .
+            fetch --depth 1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Run XCTest suite (OrbitCoreTests)
+        run: swift test
 
       - name: Build Apple Silicon Orbit.app & DMG
         env:
           VERSION: ${{ inputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
         run: |
           chmod +x Scripts/build_app.sh
           ./Scripts/build_app.sh
@@ -42,18 +58,20 @@ jobs:
           echo "sha256=${HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ inputs.version }}
-          name: Orbit v${{ inputs.version }}
-          target_commitish: ${{ github.sha }}
-          generate_release_notes: true
-          make_latest: "true"
-          files: |
-            dist/Orbit-${{ inputs.version }}-arm64.dmg
-            dist/Orbit-${{ inputs.version }}-arm64.dmg.sha256
-            dist/Orbit-${{ inputs.version }}-arm64-macos.zip
-            dist/Orbit-${{ inputs.version }}-arm64-macos.zip.sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release create "v${VERSION}" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "Orbit v${VERSION}" \
+            --generate-notes \
+            --latest \
+            "dist/Orbit-${VERSION}-arm64.dmg" \
+            "dist/Orbit-${VERSION}-arm64.dmg.sha256" \
+            "dist/Orbit-${VERSION}-arm64-macos.zip" \
+            "dist/Orbit-${VERSION}-arm64-macos.zip.sha256"
 
       - name: Update Homebrew Cask
         env:
@@ -61,6 +79,7 @@ jobs:
         run: |
           VERSION="${{ inputs.version }}"
           SHA="${{ steps.sha.outputs.sha256 }}"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           cat > Casks/orbit.rb <<EOF
           cask "orbit" do
             version "${VERSION}"
@@ -68,7 +87,7 @@ jobs:
 
             url "https://github.com/nhm7/orbit/releases/download/v#{version}/Orbit-#{version}-arm64-macos.zip"
             name "Orbit"
-            desc "Lightweight native macOS utilities for cloud sync, 24x7 power, delayed upgrades, and cache cleanup"
+            desc "Lightweight native macOS utilities for cloud sync, Keep Awake, delayed upgrades, and cache cleanup"
             homepage "https://github.com/nhm7/orbit"
 
             depends_on arch: :arm64
@@ -87,6 +106,6 @@ jobs:
           git add Casks/orbit.rb
           if ! git diff --cached --quiet; then
             git commit -m "chore: update Homebrew cask to v${VERSION} [skip ci]"
-            AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" pull --rebase origin main || true
             git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main
           fi

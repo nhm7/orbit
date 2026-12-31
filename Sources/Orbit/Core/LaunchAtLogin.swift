@@ -32,4 +32,8 @@ enum LaunchAtLogin {
             return .failure(error)
         }
     }
+
+    static func openSystemSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
 }

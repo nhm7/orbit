@@ -1,0 +1,77 @@
+import XCTest
+@testable import OrbitCore
+
+final class DriveHelpersTests: XCTestCase {
+    func testEscapeQueryLiteralEscapesBackslashBeforeQuote() {
+        XCTAssertEqual(DriveHelpers.escapeQueryLiteral("it's\\here"), "it\\'s\\\\here")
+        XCTAssertEqual(DriveHelpers.escapeQueryLiteral("simple"), "simple")
+    }
+
+    func testIsSafeDriveEntryNameRejectsTraversalAndSlashes() {
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName(""))
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName("."))
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName(".."))
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName("a/b"))
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName("bad\0name"))
+        XCTAssertTrue(DriveHelpers.isSafeDriveEntryName("Report 2026.pdf"))
+        XCTAssertTrue(DriveHelpers.isSafeDriveEntryName(".gitignore"))
+    }
+
+    func testResolveSafeChildURLContainsWithinRoot() {
+        let root = URL(fileURLWithPath: "/tmp/orbit-sync-root", isDirectory: true)
+        XCTAssertNil(DriveHelpers.resolveSafeChildURL(root: root, relativePath: "../../etc/passwd"))
+        XCTAssertNil(DriveHelpers.resolveSafeChildURL(root: root, relativePath: "docs/../secret.txt"))
+        XCTAssertNil(DriveHelpers.resolveSafeChildURL(root: root, relativePath: ""))
+        let ok = DriveHelpers.resolveSafeChildURL(root: root, relativePath: "docs/notes.md")
+        XCTAssertEqual(ok?.lastPathComponent, "notes.md")
+    }
+
+    func testEncodeFormURLEncodedEncodesPlusAndSpecialChars() {
+        let encoded = DriveHelpers.encodeFormURLEncoded([
+            "secret": "a+b/c=d&e",
+            "grant_type": "refresh_token"
+        ])
+        XCTAssertEqual(encoded, "grant_type=refresh_token&secret=a%2Bb%2Fc%3Dd%26e")
+    }
+
+    func testParseHTTPRequestLineSeparatesCallbackFromFavicon() {
+        let favicon = DriveHelpers.parseHTTPRequestLine("GET /favicon.ico HTTP/1.1")
+        XCTAssertEqual(favicon?.path, "/favicon.ico")
+
+        let callback = DriveHelpers.parseHTTPRequestLine("GET /callback?code=abc&state=xyz HTTP/1.1")
+        XCTAssertEqual(callback?.path, "/callback")
+        XCTAssertEqual(callback?.queryItems.first(where: { $0.name == "code" })?.value, "abc")
+        XCTAssertEqual(callback?.queryItems.first(where: { $0.name == "state" })?.value, "xyz")
+    }
+
+    func testEscapeHTMLNeutralizesMarkup() {
+        XCTAssertEqual(
+            DriveHelpers.escapeHTML("<script>alert(\"x\")</script>&'"),
+            "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&amp;&#39;"
+        )
+    }
+
+    func testParseRFC3339HandlesFractionalAndRejectsInvalid() {
+        XCTAssertNotNil(DriveHelpers.parseRFC3339("2026-12-31T12:00:00.123Z"))
+        XCTAssertNotNil(DriveHelpers.parseRFC3339("2026-12-31T12:00:00Z"))
+        XCTAssertNil(DriveHelpers.parseRFC3339(""))
+        XCTAssertNil(DriveHelpers.parseRFC3339("not-a-date"))
+    }
+
+    func testMimeTypeMapping() {
+        XCTAssertEqual(DriveHelpers.mimeType(forFilename: "doc.PDF"), "application/pdf")
+        XCTAssertEqual(DriveHelpers.mimeType(forFilename: "notes.md"), "text/markdown")
+        XCTAssertEqual(DriveHelpers.mimeType(forFilename: "archive.bin"), "application/octet-stream")
+    }
+
+    func testFriendlyICloudDisplayNamePreservesNestedSubfolders() {
+        XCTAssertEqual(
+            DriveHelpers.friendlyICloudDisplayName(for: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs"),
+            "iCloud Drive"
+        )
+        XCTAssertEqual(
+            DriveHelpers.friendlyICloudDisplayName(for: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/Work/2026"),
+            "iCloud Drive / Work/2026"
+        )
+    }
+}

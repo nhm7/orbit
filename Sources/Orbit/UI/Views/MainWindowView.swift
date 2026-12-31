@@ -13,14 +13,20 @@ struct MainWindowView: View {
 
                 Section("Tools") {
                     ForEach(ToolID.allCases) { tool in
+                        let health = store.health(for: tool)
                         HStack(spacing: 8) {
                             Image(systemName: tool.symbolName)
                                 .foregroundStyle(store.isEnabled(tool) ? tool.accentColor : .secondary)
                                 .frame(width: 18)
                             Text(tool.title)
                             Spacer()
-                            if store.isEnabled(tool) {
-                                let health = store.health(for: tool)
+                            if health.isBusy {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
+                                    .help(health.label)
+                                    .accessibilityLabel(health.label)
+                            } else if health != .off {
                                 Circle()
                                     .fill(health.color)
                                     .frame(width: 6, height: 6)
@@ -45,8 +51,8 @@ struct MainWindowView: View {
             ScrollView {
                 detailView
                     .padding(OrbitTheme.contentPadding)
-                    .frame(maxWidth: 960, alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .frame(maxWidth: 880, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .top)
             }
             .background(Color(nsColor: .windowBackgroundColor))
             .navigationTitle(store.selectedSidebarItem.navigationTitle)

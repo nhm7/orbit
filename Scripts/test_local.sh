@@ -80,7 +80,7 @@ echo "==> 7. Running Swift unit tests"
 if command -v swift >/dev/null 2>&1; then
   swift test
 else
-  echo "    SKIP: swift toolchain not installed in this environment (CI runs swift test on macos-15)"
+  echo "    SKIP: swift toolchain not installed in this environment (CI runs swift test on macos-26)"
 fi
 
 echo "==> All available local checks passed!"

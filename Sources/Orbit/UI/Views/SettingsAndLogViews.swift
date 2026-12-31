@@ -22,7 +22,7 @@ struct ActivityLogView: View {
                 .controlSize(.small)
                 .disabled(!FileManager.default.fileExists(atPath: store.logger.logFileURL.path))
 
-                Button("Clear") {
+                Button("Clear View") {
                     showClearConfirm = true
                 }
                 .controlSize(.small)
@@ -70,8 +70,8 @@ struct ActivityLogView: View {
                 }
             }
         }
-        .confirmationDialog("Clear Activity Log?", isPresented: $showClearConfirm, titleVisibility: .visible) {
-            Button("Clear", role: .destructive) {
+        .confirmationDialog("Clear Activity Log View?", isPresented: $showClearConfirm, titleVisibility: .visible) {
+            Button("Clear View", role: .destructive) {
                 store.logger.clear()
             }
             Button("Cancel", role: .cancel) {}
@@ -92,13 +92,15 @@ struct ActivityLogView: View {
 struct SettingsView: View {
     @EnvironmentObject private var store: OrbitStore
     @State private var loginStatusMessage: String?
+    @State private var loginEnabled = LaunchAtLogin.isEnabled
+    @State private var loginRequiresApproval = LaunchAtLogin.requiresApproval
 
     var body: some View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Settings")
                     .font(.title2.weight(.semibold))
-                Text("Startup, notifications, and which tools appear in Orbit's menu bar icon.")
+                Text("Startup, notifications, and which tools appear in Orbit Menu Bar.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -108,16 +110,19 @@ struct SettingsView: View {
                     Text("General")
                         .font(.headline)
 
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 6) {
                         Toggle(isOn: Binding(
-                            get: { LaunchAtLogin.isEnabled },
+                            get: { loginEnabled || loginRequiresApproval },
                             set: { newValue in
                                 switch LaunchAtLogin.setEnabled(newValue) {
                                 case .success(let status):
+                                    loginEnabled = (status == .enabled)
+                                    loginRequiresApproval = (status == .requiresApproval)
                                     loginStatusMessage = status == .requiresApproval
                                         ? "Approval needed in System Settings → General → Login Items."
                                         : nil
                                 case .failure(let error):
+                                    refreshLoginStatus()
                                     loginStatusMessage = "Couldn't change login item: \(error.localizedDescription)"
                                 }
                             }
@@ -129,10 +134,18 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        if let msg = loginStatusMessage ?? (LaunchAtLogin.requiresApproval ? "Approval needed in System Settings → General → Login Items." : nil) {
-                            Text(msg)
-                                .font(.caption)
-                                .foregroundStyle(OrbitTheme.statusAmber)
+                        if let msg = loginStatusMessage ?? (loginRequiresApproval ? "Approval needed in System Settings → General → Login Items." : nil) {
+                            HStack(spacing: 8) {
+                                Text(msg)
+                                    .font(.caption)
+                                    .foregroundStyle(OrbitTheme.statusAmber)
+                                if loginRequiresApproval {
+                                    Button("Open Login Items…") {
+                                        LaunchAtLogin.openSystemSettings()
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
                         }
                     }
 
@@ -146,7 +159,7 @@ struct SettingsView: View {
                     )) {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Show Dock icon while this window is open")
-                            Text("Lets you switch back to Orbit with Cmd+Tab.")
+                            Text("Lets you switch back to Orbit with Command-Tab.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -173,9 +186,9 @@ struct SettingsView: View {
             OrbitCard {
                 VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Orbit Menu Bar Popover")
+                        Text("Orbit Menu Bar")
                             .font(.headline)
-                        Text("Choose which tools get a quick switch when you click Orbit in the menu bar. Hiding a tool keeps it working.")
+                        Text("Choose which tools get a quick switch in Orbit Menu Bar. Hiding a tool keeps it working.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -191,14 +204,14 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Toggle("Show in Orbit menu bar icon", isOn: Binding(
+                            Toggle("Show in Orbit Menu Bar", isOn: Binding(
                                 get: { store.isShownInMenuBar(tool) },
                                 set: { store.setShowInMenuBar($0, for: tool) }
                             ))
                             .toggleStyle(.switch)
                             .controlSize(.small)
                             .labelsHidden()
-                            .accessibilityLabel("Show \(tool.title) in Orbit menu bar icon")
+                            .accessibilityLabel("Show \(tool.title) in Orbit Menu Bar")
                         }
                         if tool != ToolID.allCases.last {
                             Divider()
@@ -230,6 +243,20 @@ struct SettingsView: View {
                     .disabled(!FileManager.default.fileExists(atPath: ConfigStore.configURL.path))
                 }
             }
+        }
+        .onAppear {
+            refreshLoginStatus()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshLoginStatus()
+        }
+    }
+
+    private func refreshLoginStatus() {
+        loginEnabled = LaunchAtLogin.isEnabled
+        loginRequiresApproval = LaunchAtLogin.requiresApproval
+        if !loginRequiresApproval {
+            loginStatusMessage = nil
         }
     }
 }

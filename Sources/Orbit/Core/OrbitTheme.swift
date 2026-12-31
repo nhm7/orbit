@@ -1,18 +1,17 @@
 import SwiftUI
 
 /// Minimalistic color tokens aligned with Apple Human Interface Guidelines.
-/// Tool brand colors stay distinct from semantic status colors (healthy/warning/error).
+/// Tool brand colors stay distinct from semantic status colors.
 enum OrbitTheme {
-    // Brand & tool accents
     static let orbitAccent = Color.accentColor
     static let syncBlue = Color.blue
     static let powerOrange = Color.orange
     static let upgradeIndigo = Color.indigo
     static let cleanerTeal = Color.teal
 
-    // Semantic status colors
+    // Semantic status colors (distinct from tool brand hues)
     static let statusGreen = Color.green
-    static let statusAmber = Color.orange
+    static let statusAmber = Color.yellow
     static let alertCoral = Color.red
 
     // Spacing & corner radii
