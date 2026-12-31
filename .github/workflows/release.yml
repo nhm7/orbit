@@ -66,6 +66,8 @@ jobs:
             dist/Orbit-${{ steps.ver.outputs.version }}-arm64-macos.zip.sha256
 
       - name: Update Homebrew Cask
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="${{ steps.ver.outputs.version }}"
           SHA="${{ steps.sha.outputs.sha256 }}"
@@ -95,5 +97,6 @@ jobs:
           git add Casks/orbit.rb
           if ! git diff --cached --quiet; then
             git commit -m "chore: update Homebrew cask to v${VERSION} [skip ci]"
-            git push origin HEAD:main
+            AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main
           fi

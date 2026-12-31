@@ -1,6 +1,6 @@
 cask "orbit" do
-  version "0.1.0"
-  sha256 :no_check # Automatically populated by .github/workflows/release.yml on tagged releases
+  version "0.1.1"
+  sha256 "cc3b723bd43e16cf6332207d5503919bc46390c5d8f1be8b63137cebe3c813b4"
 
   url "https://github.com/nhm7/orbit/releases/download/v#{version}/Orbit-#{version}-arm64-macos.zip"
   name "Orbit"
