@@ -72,7 +72,7 @@ struct PowerConfig: Codable, Equatable {
 final class PowerManager: ObservableObject {
     @Published private(set) var health: ToolHealth = .off
     @Published private(set) var isAsserting = false
-    @Published private(set) var activeSummary: String = "Off — your Mac sleeps normally."
+    @Published private(set) var activeSummary: String = "Keep Awake is off."
     @Published private(set) var activeUntil: Date?
     @Published private(set) var pmsetSnapshot = ParsedPmset()
     @Published private(set) var isRefreshingSnapshot = false
@@ -111,7 +111,7 @@ final class PowerManager: ObservableObject {
         releaseAssertions()
 
         guard enabled else {
-            activeSummary = "Off — your Mac sleeps normally."
+            activeSummary = "Keep Awake is off."
             health = .off
             if config.activeUntil != nil {
                 onActiveUntilChanged?(nil)
@@ -215,7 +215,7 @@ final class PowerManager: ObservableObject {
 
     func stop() {
         releaseAssertions()
-        activeSummary = "Off — your Mac sleeps normally."
+        activeSummary = "Keep Awake is off."
         health = .off
     }
 
@@ -256,11 +256,11 @@ final class PowerManager: ObservableObject {
 
     private func expireTimer() {
         releaseAssertions()
-        activeSummary = "Timer finished — normal sleep resumed."
+        activeSummary = "Timer finished — Keep Awake is off."
         health = .off
         onActiveUntilChanged?(nil)
         onTimerExpired?()
-        OrbitLogger.shared.log(.info, category: "Keep Awake", "Timer finished; normal sleep resumed")
+        OrbitLogger.shared.log(.info, category: "Keep Awake", "Timer finished; Keep Awake is off")
     }
 
     func refreshSystemPowerSnapshot() async {
@@ -290,7 +290,7 @@ final class PowerManager: ObservableObject {
         if result.succeeded {
             systemProfileFeedback = alwaysOn
                 ? "24×7 settings turned on for plugged-in power."
-                : "Power settings reset to normal."
+                : "Suggested power settings applied."
             OrbitLogger.shared.log(.info, category: "Keep Awake", systemProfileFeedback!)
         } else if result.stderr.localizedCaseInsensitiveContains("cancel") || result.stderr.contains("-128") {
             systemProfileFeedback = "Cancelled — no settings were changed."

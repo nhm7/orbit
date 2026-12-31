@@ -16,12 +16,13 @@ struct CleanerView: View {
     private var selectedReclaimableBytes: Int64 {
         store.cleaner.reports
             .filter { store.config.cleaner.isTargetEnabled($0.id) }
-            .reduce(Int64(0)) { $0 + $1.eligibleBytes }
+            .reduce(Int64(0)) { $0 + (store.cleaner.lastActionWasClean ? $1.remainingBytes : $1.eligibleBytes) }
     }
 
     private var isScanStale: Bool {
         guard let lastMin = store.cleaner.lastScannedMinDays else { return false }
-        return lastMin != store.config.cleaner.minUnusedDays
+        let selected = Set(detectedTargets.filter { store.config.cleaner.isTargetEnabled($0) })
+        return lastMin != store.config.cleaner.minUnusedDays || store.cleaner.lastScannedTargets != selected
     }
 
     private var isBusy: Bool {
@@ -32,7 +33,7 @@ struct CleanerView: View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .cleaner,
-                explanation: "Frees space by removing old, unused temporary files from tools on this Mac. Running apps and account sign-ins are never touched."
+                explanation: "Finds old cache files from supported tools. Orbit skips tools it detects as running. Turning Cleaner on also schedules automatic cleanup."
             )
 
             OrbitCard {
@@ -54,7 +55,7 @@ struct CleanerView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("What to clean")
                             .font(.headline)
-                        Text("Only tools installed on this Mac are shown. Files used in the last \(store.config.cleaner.minUnusedDays) days are kept.")
+                        Text("Only Claude Code temporary files and Cargo downloads are supported. Other caches are left alone. Files modified in the last \(store.config.cleaner.minUnusedDays) days are kept.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -134,7 +135,7 @@ struct CleanerView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Only clean files older than")
                                     .font(.subheadline.weight(.medium))
-                                Text("Newer files are always left alone")
+                                Text("Based on the file’s last modification date")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -154,7 +155,7 @@ struct CleanerView: View {
                         }
 
                         HStack {
-                            Text("Clean automatically")
+                            Text("Automatic cleanup interval")
                                 .font(.subheadline.weight(.medium))
                             Spacer()
                             Picker("Interval", selection: Binding(
@@ -204,7 +205,7 @@ struct CleanerView: View {
                 ? ByteCountFormatter.string(fromByteCount: selectedReclaimableBytes, countStyle: .file)
                 : "old unused files"
             let action = store.config.cleaner.moveToTrash ? "moved to Trash" : "permanently deleted"
-            Text("\(sizeText) from \(enabledDetectedCount) selected item\(enabledDetectedCount == 1 ? "" : "s") (older than \(store.config.cleaner.minUnusedDays) days) will be \(action). Running apps are skipped.")
+            Text("\(sizeText) from \(enabledDetectedCount) selected item\(enabledDetectedCount == 1 ? "" : "s") last modified more than \(store.config.cleaner.minUnusedDays) days ago will be \(action). The amount can change after a scan. Tools detected as running at the start are skipped.")
         }
     }
 
@@ -212,8 +213,14 @@ struct CleanerView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(headlineText)
                 .font(.headline)
-            if isScanStale {
-                Text("Age filter changed — click Scan to refresh estimates.")
+            if store.cleaner.lastRunWasCancelled {
+                Text(store.cleaner.lastActionWasClean
+                     ? "Cleanup cancelled. Some files may have been removed. Scan again to check."
+                     : "Scan cancelled. Scan again to see what can be removed.")
+                    .font(.caption)
+                    .foregroundStyle(OrbitTheme.statusAmber)
+            } else if isScanStale {
+                Text("Selection or age filter changed — scan again to refresh estimates.")
                     .font(.caption)
                     .foregroundStyle(OrbitTheme.statusAmber)
             } else if let lastRun = store.cleaner.lastRunAt {
@@ -261,7 +268,7 @@ struct CleanerView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(OrbitTheme.cleanerTeal)
-            .disabled(isBusy || enabledDetectedCount == 0 || selectedReclaimableBytes == 0 || isScanStale)
+            .disabled(isBusy || enabledDetectedCount == 0 || selectedReclaimableBytes == 0 || isScanStale || store.cleaner.lastActionWasClean || store.cleaner.lastRunWasCancelled)
         }
     }
 
@@ -297,12 +304,20 @@ struct CleanerView: View {
     }
 
     private var headlineText: String {
+        if store.cleaner.lastRunWasCancelled { return "Cancelled" }
+        let selectedReports = store.cleaner.reports.filter { store.config.cleaner.isTargetEnabled($0.id) }
+        if selectedReclaimableBytes == 0 && selectedReports.contains(where: { $0.skippedBecauseBusy || $0.errorCount > 0 }) {
+            return "Some items were skipped"
+        }
         if store.cleaner.lastActionWasClean && selectedReclaimableBytes == 0 {
             if store.cleaner.lastCleanedBytes > 0 {
                 let formatted = ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file)
                 return "Cleaned \(formatted)"
             }
             return "Everything is already clean"
+        }
+        if store.cleaner.lastActionWasClean && selectedReclaimableBytes > 0 {
+            return "Some files were not removed — scan again"
         }
         if selectedReclaimableBytes > 0 {
             let formatted = ByteCountFormatter.string(fromByteCount: selectedReclaimableBytes, countStyle: .file)

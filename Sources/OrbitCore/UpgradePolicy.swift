@@ -6,6 +6,18 @@ public enum CooldownDecision: Equatable, Sendable {
 }
 
 public enum UpgradePolicy {
+    /// Background installs are limited to sources that can install a selected version.
+    /// Claude Code stays manual until its installation method can be identified reliably.
+    public static func canInstallAutomatically(sourceID: String, targetVersion: String?) -> Bool {
+        guard let targetVersion, !targetVersion.isEmpty else { return false }
+        return sourceID == "npmGlobal" || sourceID == "uvTools"
+    }
+
+    public static func shouldInstall(sourceID: String, enabledSourceIDs: Set<String>, automatic: Bool, targetVersion: String?) -> Bool {
+        guard enabledSourceIDs.contains(sourceID) else { return false }
+        return !automatic || canInstallAutomatically(sourceID: sourceID, targetVersion: targetVersion)
+    }
+
     /// Returns `.eligible` only if `publishedAt` is nil (unknown age) or at least `cooldownHours` old.
     /// Pass `failClosedWhenUnknown: true` to keep unknown-age releases waiting until verified.
     public static func evaluateCooldown(
@@ -32,6 +44,7 @@ public enum UpgradePolicy {
         datedVersions: [(version: String, publishedAt: Date)],
         currentVersion: String,
         cooldownHours: Int,
+        latestVersion: String? = nil,
         now: Date = Date()
     ) -> String? {
         let cutoff = now.addingTimeInterval(-TimeInterval(max(0, cooldownHours) * 3600))
@@ -40,6 +53,7 @@ public enum UpgradePolicy {
                 !isPrerelease($0.version)
                     && $0.publishedAt <= cutoff
                     && compareVersions($0.version, currentVersion) > 0
+                    && (latestVersion == nil || compareVersions($0.version, latestVersion!) <= 0)
             }
             .sorted { compareVersions($0.version, $1.version) > 0 }
             .first?

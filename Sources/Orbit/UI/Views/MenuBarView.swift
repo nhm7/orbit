@@ -16,11 +16,6 @@ struct MenuBarView: View {
                         .font(.headline)
                 }
                 Spacer()
-                if !store.pinnedMenuBarTools.isEmpty {
-                    Text("\(store.pinnedMenuBarTools.count) shown")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
             }
             .padding(.horizontal, 4)
 
@@ -28,7 +23,7 @@ struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("No tools selected for quick access")
                         .font(.subheadline.weight(.medium))
-                    Text("Pick the tools you want right here in Orbit Menu Bar.")
+                    Text("Choose which tools appear in this menu.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button("Choose Tools…") {
@@ -152,7 +147,8 @@ private struct MenuBarToolRow: View {
             .toggleStyle(.switch)
             .controlSize(.mini)
             .labelsHidden()
-            .accessibilityLabel("Enable \(tool.title)")
+            .accessibilityLabel("\(tool.title): \(tool.activationLabel)")
+            .help(tool.activationLabel)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -197,12 +193,20 @@ private struct MenuBarToolRow: View {
             return store.isEnabled(tool) ? rawHealth.label : "Off"
         case .cleaner:
             if rawHealth.isBusy { return rawHealth.label }
+            if store.cleaner.lastRunWasCancelled {
+                return store.cleaner.lastActionWasClean ? "Cleanup cancelled; some files may have been removed." : "Scan cancelled."
+            }
+            if store.cleaner.lastActionWasClean {
+                return store.cleaner.lastCleanedBytes > 0
+                    ? "Cleaned \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
+                    : "Scan again to check for old files."
+            }
+            let selected = Set(store.cleaner.availableTargets.filter { store.config.cleaner.isTargetEnabled($0) })
+            guard store.cleaner.lastScannedMinDays == store.config.cleaner.minUnusedDays,
+                  store.cleaner.lastScannedTargets == selected else { return "Scan to check for old files." }
             let bytes = store.cleaner.reports
                 .filter { store.config.cleaner.isTargetEnabled($0.id) }
                 .reduce(Int64(0)) { $0 + $1.eligibleBytes }
-            if store.cleaner.lastActionWasClean && bytes == 0 && store.cleaner.lastCleanedBytes > 0 {
-                return "Cleaned \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
-            }
             if bytes > 0 {
                 return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) + " ready"
             }

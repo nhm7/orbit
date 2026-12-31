@@ -4,6 +4,16 @@ import XCTest
 final class UpgradePolicyTests: XCTestCase {
     private let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
 
+    func testAutomaticInstallsRequireAPinnableSourceAndTarget() {
+        XCTAssertTrue(UpgradePolicy.canInstallAutomatically(sourceID: "npmGlobal", targetVersion: "1.2.3"))
+        XCTAssertTrue(UpgradePolicy.canInstallAutomatically(sourceID: "uvTools", targetVersion: "1.2.3"))
+        for source in ["homebrew", "homebrewCask", "claudeCode", "macOS", "unknown"] {
+            XCTAssertFalse(UpgradePolicy.canInstallAutomatically(sourceID: source, targetVersion: "1.2.3"), source)
+        }
+        XCTAssertFalse(UpgradePolicy.canInstallAutomatically(sourceID: "npmGlobal", targetVersion: nil))
+        XCTAssertFalse(UpgradePolicy.canInstallAutomatically(sourceID: "uvTools", targetVersion: ""))
+    }
+
     func testUnknownPublishDateIsEligibleByDefaultAndWaitingWhenFailClosed() {
         XCTAssertEqual(
             UpgradePolicy.evaluateCooldown(publishedAt: nil, cooldownHours: 24, now: baseDate),
@@ -62,6 +72,17 @@ final class UpgradePolicyTests: XCTestCase {
             now: baseDate
         )
         XCTAssertNil(chosen)
+    }
+
+    func testSafeVersionDoesNotExceedRegistryLatest() {
+        let releases = ["1.5.0", "2.0.0"].map { (version: $0, publishedAt: baseDate.addingTimeInterval(-172_800)) }
+        XCTAssertEqual(UpgradePolicy.selectSafeVersion(datedVersions: releases, currentVersion: "1.0.0", cooldownHours: 24, latestVersion: "1.5.0", now: baseDate), "1.5.0")
+    }
+
+    func testInstallRespectsCurrentSourceSelection() {
+        XCTAssertFalse(UpgradePolicy.shouldInstall(sourceID: "npmGlobal", enabledSourceIDs: [], automatic: false, targetVersion: "1.2.3"))
+        XCTAssertTrue(UpgradePolicy.shouldInstall(sourceID: "npmGlobal", enabledSourceIDs: ["npmGlobal"], automatic: true, targetVersion: "1.2.3"))
+        XCTAssertFalse(UpgradePolicy.shouldInstall(sourceID: "homebrew", enabledSourceIDs: ["homebrew"], automatic: true, targetVersion: "1.2.3"))
     }
 
     func testPrereleaseVsFinalAndBuildMetadata() {

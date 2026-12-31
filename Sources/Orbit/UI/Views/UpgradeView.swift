@@ -12,6 +12,7 @@ struct UpgradeView: View {
 
     private var eligibleItems: [UpgradeItem] {
         toolItems.filter {
+            guard store.config.upgrade.enabledSourceIDs.contains($0.source.rawValue) else { return false }
             if case .eligible = $0.status { return true }
             return false
         }
@@ -37,7 +38,7 @@ struct UpgradeView: View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .upgrade,
-                explanation: "Checks the apps and tools installed on this Mac and waits a bit before updating them, so newly released buggy versions are skipped."
+                explanation: "Checks supported apps and tools for updates. A waiting period gives new releases time to settle, but cannot guarantee they are trouble-free."
             )
 
             OrbitCard {
@@ -112,7 +113,7 @@ struct UpgradeView: View {
                     if toolItems.isEmpty {
                         Text(store.upgrade.lastCheckedAt == nil
                              ? "Haven't checked yet. Click Check Now to see available updates."
-                             : "Everything is up to date.")
+                             : (store.upgrade.statusMessage == nil ? "No updates found." : "Some checks may not have finished. See the message above."))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 8)
@@ -180,7 +181,7 @@ struct UpgradeView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Install updates automatically")
                                 .font(.subheadline)
-                            Text("If off, Orbit only checks and waits for you to click Update.")
+                            Text("Only npm and uv tools install automatically. Homebrew and Claude Code updates need your approval.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -195,7 +196,7 @@ struct UpgradeView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Wait before installing new updates")
                                     .font(.subheadline.weight(.medium))
-                                Text("Skips brand-new releases until they've aged. For Homebrew, the wait starts when Orbit first sees each update.")
+                                Text("For Homebrew, the wait starts when Orbit first sees an update. A manual Homebrew update may install a newer version than the one checked.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -267,9 +268,8 @@ struct UpgradeView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(hasCaskUpdates
-                 ? "Some updates are desktop apps and may briefly close and reopen while updating."
-                 : "Orbit will update the \(eligibleItems.count) ready tool\(eligibleItems.count == 1 ? "" : "s").")
+            Text((hasCaskUpdates ? "Some apps may close while updating. " : "")
+                 + "Homebrew and native Claude Code may install a newer version than the one checked. Review the results after updating.")
         }
     }
 
@@ -280,7 +280,7 @@ struct UpgradeView: View {
             Text(!hasAnyEnabledSource
                  ? "Select at least one tool below to check for updates."
                  : (store.config.upgrade.autoUpgradeEnabled
-                    ? "Ready updates install automatically."
+                    ? "Ready npm and uv updates install automatically; other updates need approval."
                     : "Orbit checks and waits for you to approve."))
                 .font(.caption)
                 .foregroundStyle(.secondary)

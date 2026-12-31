@@ -83,7 +83,7 @@ struct PowerView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Keep awake for")
                                     .font(.subheadline.weight(.medium))
-                                Text("Automatically goes back to normal sleep afterward.")
+                                Text("Your Mac returns to its usual sleep settings afterward.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -107,7 +107,7 @@ struct PowerView: View {
             }
 
             OrbitCard {
-                DisclosureGroup("Keep Mac awake even when Orbit is closed", isExpanded: $showPermanentSettings) {
+                DisclosureGroup("Keep Mac awake when Orbit is not running", isExpanded: $showPermanentSettings) {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(alignment: .top) {
                             Text("Changes your Mac's built-in power settings for when it's plugged in. Useful for a Mac mini that should run 24×7.")
@@ -148,7 +148,7 @@ struct PowerView: View {
                             .tint(OrbitTheme.powerOrange)
                             .disabled(store.power.isApplyingSystemProfile)
 
-                            Button("Reset to Normal…") {
+                            Button("Set Suggested Defaults…") {
                                 showRestoreConfirm = true
                             }
                             .disabled(store.power.isApplyingSystemProfile)
@@ -206,19 +206,19 @@ struct PowerView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("When plugged in, your Mac will:\n• Never go to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut")
+            Text("When plugged in, your Mac will:\n• Never put the Mac or disks to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut")
         }
         .confirmationDialog(
-            "Reset Power Settings to Normal?",
+            "Set Suggested Power Defaults?",
             isPresented: $showRestoreConfirm,
             titleVisibility: .visible
         ) {
-            Button("Reset (Requires Password)") {
+            Button("Apply (Requires Password)") {
                 Task { await store.power.applySystemProfile(alwaysOn: false) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("When plugged in, your Mac will sleep after 10 minutes, and wake-over-network and auto-restart will be turned off.")
+            Text("When plugged in, the Mac, disks and screen will sleep after 10 minutes. Wake over network and automatic restart will be turned off. This does not restore your previous settings.")
         }
     }
 

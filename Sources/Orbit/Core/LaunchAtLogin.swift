@@ -22,7 +22,7 @@ enum LaunchAtLogin {
                     try SMAppService.mainApp.register()
                 }
             } else {
-                if SMAppService.mainApp.status == .enabled {
+                if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
                     try SMAppService.mainApp.unregister()
                 }
             }

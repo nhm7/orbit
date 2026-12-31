@@ -9,7 +9,6 @@ struct CloudSyncView: View {
     @State private var authError: String?
     @State private var showOAuthSetup = false
     @State private var showFolderPicker = false
-    @State private var showDeleteConfirm = false
     @State private var exclusionsDraft = ""
     @State private var exclusionsDirty = false
     @State private var detectFeedback: String?
@@ -38,7 +37,7 @@ struct CloudSyncView: View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .cloudSync,
-                explanation: "Connects directly to Google Drive using Google's API — no Google Drive Desktop app needed. Keeps a Google Drive folder matching your iCloud Drive folder."
+                explanation: "Copies files between a Google Drive folder and an iCloud Drive folder. Review the direction and folders before syncing."
             )
 
             if store.config.cloudSync.dryRun {
@@ -70,7 +69,7 @@ struct CloudSyncView: View {
                                     .font(.caption)
                                     .foregroundStyle(OrbitTheme.statusGreen)
                             } else {
-                                Text("Sign in with your Google account to sync directly via the Drive API.")
+                                Text("Google sign-in gives Orbit access to your entire Google Drive, not just the selected folder.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -162,6 +161,11 @@ struct CloudSyncView: View {
                             }
                             .controlSize(.small)
                         }
+                        if store.config.cloudSync.googleDriveFolderID == "root" {
+                            Text("All of My Drive is selected. Choose a smaller folder if you don't want to sync the entire drive.")
+                                .font(.caption)
+                                .foregroundStyle(OrbitTheme.statusAmber)
+                        }
                     }
 
                     if let authError {
@@ -186,7 +190,9 @@ struct CloudSyncView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(iCloudExists ? .primary : OrbitTheme.statusAmber)
                                 .help(store.config.cloudSync.iCloudDrivePath)
-                            Text(iCloudExists ? "Watched automatically for changes." : "Pick your iCloud Drive folder or click Find Automatically.")
+                            Text(iCloudExists
+                                 ? (store.cloudSync.isWatching ? "Watching for changes." : "Not watching for changes.")
+                                 : "Choose a folder, or use all of iCloud Drive.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -201,7 +207,7 @@ struct CloudSyncView: View {
                             .help("Show in Finder")
                             .accessibilityLabel("Show iCloud Drive folder in Finder")
                         }
-                        Button("Find Automatically") {
+                        Button("Use All of iCloud Drive") {
                             if let path = CloudSyncService.detectICloudDrivePath() {
                                 store.config.cloudSync.iCloudDrivePath = path
                                 detectFeedback = nil
@@ -251,32 +257,16 @@ struct CloudSyncView: View {
                         .fixedSize()
                     }
 
+                    Text("Sync can replace files and is not a backup. Deletions are not synced; in both-way sync, a deleted file can return.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
                     if store.config.cloudSync.direction == .bidirectional {
                         Toggle(isOn: syncBinding(\.moveConflictsAside)) {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("Save both versions if a file changes on both drives")
+                                Text("Keep a copy of some conflicting files")
                                     .font(.subheadline)
-                                Text("Prevents accidental overwrites when the same file is edited on both sides within 2 minutes.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    } else {
-                        Toggle(isOn: Binding(
-                            get: { store.config.cloudSync.propagateDeletions },
-                            set: { newValue in
-                                if newValue {
-                                    showDeleteConfirm = true
-                                } else {
-                                    store.config.cloudSync.propagateDeletions = false
-                                    store.saveAndApply(.cloudSync)
-                                }
-                            }
-                        )) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("Also delete removed files")
-                                    .font(.subheadline)
-                                Text("Moves files to Trash on the destination side when they aren't on the source side.")
+                                Text("Keeps a copy when versions differ in size and their modification times are within 2 minutes. Other changes may overwrite a file; keep a separate backup.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -306,9 +296,9 @@ struct CloudSyncView: View {
                                 }
                             }
                         } else {
-                            Text(store.isEnabled(.cloudSync)
-                                 ? "Checks Google Drive quietly and watches iCloud Drive automatically."
-                                 : "Turn on Cloud Sync above to run automatically, or click Sync Now.")
+                            Text(store.cloudSync.isWatching
+                                 ? "Checks Google Drive and watches iCloud Drive for changes."
+                                 : "Turn on automatic sync to watch for changes, or click Sync Now.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -441,27 +431,9 @@ struct CloudSyncView: View {
             if !exclusionsDirty {
                 exclusionsDraft = normalizedExclusions
             }
-            if store.config.cloudSync.iCloudDrivePath.isEmpty,
-               let auto = CloudSyncService.detectICloudDrivePath() {
-                store.config.cloudSync.iCloudDrivePath = auto
-                store.saveAndApply(.cloudSync)
-            }
         }
         .onDisappear {
             applyExclusionsIfDirty()
-        }
-        .confirmationDialog(
-            "Also delete removed files?",
-            isPresented: $showDeleteConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Enable Trash Sync", role: .destructive) {
-                store.config.cloudSync.propagateDeletions = true
-                store.saveAndApply(.cloudSync)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("When a file is missing from the source folder, Orbit will move the matching file on the destination drive to Trash.")
         }
         .sheet(isPresented: $showFolderPicker) {
             GoogleDriveFolderPickerSheet(auth: store.cloudSync.auth) { folder in

@@ -4,6 +4,23 @@ import XCTest
 final class CleanerPolicyTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_700_000_000)
 
+    func testUnsupportedLegacyTargetsCannotBeCleaned() {
+        for id in ["uv", "npm", "homebrew", "pip", "pnpm", "xcodeDerivedData", "unknown"] {
+            XCTAssertFalse(CleanerPolicy.supportsDirectCleanup(targetID: id), id)
+            XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: id, name: "old.crate", isSymbolicLink: false), id)
+        }
+        XCTAssertTrue(CleanerPolicy.supportsDirectCleanup(targetID: "cargo"))
+        XCTAssertTrue(CleanerPolicy.supportsDirectCleanup(targetID: "claudeCode"))
+    }
+
+    func testOnlyCrateArchivesAreEligibleForCargoAndLinksAreNeverEligible() {
+        XCTAssertTrue(CleanerPolicy.isAllowedFile(targetID: "cargo", name: "crate-1.0.crate", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "cargo", name: "README", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "cargo", name: "crate-1.0.crate", isSymbolicLink: true))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "debug.log", isSymbolicLink: true))
+        XCTAssertTrue(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "debug.log", isSymbolicLink: false))
+    }
+
     func testFileOlderThanRetentionIsEligible() {
         let old = now.addingTimeInterval(-15 * 86_400)
         XCTAssertTrue(CleanerPolicy.isEligibleForCleanup(lastUsed: old, minUnusedDays: 14, now: now))
