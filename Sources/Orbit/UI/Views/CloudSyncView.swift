@@ -79,6 +79,7 @@ struct CloudSyncView: View {
                         if store.cloudSync.auth.isSignedIn {
                             Button("Sign Out") {
                                 store.cloudSync.auth.signOut()
+                                store.cloudSync.resetSyncState()
                                 store.saveAndApply(.cloudSync)
                             }
                             .controlSize(.small)
@@ -151,6 +152,7 @@ struct CloudSyncView: View {
                                 store.config.cloudSync.googleDriveFolderID = "root"
                                 store.config.cloudSync.googleDriveFolderName = "My Drive"
                                 store.config.cloudSync.lastChangePageToken = nil
+                                store.config.cloudSync.propagateDeletions = false
                                 store.saveAndApply(.cloudSync)
                             }
                             .controlSize(.small)
@@ -248,7 +250,16 @@ struct CloudSyncView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Picker("Direction", selection: syncBinding(\.direction)) {
+                        Picker("Direction", selection: Binding(
+                            get: { store.config.cloudSync.direction },
+                            set: { newDir in
+                                if newDir != store.config.cloudSync.direction {
+                                    store.config.cloudSync.direction = newDir
+                                    store.config.cloudSync.propagateDeletions = false
+                                    store.saveAndApply(.cloudSync)
+                                }
+                            }
+                        )) {
                             ForEach(SyncDirection.allCases) { dir in
                                 Text(dir.label).tag(dir)
                             }
@@ -440,6 +451,7 @@ struct CloudSyncView: View {
                 store.config.cloudSync.googleDriveFolderID = folder.id
                 store.config.cloudSync.googleDriveFolderName = folder.name
                 store.config.cloudSync.lastChangePageToken = nil
+                store.config.cloudSync.propagateDeletions = false
                 store.saveAndApply(.cloudSync)
             }
         }

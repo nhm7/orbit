@@ -1,4 +1,5 @@
 import Foundation
+import OrbitCore
 
 enum ConfigStore {
     static var supportDirectory: URL {
@@ -19,17 +20,31 @@ enum ConfigStore {
         do {
             let data = try Data(contentsOf: configURL)
             let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
+            decoder.dateDecodingStrategy = .custom { dec in
+                let container = try dec.singleValueContainer()
+                let raw = try container.decode(String.self)
+                guard let parsed = DriveHelpers.parseRFC3339(raw) else {
+                    throw DecodingError.dataCorruptedError(
+                        in: container,
+                        debugDescription: "Invalid RFC 3339 date: \(raw)"
+                    )
+                }
+                return parsed
+            }
             return try decoder.decode(OrbitConfig.self, from: data)
         } catch {
             // Preserve unreadable config without overwriting an earlier backup.
             var backupURL = supportDirectory.appendingPathComponent("config.json.bak")
             if fm.fileExists(atPath: backupURL.path) {
                 let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-                backupURL = supportDirectory.appendingPathComponent("config.json.\(stamp).bak")
+                backupURL = supportDirectory.appendingPathComponent("config.json.\(stamp)-\(UUID().uuidString.prefix(8)).bak")
             }
-            try? fm.copyItem(at: configURL, to: backupURL)
-            OrbitLogger.shared.log(.warning, category: "Config", "Could not read config.json (backed up to \(backupURL.lastPathComponent)): \(error.localizedDescription)")
+            do {
+                try fm.copyItem(at: configURL, to: backupURL)
+                OrbitLogger.shared.log(.warning, category: "Config", "Could not read config.json (backed up to \(backupURL.lastPathComponent)): \(error.localizedDescription)")
+            } catch let backupError {
+                OrbitLogger.shared.log(.error, category: "Config", "Could not read config.json (\(error.localizedDescription)) and backup failed: \(backupError.localizedDescription)")
+            }
             return OrbitConfig()
         }
     }

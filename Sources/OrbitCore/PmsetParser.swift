@@ -23,12 +23,16 @@ public struct ParsedPmset: Equatable, Sendable {
         let lines = rawOutput.split(separator: "\n").map(String.init)
         var relevantLines: [String] = []
 
-        if let acIndex = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("ac power:") }) {
+        let loweredLines = lines.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        if let acIndex = loweredLines.firstIndex(where: { $0.hasPrefix("ac power:") }) {
             for line in lines[(acIndex + 1)...] {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 if trimmed.hasSuffix(":") { break }
                 relevantLines.append(trimmed)
             }
+        } else if loweredLines.contains(where: { $0.hasPrefix("battery power:") || $0.hasPrefix("ups power:") }) {
+            // Do not mislabel Battery/UPS values as AC Power settings.
+            return ParsedPmset()
         } else {
             relevantLines = lines.map { $0.trimmingCharacters(in: .whitespaces) }
         }
@@ -41,11 +45,11 @@ public struct ParsedPmset: Equatable, Sendable {
             let value = String(parts[1])
             switch key {
             case "sleep":
-                if let mins = Int(value) {
+                if let mins = Int(value), mins >= 0 {
                     result.sleepMinutes = mins == 0 ? "Never" : "\(mins) min"
                 }
             case "displaysleep":
-                if let mins = Int(value) {
+                if let mins = Int(value), mins >= 0 {
                     result.displaySleepMinutes = mins == 0 ? "Never" : "\(mins) min"
                 }
             case "womp":

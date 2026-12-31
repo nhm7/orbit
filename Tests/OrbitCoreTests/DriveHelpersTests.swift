@@ -17,16 +17,30 @@ final class DriveHelpersTests: XCTestCase {
         XCTAssertTrue(DriveHelpers.isSafeDriveEntryName(".gitignore"))
     }
 
-    func testResolveSafeChildURLContainsWithinRoot() {
+    func testResolveSafeChildURLContainsWithinRoot() throws {
         let root = URL(fileURLWithPath: "/tmp/orbit-sync-root", isDirectory: true)
         XCTAssertNil(DriveHelpers.resolveSafeChildURL(root: root, relativePath: "../../etc/passwd"))
         XCTAssertNil(DriveHelpers.resolveSafeChildURL(root: root, relativePath: "docs/../secret.txt"))
         XCTAssertNil(DriveHelpers.resolveSafeChildURL(root: root, relativePath: ""))
+        XCTAssertNil(DriveHelpers.resolveSafeChildURL(root: root, relativePath: "/abs.txt"))
         let ok = DriveHelpers.resolveSafeChildURL(root: root, relativePath: "docs/notes.md")
         XCTAssertEqual(ok?.lastPathComponent, "notes.md")
+
+        // Verify final symlink component inside root is NOT resolved to its target
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbit-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let target = tempRoot.appendingPathComponent("real.txt")
+        let link = tempRoot.appendingPathComponent("alias.txt")
+        try Data("x".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let resolved = DriveHelpers.resolveSafeChildURL(root: tempRoot, relativePath: "alias.txt")
+        XCTAssertEqual(resolved?.lastPathComponent, "alias.txt")
     }
 
-    func testEncodeFormURLEncodedEncodesPlusAndSpecialChars() {
+    func testEncodePathSegmentAndFormURLEncoded() {
+        XCTAssertEqual(DriveHelpers.encodePathSegment("abc/def;g+h=i"), "abc%2Fdef%3Bg%2Bh%3Di")
         let encoded = DriveHelpers.encodeFormURLEncoded([
             "secret": "a+b/c=d&e",
             "grant_type": "refresh_token"
@@ -38,10 +52,14 @@ final class DriveHelpersTests: XCTestCase {
         let favicon = DriveHelpers.parseHTTPRequestLine("GET /favicon.ico HTTP/1.1")
         XCTAssertEqual(favicon?.path, "/favicon.ico")
 
-        let callback = DriveHelpers.parseHTTPRequestLine("GET /callback?code=abc&state=xyz HTTP/1.1")
+        let callback = DriveHelpers.parseHTTPRequestLine("GET /callback?code=a+b&state=xyz HTTP/1.1")
         XCTAssertEqual(callback?.path, "/callback")
-        XCTAssertEqual(callback?.queryItems.first(where: { $0.name == "code" })?.value, "abc")
+        XCTAssertEqual(callback?.queryItems.first(where: { $0.name == "code" })?.value, "a b")
         XCTAssertEqual(callback?.queryItems.first(where: { $0.name == "state" })?.value, "xyz")
+
+        XCTAssertNil(DriveHelpers.parseHTTPRequestLine("POST /callback?code=abc HTTP/1.1"))
+        XCTAssertNil(DriveHelpers.parseHTTPRequestLine("GET /callback HTTP/2"))
+        XCTAssertNil(DriveHelpers.parseHTTPRequestLine("GET relative/path HTTP/1.1"))
     }
 
     func testEscapeHTMLNeutralizesMarkup() {
@@ -65,6 +83,7 @@ final class DriveHelpersTests: XCTestCase {
     }
 
     func testFriendlyICloudDisplayNamePreservesNestedSubfolders() {
+        XCTAssertEqual(DriveHelpers.friendlyICloudDisplayName(for: ""), "Not chosen yet")
         XCTAssertEqual(
             DriveHelpers.friendlyICloudDisplayName(for: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs"),
             "iCloud Drive"
@@ -72,6 +91,10 @@ final class DriveHelpersTests: XCTestCase {
         XCTAssertEqual(
             DriveHelpers.friendlyICloudDisplayName(for: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/Work/2026"),
             "iCloud Drive / Work/2026"
+        )
+        XCTAssertEqual(
+            DriveHelpers.friendlyICloudDisplayName(for: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs-backup/Work"),
+            "Work"
         )
     }
 }

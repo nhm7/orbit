@@ -84,7 +84,7 @@ private struct OverviewToolCard: View {
                   store.cleaner.lastScannedTargets == selected else { return "Scan to check for old files." }
             let bytes = store.cleaner.reports
                 .filter { store.config.cleaner.isTargetEnabled($0.id) }
-                .reduce(Int64(0)) { $0 + $1.eligibleBytes }
+                .reduce(Int64(0)) { $0 + $1.remainingBytes }
             if bytes > 0 {
                 let formatted = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
                 return "\(formatted) of old files ready to clean."

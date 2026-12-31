@@ -29,7 +29,6 @@ final class OrbitStore: ObservableObject {
         power.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
         upgrade.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
         cleaner.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
-        logger.objectWillChange.sink { _ in forward() }.store(in: &cancellables)
 
         cloudSync.onChangePageTokenUpdate = { [weak self] token in
             guard let self else { return }

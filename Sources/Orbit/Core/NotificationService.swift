@@ -6,12 +6,21 @@ final class NotificationService {
 
     private init() {}
 
+    private var isAppBundle: Bool {
+        Bundle.main.bundleURL.pathExtension == "app"
+    }
+
     func requestAuthorizationIfNeeded() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        guard isAppBundle else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, error in
+            if let error {
+                OrbitLogger.shared.log(.warning, category: "Notifications", "Authorization request failed: \(error.localizedDescription)")
+            }
+        }
     }
 
     func send(title: String, body: String, enabled: Bool) {
-        guard enabled else { return }
+        guard enabled, isAppBundle else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
@@ -22,6 +31,10 @@ final class NotificationService {
             content: content,
             trigger: nil
         )
-        UNUserNotificationCenter.current().add(request)
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error {
+                OrbitLogger.shared.log(.warning, category: "Notifications", "Failed to deliver notification: \(error.localizedDescription)")
+            }
+        }
     }
 }

@@ -15,7 +15,7 @@ Package.swift
 │   │   └── UpgradePolicy.swift     # Security cooldown, prerelease filtering & CLI output parsers
 │   └── Orbit/                      # Native macOS SwiftUI + AppKit app (#if os(macOS))
 │       ├── OrbitApp.swift          # Window + MenuBarExtra entry point
-│       ├── Core/                   # OrbitStore, KeychainStore, OrbitMenuBarIcon, OrbitTheme, logger, config, scheduler, ProcessRunner
+│       ├── Core/                   # OrbitStore, ConfigStore, EnergyScheduler, KeychainStore, LaunchAtLogin, NotificationService, OrbitLogger, OrbitMenuBarIcon, OrbitTheme, OrbitTool, ProcessRunner
 │       ├── Tools/                  # CloudSync (Drive API v3 + OAuth PKCE), Power, Upgrade, Cleaner services
 │       ├── UI/                     # Reusable HIG components & SwiftUI views
 │       └── Resources/              # Assets.xcassets (AppIcon)
@@ -64,5 +64,5 @@ Color restraint keeps the interface calm in both Light and Dark Mode (`Sources/O
 | `upgradeIndigo` | Package & macOS updates |
 | `cleanerTeal` | Cleanup actions & selection highlights |
 | `statusGreen` | Active / healthy state |
-| `statusAmber` (`Color.yellow`) | Warnings, test mode, and cooldown badges |
+| `statusAmber` (adaptive ochre / warm amber) | Warnings, test mode, and cooldown badges |
 | `alertCoral` | Errors and destructive actions |

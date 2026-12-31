@@ -16,7 +16,8 @@ public enum DriveHelpers {
         return true
     }
 
-    /// Joins `relativePath` onto `root` and verifies the resolved destination stays strictly inside `root`.
+    /// Joins `relativePath` onto `root` and verifies parent resolution stays inside `root` without
+    /// following a symlink on the final path component (so callers can reject symlink targets).
     public static func resolveSafeChildURL(root: URL, relativePath: String) -> URL? {
         guard !relativePath.isEmpty else { return nil }
         let segments = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
@@ -24,12 +25,25 @@ public enum DriveHelpers {
 
         let rootResolved = root.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = rootResolved.path.hasSuffix("/") ? rootResolved.path : rootResolved.path + "/"
-        let candidate = segments.reduce(rootResolved) { $0.appendingPathComponent($1) }
+
+        let parentSegments = segments.dropLast()
+        let parentURL = parentSegments.reduce(rootResolved) { $0.appendingPathComponent($1) }
             .resolvingSymlinksInPath()
             .standardizedFileURL
+        guard parentURL.path == rootResolved.path || parentURL.path.hasPrefix(rootPrefix) else {
+            return nil
+        }
 
+        let candidate = parentURL.appendingPathComponent(segments[segments.count - 1]).standardizedFileURL
         guard candidate.path.hasPrefix(rootPrefix) else { return nil }
         return candidate
+    }
+
+    /// Percent-encodes a single URL path segment strictly (RFC 3986 unreserved characters only).
+    public static func encodePathSegment(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
     /// Encodes key-value pairs strictly per `application/x-www-form-urlencoded` (including `+`, `&`, `=`).
@@ -46,13 +60,21 @@ public enum DriveHelpers {
             .joined(separator: "&")
     }
 
-    /// Parses an HTTP request line from the local OAuth loopback server into path + query items.
+    /// Parses an HTTP/1.x GET request line from the local OAuth loopback server into path + query items.
     public static func parseHTTPRequestLine(_ line: String) -> (path: String, queryItems: [URLQueryItem])? {
-        let parts = line.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
-        let rawTarget = String(parts[1])
-        guard rawTarget.hasPrefix("/"),
-              let comps = URLComponents(string: "http://127.0.0.1\(rawTarget)") else {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              parts[0] == "GET",
+              parts[2].hasPrefix("HTTP/1.") else { return nil }
+        var rawTarget = String(parts[1])
+        guard rawTarget.hasPrefix("/") else { return nil }
+        if let qIdx = rawTarget.firstIndex(of: "?") {
+            let pathPart = rawTarget[..<qIdx]
+            let queryPart = rawTarget[rawTarget.index(after: qIdx)...].replacingOccurrences(of: "+", with: "%20")
+            rawTarget = "\(pathPart)?\(queryPart)"
+        }
+        guard let comps = URLComponents(string: "http://127.0.0.1\(rawTarget)") else {
             return nil
         }
         return (comps.path, comps.queryItems ?? [])
@@ -119,10 +141,10 @@ public enum DriveHelpers {
     /// Formats a local iCloud Drive path into a readable label while keeping nested folder names.
     public static func friendlyICloudDisplayName(for path: String) -> String {
         guard !path.isEmpty else { return "Not chosen yet" }
-        let marker = "com~apple~CloudDocs"
-        if let range = path.range(of: marker) {
-            let suffix = String(path[range.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            return suffix.isEmpty ? "iCloud Drive" : "iCloud Drive / \(suffix)"
+        let components = URL(fileURLWithPath: path).pathComponents
+        if let idx = components.firstIndex(of: "com~apple~CloudDocs") {
+            let remainder = components[(idx + 1)...].filter { !$0.isEmpty && $0 != "/" }
+            return remainder.isEmpty ? "iCloud Drive" : "iCloud Drive / \(remainder.joined(separator: "/"))"
         }
         return URL(fileURLWithPath: path).lastPathComponent
     }

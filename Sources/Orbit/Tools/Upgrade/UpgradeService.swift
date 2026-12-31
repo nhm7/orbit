@@ -65,8 +65,31 @@ struct UpgradeItem: Identifiable, Equatable {
     let currentVersion: String
     let latestVersion: String
     let targetVersion: String?
+    let installSpec: String?
     let publishedAt: Date?
     var status: UpgradeItemStatus
+
+    init(
+        id: String,
+        source: UpgradeSource,
+        name: String,
+        currentVersion: String,
+        latestVersion: String,
+        targetVersion: String?,
+        installSpec: String? = nil,
+        publishedAt: Date?,
+        status: UpgradeItemStatus
+    ) {
+        self.id = id
+        self.source = source
+        self.name = name
+        self.currentVersion = currentVersion
+        self.latestVersion = latestVersion
+        self.targetVersion = targetVersion
+        self.installSpec = installSpec
+        self.publishedAt = publishedAt
+        self.status = status
+    }
 
     var hasNewerWaitingVersion: Bool {
         guard let targetVersion else { return false }
@@ -91,6 +114,8 @@ struct UpgradeConfig: Codable, Equatable {
     var firstSeenMacOSUpdateLabel: String?
     var lastNotifiedMacOSUpdateLabel: String?
     var lastNotifiedMacOSUpdateAt: Date?
+    var lastDownloadedMacOSUpdateLabel: String?
+    var lastMacOSDownloadAttemptAt: Date?
     var firstSeenHomebrewVersions: [String: Date]
 
     var enabledSourceIDs: Set<String> {
@@ -125,6 +150,8 @@ struct UpgradeConfig: Codable, Equatable {
         firstSeenMacOSUpdateLabel: String? = nil,
         lastNotifiedMacOSUpdateLabel: String? = nil,
         lastNotifiedMacOSUpdateAt: Date? = nil,
+        lastDownloadedMacOSUpdateLabel: String? = nil,
+        lastMacOSDownloadAttemptAt: Date? = nil,
         firstSeenHomebrewVersions: [String: Date] = [:]
     ) {
         self.cooldownHours = cooldownHours
@@ -143,6 +170,8 @@ struct UpgradeConfig: Codable, Equatable {
         self.firstSeenMacOSUpdateLabel = firstSeenMacOSUpdateLabel
         self.lastNotifiedMacOSUpdateLabel = lastNotifiedMacOSUpdateLabel
         self.lastNotifiedMacOSUpdateAt = lastNotifiedMacOSUpdateAt
+        self.lastDownloadedMacOSUpdateLabel = lastDownloadedMacOSUpdateLabel
+        self.lastMacOSDownloadAttemptAt = lastMacOSDownloadAttemptAt
         self.firstSeenHomebrewVersions = firstSeenHomebrewVersions
     }
 
@@ -164,6 +193,8 @@ struct UpgradeConfig: Codable, Equatable {
         firstSeenMacOSUpdateLabel = try c.decodeIfPresent(String.self, forKey: .firstSeenMacOSUpdateLabel)
         lastNotifiedMacOSUpdateLabel = try c.decodeIfPresent(String.self, forKey: .lastNotifiedMacOSUpdateLabel)
         lastNotifiedMacOSUpdateAt = try c.decodeIfPresent(Date.self, forKey: .lastNotifiedMacOSUpdateAt)
+        lastDownloadedMacOSUpdateLabel = try c.decodeIfPresent(String.self, forKey: .lastDownloadedMacOSUpdateLabel)
+        lastMacOSDownloadAttemptAt = try c.decodeIfPresent(Date.self, forKey: .lastMacOSDownloadAttemptAt)
         firstSeenHomebrewVersions = try c.decodeIfPresent([String: Date].self, forKey: .firstSeenHomebrewVersions) ?? [:]
     }
 }
@@ -207,9 +238,6 @@ final class UpgradeService: ObservableObject {
                 if ProcessRunner.resolveExecutable("claude") != nil {
                     sources.insert(.claudeCode)
                 }
-            } else if ProcessRunner.resolveExecutable("claude") != nil {
-                // Native Claude Code installs exist outside npm; check availability so user sees it
-                sources.insert(.claudeCode)
             }
             if ProcessRunner.resolveExecutable("uv") != nil {
                 sources.insert(.uvTools)
@@ -236,11 +264,11 @@ final class UpgradeService: ObservableObject {
                 return
             }
             await self.checkForUpdates(config: cfg)
-            let stillEnabledAndAuto = await MainActor.run {
-                self.isEnabled && self.activeConfig.autoUpgradeEnabled && self.statusMessage == nil
+            let autoConfig: UpgradeConfig? = await MainActor.run {
+                (self.isEnabled && self.activeConfig.autoUpgradeEnabled && self.statusMessage == nil) ? self.activeConfig : nil
             }
-            if stillEnabledAndAuto {
-                await self.upgradeEligible(config: self.activeConfig, automatic: true)
+            if let autoConfig {
+                await self.upgradeEligible(config: autoConfig, automatic: true)
             }
         }
         if !isRunning { health = .active("Scheduled") }
@@ -257,6 +285,14 @@ final class UpgradeService: ObservableObject {
         var cfg = config ?? activeConfig
         activeConfig = cfg
         isRunning = true
+        var checkHadWarnings = false
+        defer {
+            isRunning = false
+            updateHealthFromItems()
+            if checkHadWarnings {
+                health = .warning("Some checks failed")
+            }
+        }
         statusMessage = nil
         health = .working("Checking…")
 
@@ -282,8 +318,9 @@ final class UpgradeService: ObservableObject {
         }
 
         if cfg.manageClaudeCode && installedSources.contains(.claudeCode) {
-            let result = await checkNpmPackage(
-                name: "@anthropic-ai/claude-code", source: .claudeCode,
+            let result = await Self.checkNpmPackage(
+                name: "@anthropic-ai/claude-code",
+                source: .claudeCode,
                 cooldownHours: cfg.cooldownHours
             )
             if let item = result.item { discovered.append(item) }
@@ -310,27 +347,27 @@ final class UpgradeService: ObservableObject {
                 activeConfig.firstSeenMacOSUpdateLabel = updatedCfg.firstSeenMacOSUpdateLabel
                 activeConfig.lastNotifiedMacOSUpdateLabel = updatedCfg.lastNotifiedMacOSUpdateLabel
                 activeConfig.lastNotifiedMacOSUpdateAt = updatedCfg.lastNotifiedMacOSUpdateAt
+                activeConfig.lastDownloadedMacOSUpdateLabel = updatedCfg.lastDownloadedMacOSUpdateLabel
+                activeConfig.lastMacOSDownloadAttemptAt = updatedCfg.lastMacOSDownloadAttemptAt
                 onConfigPersist?(activeConfig)
             }
             shouldAutoDownloadMacOS = wantsDownload
             if let warning { checkWarnings.append(warning) }
+        } else {
+            pendingMacOSUpdateLabel = nil
+            macOSUpdateDaysSeen = 0
         }
 
         items = discovered
         lastCheckedAt = Date()
         if !checkWarnings.isEmpty {
+            checkHadWarnings = true
             statusMessage = checkWarnings.joined(separator: " ")
         }
 
         // Run auto-download AFTER check completes (avoids isRunning re-entrancy deadlock!)
         if shouldAutoDownloadMacOS && isEnabled && activeConfig.checkMacOSUpdates && activeConfig.autoInitiateMacOSUpdate {
-            await performMacOSUpdateDownload()
-        }
-
-        isRunning = false
-        updateHealthFromItems()
-        if !checkWarnings.isEmpty {
-            health = .warning("Some checks failed")
+            await performMacOSUpdateDownload(label: pendingMacOSUpdateLabel, openSettingsOnFailure: false)
         }
 
         let eligibleCount = items.filter { if case .eligible = $0.status { return true }; return false }.count
@@ -342,12 +379,16 @@ final class UpgradeService: ObservableObject {
         let cfg = config ?? activeConfig
         guard !isRunning else { return }
         if !ignoreBattery && cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
-            statusMessage = "Plug in your Mac to install updates, or turn off \"Only check when plugged into power\"."
+            statusMessage = "Plug in your Mac to install updates, or turn off \"Only check and install when plugged into power\"."
             health = .warning("On battery")
             return
         }
 
         isRunning = true
+        defer {
+            isRunning = false
+            updateHealthFromItems()
+        }
         statusMessage = nil
         health = .working("Updating…")
 
@@ -358,25 +399,27 @@ final class UpgradeService: ObservableObject {
             guard UpgradePolicy.shouldInstall(sourceID: item.source.rawValue, enabledSourceIDs: activeConfig.enabledSourceIDs,
                                               automatic: automatic, targetVersion: item.targetVersion) else { continue }
 
+            guard UpgradePolicy.isSafePackageSpec(item.installSpec ?? item.name) else {
+                items[idx].status = .failed("Skipped unsafe package identifier.")
+                continue
+            }
+
             let result: CommandResult
             switch item.source {
             case .homebrew:
-                result = await ProcessRunner.run("brew", arguments: ["upgrade", item.name], timeout: 300)
+                result = await ProcessRunner.run("brew", arguments: ["upgrade", "--formula", "--", item.name], timeout: 300)
             case .homebrewCask:
-                result = await ProcessRunner.run("brew", arguments: ["upgrade", "--cask", item.name], timeout: 300)
+                result = await ProcessRunner.run("brew", arguments: ["upgrade", "--cask", "--", item.name], timeout: 300)
             case .claudeCode:
-                if ProcessRunner.resolveExecutable("npm") != nil {
-                    guard let target = item.targetVersion else { continue }
-                    result = await ProcessRunner.run("npm", arguments: ["install", "-g", "@anthropic-ai/claude-code@\(target)"], timeout: 240)
-                } else {
-                    result = await ProcessRunner.run("claude", arguments: ["update"], timeout: 240)
-                }
+                guard let target = item.targetVersion, UpgradePolicy.isSafeVersion(target) else { continue }
+                result = await ProcessRunner.run("npm", arguments: ["install", "-g", "@anthropic-ai/claude-code@\(target)"], timeout: 240)
             case .npmGlobal:
-                guard let target = item.targetVersion else { continue }
+                guard let target = item.targetVersion, UpgradePolicy.isSafeVersion(target) else { continue }
                 result = await ProcessRunner.run("npm", arguments: ["install", "-g", "\(item.name)@\(target)"], timeout: 240)
             case .uvTools:
-                guard let target = item.targetVersion else { continue }
-                result = await ProcessRunner.run("uv", arguments: ["tool", "install", "--upgrade", "\(item.name)==\(target)"], timeout: 240)
+                guard let target = item.targetVersion, UpgradePolicy.isSafeVersion(target) else { continue }
+                let spec = item.installSpec ?? item.name
+                result = await ProcessRunner.run("uv", arguments: ["tool", "install", "--upgrade", "--", "\(spec)==\(target)"], timeout: 240)
             case .macOS:
                 continue
             }
@@ -390,9 +433,6 @@ final class UpgradeService: ObservableObject {
                 OrbitLogger.shared.log(.error, category: "Upgrades", "Failed updating \(item.name): \(errText)")
             }
         }
-
-        isRunning = false
-        updateHealthFromItems()
     }
 
     func openMacOSSoftwareUpdateSettings() {
@@ -409,24 +449,49 @@ final class UpgradeService: ObservableObject {
             isRunning = false
             updateHealthFromItems()
         }
-        await performMacOSUpdateDownload()
+        await performMacOSUpdateDownload(label: pendingMacOSUpdateLabel, openSettingsOnFailure: true)
     }
 
-    private func performMacOSUpdateDownload() async {
+    private func performMacOSUpdateDownload(label: String?, openSettingsOnFailure: Bool) async {
+        var cfg = activeConfig
+        cfg.lastMacOSDownloadAttemptAt = Date()
+        activeConfig = cfg
+        onConfigPersist?(cfg)
+
         health = .working("Downloading macOS update…")
         let result = await ProcessRunner.run("/usr/sbin/softwareupdate", arguments: ["--download", "--recommended"], timeout: 600)
         if result.succeeded {
-            statusMessage = "macOS update downloaded. Open System Settings to finish installing."
-            OrbitLogger.shared.log(.info, category: "Upgrades", statusMessage!)
+            if let label {
+                var updated = activeConfig
+                updated.lastDownloadedMacOSUpdateLabel = label
+                activeConfig = updated
+                onConfigPersist?(updated)
+            }
+            let msg = "macOS update downloaded. Open System Settings to finish installing."
+            appendStatusMessage(msg)
+            OrbitLogger.shared.log(.info, category: "Upgrades", msg)
             NotificationService.shared.send(
                 title: "macOS Update Ready",
                 body: "Downloaded and ready to install in System Settings.",
                 enabled: notificationsEnabledProvider?() ?? false
             )
         } else {
-            statusMessage = "Couldn't download automatically — opening System Settings instead."
+            let msg = openSettingsOnFailure
+                ? "Couldn't download automatically — opening System Settings instead."
+                : "Couldn't download the macOS update automatically. Open System Settings to update."
+            appendStatusMessage(msg)
             OrbitLogger.shared.log(.warning, category: "Upgrades", "macOS download failed: \(result.stderr)")
-            openMacOSSoftwareUpdateSettings()
+            if openSettingsOnFailure {
+                openMacOSSoftwareUpdateSettings()
+            }
+        }
+    }
+
+    private func appendStatusMessage(_ message: String) {
+        if let existing = statusMessage, !existing.isEmpty {
+            statusMessage = "\(existing) \(message)"
+        } else {
+            statusMessage = message
         }
     }
 
@@ -457,8 +522,10 @@ final class UpgradeService: ObservableObject {
         existingFirstSeen: [String: Date]
     ) async -> ([UpgradeItem], [String: Date], String?) {
         guard ProcessRunner.resolveExecutable("brew") != nil else { return ([], existingFirstSeen, nil) }
+        var warning: String?
         let updateRes = await ProcessRunner.run("brew", arguments: ["update", "--quiet"], timeout: 90)
         if !updateRes.succeeded {
+            warning = "Homebrew index refresh failed; results may be outdated."
             OrbitLogger.shared.log(.warning, category: "Upgrades", "brew update failed: \(updateRes.stderr)")
         }
         let res = await ProcessRunner.run("brew", arguments: ["outdated", "--json=v2"], timeout: 60)
@@ -472,6 +539,12 @@ final class UpgradeService: ObservableObject {
 
         let now = Date()
         var nextFirstSeen: [String: Date] = [:]
+        // Preserve cooldown timestamps for disabled Homebrew sections so toggling one off doesn't reset waits.
+        for (key, value) in existingFirstSeen {
+            if (!includeFormulae && key.hasPrefix("brew:")) || (!includeCasks && key.hasPrefix("cask:")) {
+                nextFirstSeen[key] = value
+            }
+        }
         var items: [UpgradeItem] = []
 
         func appendEntry(id: String, source: UpgradeSource, name: String, installed: String, latest: String) {
@@ -504,8 +577,10 @@ final class UpgradeService: ObservableObject {
 
         if includeFormulae, let formulae = json["formulae"] as? [[String: Any]] {
             for f in formulae {
+                if (f["pinned"] as? Bool) == true { continue }
                 guard let name = f["name"] as? String,
-                      let installed = (f["installed_versions"] as? [String])?.first,
+                      let installedList = f["installed_versions"] as? [String],
+                      let installed = installedList.sorted(by: { UpgradePolicy.compareVersions($0, $1) > 0 }).first,
                       let latest = f["current_version"] as? String else { continue }
                 appendEntry(id: "brew:\(name)", source: .homebrew, name: name, installed: installed, latest: latest)
             }
@@ -514,12 +589,13 @@ final class UpgradeService: ObservableObject {
         if includeCasks, let casks = json["casks"] as? [[String: Any]] {
             for c in casks {
                 guard let name = c["name"] as? String,
-                      let installed = (c["installed_versions"] as? [String])?.first,
+                      let installedList = c["installed_versions"] as? [String],
+                      let installed = installedList.sorted(by: { UpgradePolicy.compareVersions($0, $1) > 0 }).first,
                       let latest = c["current_version"] as? String else { continue }
                 appendEntry(id: "cask:\(name)", source: .homebrewCask, name: name, installed: installed, latest: latest)
             }
         }
-        return (items, nextFirstSeen, nil)
+        return (items, nextFirstSeen, warning)
     }
 
     // MARK: - npm / Claude Code CLI
@@ -543,9 +619,8 @@ final class UpgradeService: ObservableObject {
         var failed = false
         await withTaskGroup(of: (item: UpgradeItem?, failed: Bool).self) { group in
             for (pkg, current) in pairs {
-                group.addTask { [weak self] in
-                    guard let self else { return (nil, true) }
-                    return await self.checkNpmPackage(name: pkg, source: .npmGlobal, knownCurrent: current, cooldownHours: cooldownHours)
+                group.addTask {
+                    await Self.checkNpmPackage(name: pkg, source: .npmGlobal, knownCurrent: current, cooldownHours: cooldownHours)
                 }
             }
             for await result in group {
@@ -556,7 +631,7 @@ final class UpgradeService: ObservableObject {
         return (results.sorted { $0.name < $1.name }, failed ? "Couldn't check some npm package versions." : nil)
     }
 
-    private func checkNpmPackage(
+    private nonisolated static func checkNpmPackage(
         name: String,
         source: UpgradeSource,
         knownCurrent: String? = nil,
@@ -581,7 +656,7 @@ final class UpgradeService: ObservableObject {
         let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
         guard let url = URL(string: "https://registry.npmjs.org/\(encoded)") else { return (nil, true) }
         do {
-            let (data, response) = try await Self.httpSession.data(from: url)
+            let (data, response) = try await httpSession.data(from: url)
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let distTags = json["dist-tags"] as? [String: String],
@@ -595,9 +670,13 @@ final class UpgradeService: ObservableObject {
                       let date = DriveHelpers.parseRFC3339(dateStr) else { return nil }
                 return (version: version, publishedAt: date)
             }
-            let item = buildCooldownItem(
-                id: "\(source.rawValue):\(name)", source: source, name: name,
-                currentVersion: current, latestVersion: latest, datedVersions: datedVersions,
+            let item = buildCooldownItemStatic(
+                id: "\(source.rawValue):\(name)",
+                source: source,
+                name: name,
+                currentVersion: current,
+                latestVersion: latest,
+                datedVersions: datedVersions,
                 cooldownHours: cooldownHours
             )
             return (item, false)
@@ -615,14 +694,14 @@ final class UpgradeService: ObservableObject {
             return ([], "Couldn't check uv tools.")
         }
 
-        let tools = res.stdout.split(separator: "\n").compactMap { UpgradePolicy.parseUvToolLine(String($0)) }
+        let tools = res.stdout.split(separator: "\n").compactMap { UpgradePolicy.parseUvToolEntry(String($0)) }
         var results: [UpgradeItem] = []
         var failed = false
         await withTaskGroup(of: (item: UpgradeItem?, failed: Bool).self) { group in
             for tool in tools {
                 group.addTask {
-                    guard let encoded = tool.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-                          let url = URL(string: "https://pypi.org/pypi/\(encoded)/json"),
+                    let encoded = DriveHelpers.encodePathSegment(tool.name)
+                    guard let url = URL(string: "https://pypi.org/pypi/\(encoded)/json"),
                           let (data, response) = try? await Self.httpSession.data(from: url),
                           (response as? HTTPURLResponse)?.statusCode == 200,
                           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -642,9 +721,14 @@ final class UpgradeService: ObservableObject {
                         return (version: ver, publishedAt: earliestDate)
                     }
                     let item = Self.buildCooldownItemStatic(
-                        id: "uv:\(tool.name)", source: .uvTools, name: tool.name,
-                        currentVersion: tool.version, latestVersion: latest,
-                        datedVersions: datedReleases, cooldownHours: cooldownHours
+                        id: "uv:\(tool.name)",
+                        source: .uvTools,
+                        name: tool.name,
+                        currentVersion: tool.version,
+                        latestVersion: latest,
+                        installSpec: tool.spec,
+                        datedVersions: datedReleases,
+                        cooldownHours: cooldownHours
                     )
                     return (item, false)
                 }
@@ -657,32 +741,13 @@ final class UpgradeService: ObservableObject {
         return (results.sorted { $0.name < $1.name }, failed ? "Couldn't check some uv package versions." : nil)
     }
 
-    private func buildCooldownItem(
-        id: String,
-        source: UpgradeSource,
-        name: String,
-        currentVersion: String,
-        latestVersion: String,
-        datedVersions: [(version: String, publishedAt: Date)],
-        cooldownHours: Int
-    ) -> UpgradeItem? {
-        Self.buildCooldownItemStatic(
-            id: id,
-            source: source,
-            name: name,
-            currentVersion: currentVersion,
-            latestVersion: latestVersion,
-            datedVersions: datedVersions,
-            cooldownHours: cooldownHours
-        )
-    }
-
     private nonisolated static func buildCooldownItemStatic(
         id: String,
         source: UpgradeSource,
         name: String,
         currentVersion: String,
         latestVersion: String,
+        installSpec: String? = nil,
         datedVersions: [(version: String, publishedAt: Date)],
         cooldownHours: Int
     ) -> UpgradeItem? {
@@ -695,12 +760,13 @@ final class UpgradeService: ObservableObject {
                 currentVersion: currentVersion,
                 latestVersion: latestVersion,
                 targetVersion: safe,
+                installSpec: installSpec,
                 publishedAt: datedVersions.first(where: { $0.version == safe })?.publishedAt,
                 status: .eligible
             )
         }
-        // Only show a waiting item if latest isn't a prerelease and is actually waiting (fail-closed if unknown date).
-        guard !UpgradePolicy.isPrerelease(latestVersion) else { return nil }
+        // Only show a waiting item if latest isn't a prerelease and has a known release date (avoids stuck yanked releases).
+        guard !UpgradePolicy.isPrerelease(latestVersion), latestDate != nil else { return nil }
         let decision = UpgradePolicy.evaluateCooldown(publishedAt: latestDate, cooldownHours: cooldownHours, failClosedWhenUnknown: true)
         guard case .coolingDown(let hoursRemaining) = decision else { return nil }
         return UpgradeItem(
@@ -710,6 +776,7 @@ final class UpgradeService: ObservableObject {
             currentVersion: currentVersion,
             latestVersion: latestVersion,
             targetVersion: nil,
+            installSpec: installSpec,
             publishedAt: latestDate,
             status: .coolingDown(hoursRemaining: hoursRemaining)
         )
@@ -730,6 +797,8 @@ final class UpgradeService: ObservableObject {
             cfg.firstSeenMacOSUpdateLabel = nil
             cfg.lastNotifiedMacOSUpdateLabel = nil
             cfg.lastNotifiedMacOSUpdateAt = nil
+            cfg.lastDownloadedMacOSUpdateLabel = nil
+            cfg.lastMacOSDownloadAttemptAt = nil
             return (cfg, false, nil)
         }
 
@@ -747,7 +816,11 @@ final class UpgradeService: ObservableObject {
         macOSUpdateDaysSeen = days
 
         if days >= cfg.macOSReminderDays && cfg.autoInitiateMacOSUpdate {
-            return (cfg, true, nil)
+            let alreadyDownloaded = cfg.lastDownloadedMacOSUpdateLabel == label
+            let attemptedRecently = cfg.lastMacOSDownloadAttemptAt.map { Date().timeIntervalSince($0) < 86_400 } ?? false
+            if !alreadyDownloaded && !attemptedRecently {
+                return (cfg, true, nil)
+            }
         }
 
         if days >= cfg.macOSReminderDays {

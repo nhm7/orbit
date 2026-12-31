@@ -87,37 +87,81 @@ final class UpgradePolicyTests: XCTestCase {
 
     func testPrereleaseVsFinalAndBuildMetadata() {
         XCTAssertTrue(UpgradePolicy.isPrerelease("1.2.3a1"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.2.3.a1"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.2.3.b2"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.2.3.rc1"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.2.3c1"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.2.3pre1"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.2.3preview1"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.0.0a1.post1"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.0.0-alpha.post1"))
         XCTAssertTrue(UpgradePolicy.isPrerelease("2.0.0-rc.1"))
         XCTAssertFalse(UpgradePolicy.isPrerelease("1.2.3+build.42"))
         XCTAssertFalse(UpgradePolicy.isPrerelease("1.2.3.post1"))
-        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a1", "1.2.3"), -1)
+        XCTAssertFalse(UpgradePolicy.isPrerelease("1.2.3-post1"))
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a1", "1.2.3a2"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a2", "1.2.3b1"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3b1", "1.2.3rc1"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3rc1", "1.2.3"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3", "1.2.3.post1"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3.post1", "1.2.3.post2"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3-rc.1", "1.2.3-rc.2"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1!1.0.0", "2.0.0"), 1)
         XCTAssertEqual(UpgradePolicy.compareVersions("v1.10.0", "1.9.0"), 1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3+build.42", "1.2.3"), 0)
     }
 
     func testFormatWaitDuration() {
         XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 0), "No wait")
+        XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: -4), "No wait")
+        XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 1), "1 hour")
         XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 24), "24 hours")
+        XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 25), "25 hours")
         XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 48), "2 days")
         XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 72), "3 days")
         XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 168), "1 week")
+        XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 336), "2 weeks")
     }
 
-    func testParseUvToolLine() {
+    func testSafePackageSpecAndVersion() {
+        XCTAssertTrue(UpgradePolicy.isSafePackageSpec("@anthropic-ai/claude-code"))
+        XCTAssertTrue(UpgradePolicy.isSafePackageSpec("httpie[socks,dev]"))
+        XCTAssertTrue(UpgradePolicy.isSafePackageSpec("python@3.13"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("--help"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg;rm -rf /"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec(""))
+
+        XCTAssertTrue(UpgradePolicy.isSafeVersion("1!2.3.4.post1+build"))
+        XCTAssertFalse(UpgradePolicy.isSafeVersion("--version"))
+        XCTAssertFalse(UpgradePolicy.isSafeVersion("1.0.0 && echo hi"))
+    }
+
+    func testParseUvToolLineAndEntryPreserveExtras() {
         XCTAssertNil(UpgradePolicy.parseUvToolLine("No tools installed"))
         XCTAssertNil(UpgradePolicy.parseUvToolLine("warning: something"))
         XCTAssertNil(UpgradePolicy.parseUvToolLine("- ruff"))
         let parsed = UpgradePolicy.parseUvToolLine("httpie[socks] v3.2.4")
         XCTAssertEqual(parsed?.name, "httpie")
         XCTAssertEqual(parsed?.version, "3.2.4")
+        let entry = UpgradePolicy.parseUvToolEntry("httpie[socks] v3.2.4")
+        XCTAssertEqual(entry?.name, "httpie")
+        XCTAssertEqual(entry?.spec, "httpie[socks]")
+        XCTAssertEqual(entry?.version, "3.2.4")
     }
 
-    func testParseMacOSUpdateLabel() {
+    func testParseMacOSUpdateLabelPrefersOSUpdateAndPreservesContent() {
         let output = """
         Software Update Tool
         Finding available software
+        * Label: Command Line Tools for Xcode-26.2
+        \tTitle: Command Line Tools for Xcode
         * Label: macOS Tahoe 26.2-25C56
         \tTitle: macOS Tahoe 26.2
         """
+        XCTAssertEqual(
+            UpgradePolicy.parseMacOSUpdateLabels(from: output),
+            ["Command Line Tools for Xcode-26.2", "macOS Tahoe 26.2-25C56"]
+        )
         XCTAssertEqual(UpgradePolicy.parseMacOSUpdateLabel(from: output), "macOS Tahoe 26.2-25C56")
         XCTAssertNil(UpgradePolicy.parseMacOSUpdateLabel(from: "No new software available."))
     }

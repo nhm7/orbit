@@ -12,6 +12,7 @@ struct MenuBarView: View {
                 HStack(spacing: 7) {
                     Image(nsImage: OrbitMenuBarIcon.image(active: store.hasAnyActiveTool, needsAttention: store.needsAttention))
                         .frame(width: 16, height: 16)
+                        .accessibilityHidden(true)
                     Text("Orbit")
                         .font(.headline)
                 }
@@ -180,10 +181,11 @@ private struct MenuBarToolRow: View {
         switch tool {
         case .cloudSync:
             if rawHealth.isBusy { return rawHealth.label }
+            guard store.isEnabled(tool) else { return "Off" }
             if let summary = store.cloudSync.lastSummary {
                 return summary.compactDescription
             }
-            return store.isEnabled(tool) ? rawHealth.label : "Off"
+            return rawHealth.label
         case .power:
             return store.isEnabled(tool) ? rawHealth.label : "Off"
         case .upgrade:
@@ -206,7 +208,10 @@ private struct MenuBarToolRow: View {
                   store.cleaner.lastScannedTargets == selected else { return "Scan to check for old files." }
             let bytes = store.cleaner.reports
                 .filter { store.config.cleaner.isTargetEnabled($0.id) }
-                .reduce(Int64(0)) { $0 + $1.eligibleBytes }
+                .reduce(Int64(0)) { $0 + $1.remainingBytes }
+            if store.cleaner.lastActionWasClean && bytes == 0 && store.cleaner.lastCleanedBytes > 0 {
+                return "Cleaned \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
+            }
             if bytes > 0 {
                 return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) + " ready"
             }
@@ -214,11 +219,31 @@ private struct MenuBarToolRow: View {
         }
     }
 
+    private var hasEnabledUpgradeSource: Bool {
+        let u = store.config.upgrade
+        return store.upgrade.installedSources.contains { src in
+            switch src {
+            case .homebrew: return u.manageHomebrew
+            case .homebrewCask: return u.manageHomebrewCasks
+            case .claudeCode: return u.manageClaudeCode
+            case .npmGlobal: return u.manageNpmGlobal
+            case .uvTools: return u.manageUvTools
+            case .macOS: return u.checkMacOSUpdates
+            }
+        }
+    }
+
+    private var hasEnabledCleanerTarget: Bool {
+        store.cleaner.availableTargets.contains { store.config.cleaner.isTargetEnabled($0) }
+    }
+
     @ViewBuilder
     private var quickActionButton: some View {
         let busy = store.isBusy(for: tool)
         switch tool {
         case .cloudSync:
+            let iCloudReady = !store.config.cloudSync.iCloudDrivePath.isEmpty
+                && FileManager.default.fileExists(atPath: store.config.cloudSync.iCloudDrivePath)
             Button {
                 Task { await store.cloudSync.syncNow(overrideConfig: store.config.cloudSync) }
             } label: {
@@ -229,9 +254,9 @@ private struct MenuBarToolRow: View {
                 }
             }
             .buttonStyle(.borderless)
-            .disabled(busy || !store.cloudSync.auth.isSignedIn || store.config.cloudSync.iCloudDrivePath.isEmpty)
-            .help("Sync Now")
-            .accessibilityLabel("Sync Cloud folders now")
+            .disabled(busy || !store.cloudSync.auth.isSignedIn || !iCloudReady)
+            .help(store.config.cloudSync.dryRun ? "Test Sync Now" : "Sync Now")
+            .accessibilityLabel(store.config.cloudSync.dryRun ? "Test cloud sync now" : "Sync Cloud folders now")
         case .upgrade:
             Button {
                 Task { await store.upgrade.checkForUpdates(config: store.config.upgrade) }
@@ -243,7 +268,7 @@ private struct MenuBarToolRow: View {
                 }
             }
             .buttonStyle(.borderless)
-            .disabled(busy)
+            .disabled(busy || !hasEnabledUpgradeSource)
             .help("Check for Updates")
             .accessibilityLabel("Check for updates")
         case .cleaner:
@@ -257,7 +282,7 @@ private struct MenuBarToolRow: View {
                 }
             }
             .buttonStyle(.borderless)
-            .disabled(busy)
+            .disabled(busy || !hasEnabledCleanerTarget)
             .help("Scan Unused Caches")
             .accessibilityLabel("Scan unused caches")
         case .power:

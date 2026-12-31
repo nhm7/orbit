@@ -4,25 +4,29 @@ import XCTest
 final class SyncRulesTests: XCTestCase {
     func testExactPatternMatch() {
         XCTAssertTrue(SyncRules.shouldExclude(name: ".DS_Store", patterns: [".DS_Store", "node_modules"]))
+        XCTAssertTrue(SyncRules.shouldExclude(name: ".ds_store", patterns: [".DS_Store"]))
         XCTAssertTrue(SyncRules.shouldExclude(name: "node_modules", patterns: [".DS_Store", "node_modules"]))
         XCTAssertTrue(SyncRules.shouldExclude(name: ".abc.orbit-tmp", patterns: []))
         XCTAssertFalse(SyncRules.shouldExclude(name: "notes.md", patterns: [".DS_Store", "node_modules"]))
     }
 
-    func testWildcardExtensionMatchIsCaseInsensitiveAndIgnoresBareDot() {
+    func testWildcardExtensionAndPrefixMatchIsCaseInsensitiveAndIgnoresBareDot() {
         XCTAssertTrue(SyncRules.shouldExclude(name: "Budget.GDOC", patterns: ["*.gdoc", "*.tmp"]))
         XCTAssertTrue(SyncRules.shouldExclude(name: "draft.tmp", patterns: [" *.tmp "]))
+        XCTAssertTrue(SyncRules.shouldExclude(name: "~$Report.docx", patterns: ["~$*"]))
+        XCTAssertTrue(SyncRules.shouldExclude(name: "._metadata", patterns: ["._*"]))
         XCTAssertFalse(SyncRules.shouldExclude(name: "file.", patterns: ["*. "]))
         XCTAssertFalse(SyncRules.shouldExclude(name: "report.pdf", patterns: ["*.gdoc", "*.tmp"]))
     }
 
-    func testIsConflictCopyMatchesOnlyTimestampedOrbitCopies() {
+    func testIsConflictCopyMatchesOnlyTimestampedOrbitCopiesAtBaseEnd() {
         XCTAssertTrue(SyncRules.isConflictCopy(name: "Report (conflict 2023-11-14 22.13.20).pdf"))
         XCTAssertTrue(SyncRules.isConflictCopy(name: "Report (conflict 2023-11-14 22.13.20-2).pdf"))
+        XCTAssertFalse(SyncRules.isConflictCopy(name: "Notes (conflict 2023-11-14 22.13.20) final.md"))
         XCTAssertFalse(SyncRules.isConflictCopy(name: "Notes (conflict resolution).md"))
     }
 
-    func testConflictCopyURLHandlesCollisionsAndDotfiles() {
+    func testConflictCopyURLHandlesCollisionsDotfilesAndLongNames() {
         let date = Date(timeIntervalSince1970: 1_700_000_000) // 2023-11-14 22:13:20 UTC
         let tz = TimeZone(secondsFromGMT: 0)!
         let original = URL(fileURLWithPath: "/tmp/Documents/Report.pdf")
@@ -40,5 +44,12 @@ final class SyncRulesTests: XCTestCase {
         let dotfile = URL(fileURLWithPath: "/tmp/.gitignore")
         let dotConflict = SyncRules.conflictCopyURL(for: dotfile, at: date, timeZone: tz)
         XCTAssertEqual(dotConflict.lastPathComponent, ".gitignore (conflict 2023-11-14 22.13.20)")
+
+        let longBase = String(repeating: "é", count: 160)
+        let longFile = URL(fileURLWithPath: "/tmp/\(longBase).pdf")
+        let longConflict = SyncRules.conflictCopyURL(for: longFile, at: date, timeZone: tz)
+        XCTAssertLessThanOrEqual(longConflict.lastPathComponent.utf8.count, 255)
+        XCTAssertTrue(longConflict.lastPathComponent.hasSuffix(".pdf"))
+        XCTAssertTrue(SyncRules.isConflictCopy(name: longConflict.lastPathComponent))
     }
 }

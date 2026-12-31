@@ -43,7 +43,7 @@ Orbit uses an ephemeral `127.0.0.1` loopback callback with OAuth 2.0 + PKCE, shu
 | `sweepIntervalMinutes` | `30` | How often to check Google Drive's Changes API |
 | `debounceSeconds` | `8` | Wait time after saving a local file before uploading |
 | `dryRun` | `false` | Test mode — reports actions without modifying files |
-| `excludePatterns` | `.DS_Store`, `*.tmp`, `*.gdoc`, ... | Exact names or case-insensitive `*.ext` endings |
+| `excludePatterns` | `.DS_Store`, `*.tmp`, `*.gdoc`, ... | Case-insensitive exact names or simple `*` prefix/suffix globs (`*.orbit-tmp` is always excluded) |
 
 > Tip: Google OAuth apps left in **Testing** mode expire refresh tokens after 7 days. Publish the OAuth consent screen in Google Cloud Console for long-running background sync.
 
@@ -55,7 +55,7 @@ Orbit uses an ephemeral `127.0.0.1` loopback callback with OAuth 2.0 + PKCE, shu
 | `Mac & Screen` | Both Mac and screen stay awake | Presentations, dashboards |
 | `Custom` | Choose individually | Fine-grained control |
 
-Under **Keep Mac awake even when Orbit is closed**, Orbit can inspect and apply plugged-in `pmset -c` power settings (never sleep, screen sleep 10 min, wake over network, restart after power cut). The suggested defaults set fixed values; they do not restore the settings previously in use.
+Under **Keep Mac awake even when Orbit is closed**, Orbit can inspect and apply plugged-in `pmset -c` power settings (`sleep 0`, `disksleep 0`, `displaysleep 10`, wake over network, restart after power cut). The suggested defaults set fixed values; they do not restore the settings previously in use.
 
 ## Upgrades
 
@@ -68,7 +68,7 @@ Only tools detected on this Mac are shown. A manual Homebrew or native Claude up
 | `autoUpgradeEnabled` | `false` | Automatically install eligible npm and uv updates at the selected version. Homebrew and Claude Code remain manual. |
 | `onlyOnACPower` | `true` | Defer scheduled checks and installs on battery |
 | `macOSReminderDays` | `5` | Days before notifying about a waiting macOS update |
-| `autoInitiateMacOSUpdate` | `false` | Auto-download waiting macOS updates after reminder threshold |
+| `autoInitiateMacOSUpdate` | `false` | Auto-download waiting macOS updates once after reminder threshold |
 
 ## Cleaner
 

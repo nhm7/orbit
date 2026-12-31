@@ -16,7 +16,7 @@ struct CleanerView: View {
     private var selectedReclaimableBytes: Int64 {
         store.cleaner.reports
             .filter { store.config.cleaner.isTargetEnabled($0.id) }
-            .reduce(Int64(0)) { $0 + (store.cleaner.lastActionWasClean ? $1.remainingBytes : $1.eligibleBytes) }
+            .reduce(Int64(0)) { $0 + $1.remainingBytes }
     }
 
     private var isScanStale: Bool {
@@ -253,7 +253,7 @@ struct CleanerView: View {
                 if isBusy {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
-                        Text("Working…")
+                        Text(store.serviceHealth(for: .cleaner).label)
                     }
                 } else {
                     Label("Scan", systemImage: "magnifyingglass")

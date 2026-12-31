@@ -34,6 +34,7 @@ struct StatusPill: View {
                 ProgressView()
                     .controlSize(.mini)
                     .scaleEffect(0.75)
+                    .accessibilityHidden(true)
             } else {
                 Circle()
                     .fill(health.color)

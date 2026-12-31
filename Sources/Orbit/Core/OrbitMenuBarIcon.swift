@@ -2,8 +2,19 @@ import AppKit
 
 /// Minimalistic tilted elliptical orbit with a crisp orbiting dot (template image for macOS menu bar).
 /// Visually distinct states: filled dot when active, outlined ring dot when idle, plus tiny corner dot when needing attention.
+@MainActor
 enum OrbitMenuBarIcon {
+    private struct CacheKey: Hashable {
+        let active: Bool
+        let needsAttention: Bool
+    }
+    private static var cache: [CacheKey: NSImage] = [:]
+
     static func image(active: Bool, needsAttention: Bool = false) -> NSImage {
+        let key = CacheKey(active: active, needsAttention: needsAttention)
+        if let cached = cache[key] {
+            return cached
+        }
         let size = NSSize(width: 18, height: 18)
         let img = NSImage(size: size, flipped: false) { rect in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
@@ -16,6 +27,7 @@ enum OrbitMenuBarIcon {
         } else {
             img.accessibilityDescription = active ? "Orbit — Tools active" : "Orbit"
         }
+        cache[key] = img
         return img
     }
 

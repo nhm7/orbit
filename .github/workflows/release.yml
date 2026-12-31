@@ -58,20 +58,18 @@ jobs:
           echo "sha256=${HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
-        run: |
-          gh release create "v${VERSION}" \
-            --repo "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
-            --title "Orbit v${VERSION}" \
-            --generate-notes \
-            --latest \
-            "dist/Orbit-${VERSION}-arm64.dmg" \
-            "dist/Orbit-${VERSION}-arm64.dmg.sha256" \
-            "dist/Orbit-${VERSION}-arm64-macos.zip" \
-            "dist/Orbit-${VERSION}-arm64-macos.zip.sha256"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: Orbit v${{ inputs.version }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          make_latest: "true"
+          files: |
+            dist/Orbit-${{ inputs.version }}-arm64.dmg
+            dist/Orbit-${{ inputs.version }}-arm64.dmg.sha256
+            dist/Orbit-${{ inputs.version }}-arm64-macos.zip
+            dist/Orbit-${{ inputs.version }}-arm64-macos.zip.sha256
 
       - name: Update Homebrew Cask
         env:
@@ -106,6 +104,7 @@ jobs:
           git add Casks/orbit.rb
           if ! git diff --cached --quiet; then
             git commit -m "chore: update Homebrew cask to v${VERSION} [skip ci]"
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" pull --rebase origin main || true
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch --depth 5 origin main
+            git rebase origin/main
             git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main
           fi

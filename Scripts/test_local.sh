@@ -30,11 +30,16 @@ for manifest in sorted(pathlib.Path("Sources/Orbit/Resources/Assets.xcassets").r
         raise SystemExit(f"Invalid asset manifest (missing 'info'): {manifest}")
     print(f"    OK: {manifest}")
     if "images" in obj:
+        checked = 0
         for img in obj["images"]:
-            path = manifest.parent / img["filename"]
+            filename = img.get("filename")
+            if not filename:
+                continue
+            path = manifest.parent / filename
             if not path.is_file():
                 raise SystemExit(f"Missing referenced icon file: {path}")
-        print(f"    OK: all {len(obj['images'])} referenced icon files present")
+            checked += 1
+        print(f"    OK: all {checked} referenced icon files present")
 EOF
 
 echo "==> 4. Validating Homebrew Cask syntax"
@@ -48,7 +53,7 @@ fi
 echo "==> 5. Checking GitHub Actions workflow YAML"
 if command -v ruby >/dev/null 2>&1; then
   ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |f| d = YAML.load_file(f); raise "Invalid #{f}" unless d.is_a?(Hash) && d["jobs"]; puts "    OK: #{f}" }'
-else
+elif python3 -c "import yaml" >/dev/null 2>&1; then
   python3 - <<'EOF'
 import pathlib, yaml
 for wf in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
@@ -56,6 +61,8 @@ for wf in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
     assert isinstance(data, dict) and "jobs" in data, f"Invalid workflow: {wf}"
     print(f"    OK: {wf}")
 EOF
+else
+  echo "    SKIP: neither ruby nor PyYAML installed"
 fi
 
 echo "==> 6. Static Swift hygiene checks"

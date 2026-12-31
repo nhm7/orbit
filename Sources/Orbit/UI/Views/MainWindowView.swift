@@ -18,6 +18,7 @@ struct MainWindowView: View {
                             Image(systemName: tool.symbolName)
                                 .foregroundStyle(store.isEnabled(tool) ? tool.accentColor : .secondary)
                                 .frame(width: 18)
+                                .accessibilityHidden(true)
                             Text(tool.title)
                             Spacer()
                             if health.isBusy {

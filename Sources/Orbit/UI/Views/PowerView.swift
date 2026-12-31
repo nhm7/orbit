@@ -157,13 +157,14 @@ struct PowerView: View {
                         if let feedback = store.power.systemProfileFeedback {
                             Text(feedback)
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(store.power.systemProfileIsError ? OrbitTheme.alertCoral : .secondary)
                         }
 
                         DisclosureGroup("Show Terminal command", isExpanded: $showTerminalCommand) {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(PowerManager.recommendedAlwaysOnCommand)
                                     .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
                                     .padding(8)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
@@ -180,7 +181,6 @@ struct PowerView: View {
                             .padding(.top, 6)
                         }
                         .font(.caption)
-                        .foregroundStyle(.secondary)
                     }
                     .padding(.top, 12)
                 }
@@ -234,5 +234,6 @@ struct PowerView: View {
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.035)))
+        .accessibilityElement(children: .combine)
     }
 }

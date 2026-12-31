@@ -217,6 +217,7 @@ final class CleanerService: ObservableObject {
         isEnabled = false
         activeTask?.cancel()
         activeTask = nil
+        isWorking = false
         scheduler.cancel(identifier: "cleaner.sweep")
         health = .off
     }
@@ -238,7 +239,15 @@ final class CleanerService: ObservableObject {
 
         let task = Task { [weak self] () -> Void in
             guard let self else { return }
+            defer {
+                self.isWorking = false
+                self.activeTask = nil
+            }
             await self.detectAvailableTargets()
+            if Task.isCancelled {
+                self.health = self.isEnabled ? .active("Scheduled") : .off
+                return
+            }
             let targetsToRun = self.availableTargets.filter { cfg.isTargetEnabled($0) }
 
             let results = await Self.execute(targets: targetsToRun, config: cfg, dryRun: dryRun)
@@ -255,8 +264,6 @@ final class CleanerService: ObservableObject {
                 self.totalReclaimableBytes = results.reduce(0) { $0 + $1.remainingBytes }
             }
             self.lastRunAt = Date()
-            self.isWorking = false
-            self.activeTask = nil
 
             let totalErrors = results.reduce(0) { $0 + $1.errorCount }
             let formatted = ByteCountFormatter.string(
@@ -264,13 +271,16 @@ final class CleanerService: ObservableObject {
                 countStyle: .file
             )
             let actionLabel = dryRun ? "Ready to remove" : "Cleaned"
-            OrbitLogger.shared.log(totalErrors > 0 ? .warning : .info, category: "Cleaner", "\(actionLabel): \(formatted)")
             if self.lastRunWasCancelled {
+                OrbitLogger.shared.log(.info, category: "Cleaner", dryRun ? "Scan cancelled" : "Cleanup cancelled (\(formatted) removed before stopping)")
                 self.health = .warning("Cancelled")
-            } else if totalErrors > 0 {
-                self.health = .warning("\(totalErrors) skipped")
             } else {
-                self.health = self.isEnabled ? .active("Scheduled") : .off
+                OrbitLogger.shared.log(totalErrors > 0 ? .warning : .info, category: "Cleaner", "\(actionLabel): \(formatted)")
+                if totalErrors > 0 {
+                    self.health = .warning(totalErrors == 1 ? "1 failed" : "\(totalErrors) failed")
+                } else {
+                    self.health = self.isEnabled ? .active("Scheduled") : .off
+                }
             }
         }
         activeTask = task
@@ -287,9 +297,16 @@ final class CleanerService: ObservableObject {
 
         for target in targets {
             if Task.isCancelled { break }
-            let busy = target.processNamesToRespect.contains { ProcessRunner.isProcessRunning(named: $0) }
+            var busy = false
+            for processName in target.processNamesToRespect {
+                if await ProcessRunner.isProcessRunning(named: processName) {
+                    busy = true
+                    break
+                }
+            }
             if busy {
                 reports.append(CacheTargetReport(id: target, eligibleBytes: 0, eligibleFiles: 0, skippedBecauseBusy: true, cleanedBytes: 0, errorCount: 0))
+                OrbitLogger.shared.log(.info, category: "Cleaner", "Skipped \(target.title) because it appears to be running")
                 continue
             }
 
@@ -297,6 +314,10 @@ final class CleanerService: ObservableObject {
             reports.append(cleanFlatFiles(target: target, minUnusedDays: config.minUnusedDays, moveToTrash: config.moveToTrash, dryRun: dryRun, now: now))
         }
         return reports
+    }
+
+    private nonisolated static func isSymlink(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
     }
 
     private nonisolated static func cleanFlatFiles(
@@ -313,7 +334,8 @@ final class CleanerService: ObservableObject {
         var errorCount = 0
 
         let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .totalFileAllocatedSizeKey, .fileSizeKey]
-        for root in target.paths where fm.fileExists(atPath: root.path) {
+        for root in target.paths where fm.fileExists(atPath: root.path) && !isSymlink(root) {
+            if Task.isCancelled { break }
             guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in
                 errorCount += 1
                 return true
@@ -329,6 +351,7 @@ final class CleanerService: ObservableObject {
                 }
                 guard vals.isRegularFile == true,
                       CleanerPolicy.isAllowedFile(targetID: target.rawValue, name: url.lastPathComponent, isSymbolicLink: vals.isSymbolicLink != false),
+                      CleanerPolicy.isContainedPath(root: root, candidate: url),
                       let modified = vals.contentModificationDate,
                       CleanerPolicy.isEligibleForCleanup(lastUsed: modified, minUnusedDays: minUnusedDays, now: now) else {
                     continue
@@ -353,11 +376,11 @@ final class CleanerService: ObservableObject {
                         cleanedBytes += size
                     } catch {
                         errorCount += 1
+                        OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not remove \(url.lastPathComponent): \(error.localizedDescription)")
                     }
                 }
             }
         }
         return CacheTargetReport(id: target, eligibleBytes: eligibleBytes, eligibleFiles: eligibleFiles, skippedBecauseBusy: false, cleanedBytes: cleanedBytes, errorCount: errorCount)
     }
-
 }

@@ -22,4 +22,17 @@ public enum CleanerPolicy {
         let cutoff = now.addingTimeInterval(-(Double(days) * 86_400.0))
         return lastUsed < cutoff
     }
+
+    /// Returns true only for downloaded Cargo crate archives (`.crate`).
+    public static func isCargoCrateArchive(name: String) -> Bool {
+        name.lowercased().hasSuffix(".crate")
+    }
+
+    /// Verifies that `candidate` stays strictly inside `root` after resolving symlinks on both.
+    public static func isContainedPath(root: URL, candidate: URL) -> Bool {
+        let rootResolved = root.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = rootResolved.path.hasSuffix("/") ? rootResolved.path : rootResolved.path + "/"
+        let candidateResolved = candidate.resolvingSymlinksInPath().standardizedFileURL
+        return candidateResolved.path.hasPrefix(rootPrefix)
+    }
 }

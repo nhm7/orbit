@@ -34,5 +34,27 @@ final class CleanerPolicyTests: XCTestCase {
     func testBoundaryRetentionRespectsMinimumOneDay() {
         let twelveHoursAgo = now.addingTimeInterval(-12 * 3600)
         XCTAssertFalse(CleanerPolicy.isEligibleForCleanup(lastUsed: twelveHoursAgo, minUnusedDays: 0, now: now))
+        XCTAssertFalse(CleanerPolicy.isEligibleForCleanup(lastUsed: twelveHoursAgo, minUnusedDays: -5, now: now))
+    }
+
+    func testExactCutoffAndFutureDateArePreserved() {
+        let exactCutoff = now.addingTimeInterval(-14 * 86_400)
+        XCTAssertFalse(CleanerPolicy.isEligibleForCleanup(lastUsed: exactCutoff, minUnusedDays: 14, now: now))
+        let future = now.addingTimeInterval(3600)
+        XCTAssertFalse(CleanerPolicy.isEligibleForCleanup(lastUsed: future, minUnusedDays: 1, now: now))
+    }
+
+    func testCargoCrateArchiveFilter() {
+        XCTAssertTrue(CleanerPolicy.isCargoCrateArchive(name: "serde-1.0.200.crate"))
+        XCTAssertTrue(CleanerPolicy.isCargoCrateArchive(name: "TOKIO.CRATE"))
+        XCTAssertFalse(CleanerPolicy.isCargoCrateArchive(name: "index.db"))
+        XCTAssertFalse(CleanerPolicy.isCargoCrateArchive(name: ".cache"))
+    }
+
+    func testIsContainedPathRejectsSiblingPrefixAndTraversal() {
+        let root = URL(fileURLWithPath: "/tmp/orbit-cache-root", isDirectory: true)
+        XCTAssertTrue(CleanerPolicy.isContainedPath(root: root, candidate: root.appendingPathComponent("sub/item")))
+        XCTAssertFalse(CleanerPolicy.isContainedPath(root: root, candidate: URL(fileURLWithPath: "/tmp/orbit-cache-root-evil/item")))
+        XCTAssertFalse(CleanerPolicy.isContainedPath(root: root, candidate: root))
     }
 }

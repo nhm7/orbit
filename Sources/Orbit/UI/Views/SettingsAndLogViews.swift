@@ -2,10 +2,11 @@ import SwiftUI
 import AppKit
 
 struct ActivityLogView: View {
-    @EnvironmentObject private var store: OrbitStore
+    @ObservedObject private var logger = OrbitLogger.shared
     @State private var showClearConfirm = false
 
     var body: some View {
+        let logExists = FileManager.default.fileExists(atPath: logger.logFileURL.path)
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -17,24 +18,26 @@ struct ActivityLogView: View {
                 }
                 Spacer()
                 Button("Show in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([store.logger.logFileURL])
+                    NSWorkspace.shared.activateFileViewerSelecting([logger.logFileURL])
                 }
                 .controlSize(.small)
-                .disabled(!FileManager.default.fileExists(atPath: store.logger.logFileURL.path))
+                .disabled(!logExists)
+                .help(logExists ? "Reveal the saved log file in Finder." : "The log file will be created after the first event.")
 
                 Button("Clear View") {
                     showClearConfirm = true
                 }
                 .controlSize(.small)
-                .disabled(store.logger.entries.isEmpty)
+                .disabled(logger.entries.isEmpty)
             }
 
             OrbitCard {
-                if store.logger.entries.isEmpty {
+                if logger.entries.isEmpty {
                     VStack(spacing: 6) {
                         Image(systemName: "clock")
                             .font(.title2)
                             .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                         Text("No events yet")
                             .font(.subheadline.weight(.medium))
                         Text("Events appear here when tools run or when you click an action.")
@@ -45,7 +48,7 @@ struct ActivityLogView: View {
                     .padding(.vertical, 20)
                 } else {
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(store.logger.entries) { entry in
+                        ForEach(logger.entries) { entry in
                             HStack(alignment: .top, spacing: 12) {
                                 Text(entry.timestamp.formatted(date: .abbreviated, time: .shortened))
                                     .font(.caption2.monospacedDigit())
@@ -62,7 +65,8 @@ struct ActivityLogView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .textSelection(.enabled)
                             }
-                            if entry.id != store.logger.entries.last?.id {
+                            .accessibilityElement(children: .combine)
+                            if entry.id != logger.entries.last?.id {
                                 Divider()
                             }
                         }
@@ -71,8 +75,8 @@ struct ActivityLogView: View {
             }
         }
         .confirmationDialog("Clear Activity Log View?", isPresented: $showClearConfirm, titleVisibility: .visible) {
-            Button("Clear View", role: .destructive) {
-                store.logger.clear()
+            Button("Clear View") {
+                logger.clear()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -175,7 +179,7 @@ struct SettingsView: View {
                     )) {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Notifications")
-                            Text("Alerts you about macOS updates.")
+                            Text("Alerts you about waiting or downloaded macOS updates.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -221,6 +225,7 @@ struct SettingsView: View {
             }
 
             OrbitCard {
+                let configExists = FileManager.default.fileExists(atPath: ConfigStore.configURL.path)
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Settings File")
@@ -240,7 +245,8 @@ struct SettingsView: View {
                         NSWorkspace.shared.activateFileViewerSelecting([ConfigStore.configURL])
                     }
                     .controlSize(.small)
-                    .disabled(!FileManager.default.fileExists(atPath: ConfigStore.configURL.path))
+                    .disabled(!configExists)
+                    .help(configExists ? "Reveal config.json in Finder." : "config.json will be created when you change a setting.")
                 }
             }
         }

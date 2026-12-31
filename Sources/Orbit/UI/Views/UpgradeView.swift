@@ -4,6 +4,7 @@ import OrbitCore
 struct UpgradeView: View {
     @EnvironmentObject private var store: OrbitStore
     @State private var showUpgradeConfirm = false
+    @State private var showMacOSDownloadConfirm = false
     @State private var showMoreOptions = false
 
     private var toolItems: [UpgradeItem] {
@@ -56,10 +57,13 @@ struct UpgradeView: View {
             }
 
             if let statusMessage = store.upgrade.statusMessage {
+                let isWarning = statusMessage.localizedCaseInsensitiveContains("couldn't")
+                    || statusMessage.localizedCaseInsensitiveContains("failed")
+                    || statusMessage.localizedCaseInsensitiveContains("plug in")
                 OrbitCard {
                     HStack(spacing: 8) {
-                        Image(systemName: "info.circle")
-                            .foregroundStyle(OrbitTheme.upgradeIndigo)
+                        Image(systemName: isWarning ? "exclamationmark.triangle" : "info.circle")
+                            .foregroundStyle(isWarning ? OrbitTheme.statusAmber : OrbitTheme.upgradeIndigo)
                         Text(statusMessage)
                             .font(.caption)
                     }
@@ -72,6 +76,7 @@ struct UpgradeView: View {
                         Image(systemName: "desktopcomputer.and.arrow.down")
                             .foregroundStyle(OrbitTheme.upgradeIndigo)
                             .font(.title3)
+                            .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("macOS Update Available")
                                 .font(.headline)
@@ -82,8 +87,8 @@ struct UpgradeView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Download") {
-                            Task { await store.upgrade.initiateMacOSUpdateDownload() }
+                        Button("Download…") {
+                            showMacOSDownloadConfirm = true
                         }
                         .controlSize(.small)
                         .disabled(isBusy)
@@ -111,9 +116,11 @@ struct UpgradeView: View {
                     }
 
                     if toolItems.isEmpty {
-                        Text(store.upgrade.lastCheckedAt == nil
-                             ? "Haven't checked yet. Click Check Now to see available updates."
-                             : (store.upgrade.statusMessage == nil ? "No updates found." : "Some checks may not have finished. See the message above."))
+                        Text(isBusy && store.upgrade.lastCheckedAt == nil
+                             ? "Checking for updates…"
+                             : (store.upgrade.lastCheckedAt == nil
+                                ? "Haven't checked yet. Click Check Now to see available updates."
+                                : (store.upgrade.statusMessage == nil ? "No updates found." : "Some checks may not have finished. See the message above.")))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 8)
@@ -271,11 +278,24 @@ struct UpgradeView: View {
             Text((hasCaskUpdates ? "Some apps may close while updating. " : "")
                  + "Homebrew and native Claude Code may install a newer version than the one checked. Review the results after updating.")
         }
+        .confirmationDialog(
+            "Download macOS Update?",
+            isPresented: $showMacOSDownloadConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Download") {
+                Task { await store.upgrade.initiateMacOSUpdateDownload() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This runs macOS Software Update in the background to download the recommended update. You will still review and install it in System Settings.")
+        }
     }
 
     private var summaryBlock: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(UpgradePolicy.formatWaitDuration(hours: store.config.upgrade.cooldownHours))
+        let waitText = UpgradePolicy.formatWaitDuration(hours: store.config.upgrade.cooldownHours)
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(store.config.upgrade.cooldownHours < 1 ? "No wait before updating" : "\(waitText) wait before updating")
                 .font(.headline)
             Text(!hasAnyEnabledSource
                  ? "Select at least one tool below to check for updates."
@@ -295,7 +315,7 @@ struct UpgradeView: View {
                 if isBusy {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
-                        Text("Checking…")
+                        Text(store.serviceHealth(for: .upgrade).label)
                     }
                 } else {
                     Label("Check Now", systemImage: "arrow.clockwise")

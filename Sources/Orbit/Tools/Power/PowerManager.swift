@@ -78,6 +78,7 @@ final class PowerManager: ObservableObject {
     @Published private(set) var isRefreshingSnapshot = false
     @Published private(set) var isApplyingSystemProfile = false
     @Published var systemProfileFeedback: String?
+    @Published private(set) var systemProfileIsError = false
 
     var onTimerExpired: (() -> Void)?
     var onActiveUntilChanged: ((Date?) -> Void)?
@@ -87,7 +88,7 @@ final class PowerManager: ObservableObject {
     private var hasDisplayAssertion = false
     private var hasSystemAssertion = false
     private var expirationTimer: Timer?
-    private var wakeObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
 
     init() {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -136,6 +137,9 @@ final class PowerManager: ObservableObject {
         if !wantDisplay && !wantSystem {
             activeSummary = "Choose at least one option below to keep awake."
             health = .warning("Select an option")
+            if config.activeUntil != nil {
+                onActiveUntilChanged?(nil)
+            }
             return
         }
 
@@ -149,7 +153,7 @@ final class PowerManager: ObservableObject {
                 }
                 targetDeadline = existing
             } else {
-                targetDeadline = Date().addingTimeInterval(TimeInterval(config.durationMinutes * 60))
+                targetDeadline = Date().addingTimeInterval(TimeInterval(config.durationMinutes) * 60.0)
                 onActiveUntilChanged?(targetDeadline)
             }
         } else if config.activeUntil != nil {
@@ -186,6 +190,9 @@ final class PowerManager: ObservableObject {
                 acquiredAny = true
             } else {
                 failedCode = result
+                if hasSystemAssertion {
+                    OrbitLogger.shared.log(.warning, category: "Keep Awake", "Display sleep assertion failed (code \(result)); keeping Mac awake only")
+                }
             }
         }
 
@@ -198,7 +205,9 @@ final class PowerManager: ObservableObject {
                 activeSummary = "Active — keeping your Mac and screen awake."
                 health = .active("Mac & screen awake")
             } else if hasSystemAssertion {
-                activeSummary = "Active — keeping your Mac awake while the screen sleeps."
+                activeSummary = wantDisplay
+                    ? "Active — keeping your Mac awake (screen assertion was denied)."
+                    : "Active — keeping your Mac awake while the screen sleeps."
                 health = .active("Mac awake")
             } else {
                 activeSummary = "Active — keeping your screen awake."
@@ -264,6 +273,7 @@ final class PowerManager: ObservableObject {
     }
 
     func refreshSystemPowerSnapshot() async {
+        guard !isRefreshingSnapshot else { return }
         isRefreshingSnapshot = true
         defer { isRefreshingSnapshot = false }
         let result = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"])
@@ -278,8 +288,10 @@ final class PowerManager: ObservableObject {
     static let recommendedAlwaysOnCommand = "sudo \(alwaysOnArgs)"
 
     func applySystemProfile(alwaysOn: Bool) async {
+        guard !isApplyingSystemProfile else { return }
         isApplyingSystemProfile = true
         systemProfileFeedback = nil
+        systemProfileIsError = false
         defer { isApplyingSystemProfile = false }
 
         let args = alwaysOn ? Self.alwaysOnArgs : Self.normalArgs
@@ -288,15 +300,20 @@ final class PowerManager: ObservableObject {
         await refreshSystemPowerSnapshot()
 
         if result.succeeded {
-            systemProfileFeedback = alwaysOn
+            let msg = alwaysOn
                 ? "24×7 settings turned on for plugged-in power."
-                : "Suggested power settings applied."
-            OrbitLogger.shared.log(.info, category: "Keep Awake", systemProfileFeedback!)
-        } else if result.stderr.localizedCaseInsensitiveContains("cancel") || result.stderr.contains("-128") {
+                : "Suggested plugged-in power defaults applied."
+            systemProfileIsError = false
+            systemProfileFeedback = msg
+            OrbitLogger.shared.log(.info, category: "Keep Awake", msg)
+        } else if result.stderr.contains("-128") || result.stderr.localizedCaseInsensitiveContains("user canceled") || result.stderr.localizedCaseInsensitiveContains("user cancelled") {
+            systemProfileIsError = false
             systemProfileFeedback = "Cancelled — no settings were changed."
         } else {
-            systemProfileFeedback = "Couldn't update macOS power settings: \(result.stderr)"
-            OrbitLogger.shared.log(.warning, category: "Keep Awake", systemProfileFeedback!)
+            let msg = "Couldn't update macOS power settings: \(result.stderr)"
+            systemProfileIsError = true
+            systemProfileFeedback = msg
+            OrbitLogger.shared.log(.warning, category: "Keep Awake", msg)
         }
     }
 }

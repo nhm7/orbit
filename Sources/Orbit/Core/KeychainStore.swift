@@ -1,6 +1,12 @@
 import Foundation
 import Security
 
+enum KeychainLoadResult: Equatable {
+    case found(String)
+    case notFound
+    case failure(OSStatus)
+}
+
 /// Lightweight macOS Keychain wrapper for storing OAuth credentials and tokens securely.
 /// Uses `SecItemUpdate` before falling back to `SecItemAdd` so an update failure never wipes existing tokens.
 enum KeychainStore {
@@ -31,6 +37,12 @@ enum KeychainStore {
         addAttributes[kSecValueData as String] = data
         addAttributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let addStatus = SecItemAdd(addAttributes as CFDictionary, nil)
+        if addStatus == errSecDuplicateItem {
+            let retryStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttributes as CFDictionary)
+            if retryStatus == errSecSuccess { return true }
+            OrbitLogger.shared.log(.warning, category: "Keychain", "Failed to update '\(account)' after duplicate race (status \(retryStatus))")
+            return false
+        }
         if addStatus != errSecSuccess {
             OrbitLogger.shared.log(.warning, category: "Keychain", "Failed to store '\(account)' (status \(addStatus))")
             return false
@@ -38,7 +50,7 @@ enum KeychainStore {
         return true
     }
 
-    static func load(account: String) -> String? {
+    static func loadResult(account: String) -> KeychainLoadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -49,21 +61,35 @@ enum KeychainStore {
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound {
-            return nil
+            return .notFound
         }
-        guard status == errSecSuccess, let data = result as? Data else {
+        guard status == errSecSuccess, let data = result as? Data,
+              let value = String(data: data, encoding: .utf8) else {
             OrbitLogger.shared.log(.warning, category: "Keychain", "Failed to read '\(account)' (status \(status))")
-            return nil
+            return .failure(status)
         }
-        return String(data: data, encoding: .utf8)
+        return .found(value)
     }
 
-    static func delete(account: String) {
+    static func load(account: String) -> String? {
+        if case .found(let value) = loadResult(account: account) {
+            return value
+        }
+        return nil
+    }
+
+    @discardableResult
+    static func delete(account: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        if status == errSecSuccess || status == errSecItemNotFound {
+            return true
+        }
+        OrbitLogger.shared.log(.warning, category: "Keychain", "Failed to delete '\(account)' (status \(status))")
+        return false
     }
 }
