@@ -943,14 +943,12 @@ final class UpgradeService: ObservableObject {
             return false
         }
         guard activeRunID == runID else { return false }
-        let isMacOS = label.map(Self.isMacOSUpdateLabel) ?? true
+        let isMacOS = Self.isMacOSUpdateLabel(label)
         if result.succeeded {
-            if hasSafeLabel, let label {
-                var updated = activeConfig
-                updated.lastDownloadedMacOSUpdateLabel = label
-                activeConfig = updated
-                persistConfig(updated)
-            }
+            var updated = activeConfig
+            updated.lastDownloadedMacOSUpdateLabel = label
+            activeConfig = updated
+            persistConfig(updated)
             let msg = isMacOS
                 ? "macOS update downloaded. Open System Settings to finish installing."
                 : "Software update downloaded. Open System Settings to finish installing."
@@ -962,12 +960,12 @@ final class UpgradeService: ObservableObject {
                 enabled: notificationsEnabledProvider?() ?? false,
                 identifier: "dev.nhm7.orbit.macos-update"
             )
-            if delivered, let label, activeRunID == runID {
-                var updated = activeConfig
-                updated.lastNotifiedMacOSUpdateLabel = label
-                updated.lastNotifiedMacOSUpdateAt = Date()
-                activeConfig = updated
-                persistConfig(updated)
+            if delivered, activeRunID == runID {
+                var notified = activeConfig
+                notified.lastNotifiedMacOSUpdateLabel = label
+                notified.lastNotifiedMacOSUpdateAt = Date()
+                activeConfig = notified
+                persistConfig(notified)
             }
             return true
         } else {
