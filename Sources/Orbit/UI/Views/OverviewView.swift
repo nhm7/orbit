@@ -4,7 +4,7 @@ struct OverviewView: View {
     @EnvironmentObject private var store: OrbitStore
 
     private let columns = [
-        GridItem(.adaptive(minimum: 240), spacing: 14)
+        GridItem(.adaptive(minimum: 320), spacing: 14)
     ]
 
     var body: some View {
@@ -21,6 +21,7 @@ struct OverviewView: View {
                 HStack(spacing: 6) {
                     Image(systemName: store.isOnACPower ? "powerplug.fill" : "battery.50")
                         .foregroundStyle(store.isOnACPower ? OrbitTheme.statusGreen : OrbitTheme.statusAmber)
+                        .accessibilityHidden(true)
                     Text(store.isOnACPower ? "Plugged In" : "On Battery")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -51,50 +52,28 @@ private struct OverviewToolCard: View {
     private var summaryText: String {
         switch tool {
         case .cloudSync:
-            if let summary = store.cloudSync.lastSummary,
-               summary.abortedMessage != nil || summary.errors > 0 || summary.totalChanges > 0 {
-                return summary.compactDescription
+            if let summary = store.cloudSync.lastSummary {
+                return ToolSummaryFormatter.cloudSyncSummary(summary, currentDryRun: store.config.cloudSync.dryRun, prefixWhenOff: false)
             }
             return tool.subtitle
         case .power:
-            if store.power.isAsserting {
+            if store.isEnabled(.power) || store.power.isAsserting {
                 return store.power.activeSummary
             }
             return tool.subtitle
         case .upgrade:
-            if let macLabel = store.upgrade.pendingMacOSUpdateLabel {
-                return "macOS update: \(macLabel)"
-            }
-            let ready = store.upgrade.items.filter { if case .eligible = $0.status { return true }; return false }.count
-            if ready > 0 {
-                return "\(ready) update\(ready == 1 ? "" : "s") ready to install."
-            }
-            return tool.subtitle
+            return ToolSummaryFormatter.upgradeSummary(store: store, compact: false, fallback: tool.subtitle)
         case .cleaner:
-            if store.cleaner.lastRunWasCancelled {
-                return store.cleaner.lastActionWasClean ? "Cleanup cancelled; some files may have been removed." : "Scan cancelled."
+            let base = ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: tool.subtitle, fallbackWhenEmpty: "No old files found.")
+            if !store.config.cleaner.moveToTrash && !store.isBusy(for: .cleaner) {
+                return ToolSummaryFormatter.appendingPermanentDeleteNote(base)
             }
-            if store.cleaner.lastActionWasClean {
-                return store.cleaner.lastCleanedBytes > 0
-                    ? "Cleaned \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
-                    : "Scan again to check for old files."
-            }
-            let selected = Set(store.cleaner.availableTargets.filter { store.config.cleaner.isTargetEnabled($0) })
-            guard store.cleaner.lastScannedMinDays == store.config.cleaner.minUnusedDays,
-                  store.cleaner.lastScannedTargets == selected else { return "Scan to check for old files." }
-            let bytes = store.cleaner.reports
-                .filter { store.config.cleaner.isTargetEnabled($0.id) }
-                .reduce(Int64(0)) { $0 + $1.eligibleBytes }
-            if bytes > 0 {
-                let formatted = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-                return "\(formatted) of old files ready to clean."
-            }
-            return tool.subtitle
+            return base
         }
     }
 
     var body: some View {
-        OrbitCard {
+        OrbitCard(fillHeight: true) {
             VStack(alignment: .leading, spacing: 12) {
                 ToolIconBadge(symbolName: tool.symbolName, color: tool.accentColor, size: 36)
 
@@ -104,9 +83,11 @@ private struct OverviewToolCard: View {
                     Text(summaryText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(3)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                Spacer(minLength: 0)
 
                 HStack {
                     StatusPill(health: store.health(for: tool))

@@ -2,8 +2,19 @@ import AppKit
 
 /// Minimalistic tilted elliptical orbit with a crisp orbiting dot (template image for macOS menu bar).
 /// Visually distinct states: filled dot when active, outlined ring dot when idle, plus tiny corner dot when needing attention.
+@MainActor
 enum OrbitMenuBarIcon {
+    private struct CacheKey: Hashable {
+        let active: Bool
+        let needsAttention: Bool
+    }
+    private static var cache: [CacheKey: NSImage] = [:]
+
     static func image(active: Bool, needsAttention: Bool = false) -> NSImage {
+        let key = CacheKey(active: active, needsAttention: needsAttention)
+        if let cached = cache[key] {
+            return cached
+        }
         let size = NSSize(width: 18, height: 18)
         let img = NSImage(size: size, flipped: false) { rect in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
@@ -16,12 +27,21 @@ enum OrbitMenuBarIcon {
         } else {
             img.accessibilityDescription = active ? "Orbit — Tools active" : "Orbit"
         }
+        cache[key] = img
         return img
     }
 
-    static func draw(in rect: CGRect, color: NSColor, active: Bool, needsAttention: Bool = false, context: CGContext) {
+    nonisolated static func draw(in rect: CGRect, color: NSColor, active: Bool, needsAttention: Bool = false, context: CGContext) {
         context.saveGState()
         defer { context.restoreGState() }
+
+        let attentionRect = CGRect(x: rect.maxX - 3.9, y: rect.maxY - 3.9, width: 3.3, height: 3.3)
+        if needsAttention {
+            context.saveGState()
+            context.addRect(rect.insetBy(dx: -1, dy: -1))
+            context.addEllipse(in: attentionRect.insetBy(dx: -1.1, dy: -1.1))
+            context.clip(using: .evenOdd)
+        }
 
         let s = min(rect.width, rect.height)
         context.saveGState()
@@ -51,10 +71,10 @@ enum OrbitMenuBarIcon {
         }
         context.restoreGState()
 
-        // Small unmistakable dot in upper-right when a tool needs attention
         if needsAttention {
+            context.restoreGState()
             context.setFillColor(color.cgColor)
-            context.fillEllipse(in: CGRect(x: rect.maxX - 4.2, y: rect.maxY - 4.2, width: 3.6, height: 3.6))
+            context.fillEllipse(in: attentionRect)
         }
     }
 }

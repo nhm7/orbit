@@ -22,7 +22,8 @@ enum LaunchAtLogin {
                     try SMAppService.mainApp.register()
                 }
             } else {
-                if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
+                let current = SMAppService.mainApp.status
+                if current == .enabled || current == .requiresApproval {
                     try SMAppService.mainApp.unregister()
                 }
             }

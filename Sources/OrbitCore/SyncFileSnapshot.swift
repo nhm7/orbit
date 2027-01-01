@@ -7,9 +7,16 @@ public struct SyncFileSnapshot: Equatable, Sendable {
     public let inode: UInt64
     public let device: UInt64
 
-    public enum CaptureError: Error {
+    public enum CaptureError: Error, LocalizedError, Sendable {
         case notRegularFile
         case missingMetadata
+
+        public var errorDescription: String? {
+            switch self {
+            case .notRegularFile: return "Path is not a regular file."
+            case .missingMetadata: return "File metadata is incomplete."
+            }
+        }
     }
 
     public static func capture(_ url: URL) throws -> SyncFileSnapshot? {
@@ -17,11 +24,7 @@ public struct SyncFileSnapshot: Equatable, Sendable {
         do {
             attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         } catch {
-            let nsError = error as NSError
-            let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
-            if (nsError.domain == NSCocoaErrorDomain && (nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError)) ||
-                (nsError.domain == NSPOSIXErrorDomain && nsError.code == 2) ||
-                (underlying?.domain == NSPOSIXErrorDomain && underlying?.code == 2) {
+            if DriveHelpers.isNotFoundError(error) {
                 return nil
             }
             throw error

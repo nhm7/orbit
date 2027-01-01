@@ -25,7 +25,7 @@ Orbit brings together four Mac utilities in one window. The menu bar provides qu
 
 - **Cloud Sync** copies files between Google Drive and a folder in iCloud Drive. Setup requires a Google Cloud project and OAuth client; see the [setup guide](docs/CONFIGURATION.md#setting-up-google-drive-sign-in). Sync can overwrite files and is not a backup. Deletions are not synced; in both-way mode a deleted file can return from the other drive.
 - **Keep Awake** temporarily prevents your Mac or screen from sleeping. You can also change the Mac's plugged-in power settings; those changes remain after Orbit quits.
-- **Upgrades** checks supported installed command-line tools and macOS for updates. Automatic installation is optional. Waiting before an update does not guarantee it is free of problems.
+- **Upgrades** checks supported installed command-line tools, Homebrew apps (casks), and macOS for updates. Automatic installation is optional and limited to global `npm` and `uv` tools (Homebrew and Claude Code remain manual; native Claude Code is checked read-only). Waiting before an update does not guarantee it is free of problems.
 - **Cleaner** scans Claude Code temporary files and Cargo download archives for old files. Turning Cleaner on also schedules automatic cleanup. Review its settings before enabling it.
 
 On a new installation, all tools start off. Open a tool in the sidebar to review its settings before turning it on. Closing the window leaves Orbit running in the menu bar; choose **Quit Orbit** there to stop it.
@@ -49,7 +49,7 @@ Upgrade later with `brew update && brew upgrade --cask nhm7/orbit/orbit`. Use th
 
 ### First launch
 
-Release builds may be ad-hoc signed rather than signed with an Apple Developer ID, and are not notarized by the build process. macOS may block them because Apple cannot verify the developer or check the app for malicious software. Only continue if you trust the download and its source.
+Release builds may be ad-hoc signed rather than signed with an Apple Developer ID, and are not notarized by the build process. macOS may block them because Apple cannot verify the developer or check the app for malicious software. Only continue if you trust the download and its source. Upgrading an ad-hoc signed build may prompt again for macOS Keychain access.
 
 1. Try to open Orbit from Applications and dismiss the warning.
 2. Open **System Settings → Privacy & Security**, scroll down, and select **Open Anyway** if it is offered.
@@ -59,13 +59,13 @@ This creates an exception for the app; do not disable macOS security checks glob
 
 ### Build from Source
 
-Requires **macOS 26+ (Tahoe)** on **Apple Silicon (`arm64`)** and Xcode Command Line Tools:
+Requires **macOS 26+ (Tahoe)** on **Apple Silicon (`arm64`)** and Xcode Command Line Tools (Swift 6.2 toolchain in `.v5` language mode):
 
 ```bash
 ./Scripts/build_app.sh
 ```
 
-Outputs `dist/Orbit-<version>-arm64-macos.zip` and `dist/Orbit-<version>-arm64.dmg`.
+Outputs `dist/Orbit.app`, `dist/Orbit-<version>-arm64-macos.zip`, `dist/Orbit-<version>-arm64.dmg`, and `.sha256` checksum sidecars.
 
 ## Testing & Verification
 
@@ -73,7 +73,7 @@ Outputs `dist/Orbit-<version>-arm64-macos.zip` and `dist/Orbit-<version>-arm64.d
 ./Scripts/test_local.sh
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs a sequential pipeline (`validate` → `macos` test, build, release, and Homebrew Cask update). Outdated PR runs cancel automatically, while `main` release runs run to completion.
+GitHub Actions (`.github/workflows/ci.yml`) runs a sequential pipeline (`validate` → read-only `macos` tests/build → `main`-only `release` packaging, GitHub Release, and Homebrew Cask update), with `.github/workflows/release.yml` providing manual versioned releases. Outdated PR runs cancel automatically, while `main` release runs run to completion.
 
 ## Documentation
 
@@ -86,7 +86,9 @@ GitHub Actions (`.github/workflows/ci.yml`) runs a sequential pipeline (`validat
 
 Orbit has no telemetry or Orbit cloud backend. It does contact Google when you connect Drive, and contacts the relevant update services when checking for updates. Google sign-in requests access to your entire Drive, even if you select one folder to sync. You can disconnect from Orbit and revoke its access in your Google account.
 
-Settings are stored at `~/Library/Application Support/Orbit/config.json`; Google credentials and tokens are stored in macOS Keychain. Activity logs are stored at `~/Library/Logs/Orbit/` and may include error details and file paths. Clearing the activity list in the app does not delete the saved log files.
+Settings are stored at `~/Library/Application Support/Orbit/config.json` (with unreadable configs preserved as `config.json.bak` backups), sync baselines at `~/Library/Application Support/Orbit/manifests/` (storing account email/ID, local root path, Drive folder/file IDs, synced relative paths, file sizes, modification timestamps, and remote MD5 checksums), and Google credentials/tokens in macOS Keychain. Activity logs are stored at `~/Library/Logs/Orbit/` and may include error details, file paths, and your signed-in Google account email. Clearing the activity list in the app does not delete the saved log files.
+
+Keyboard shortcuts: `⌘1`–`⌘7` switch views (`⌘,` also opens Settings), and `⌘R` runs a read-only test/refresh for the current view.
 
 ## License
 

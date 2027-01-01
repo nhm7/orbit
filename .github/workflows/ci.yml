@@ -5,8 +5,17 @@ on:
     branches: [ main ]
     paths-ignore:
       - "Casks/orbit.rb"
+      - "README.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".github/CODEOWNERS"
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - "README.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".github/CODEOWNERS"
 
 permissions:
   contents: read
@@ -19,125 +28,297 @@ jobs:
   validate:
     name: Validate manifests & scripts
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      should_release: ${{ steps.ver.outputs.should_release }}
+      build_number: ${{ steps.ver.outputs.build_number }}
     steps:
       - name: Checkout repository (SHA-256 compatible)
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
         run: |
-          rm -rf ./* ./.??* 2>/dev/null || true
-          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0 2>/dev/null || printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}"
           git init --object-format=sha256 .
-          git remote add origin "https://github.com/${{ github.repository }}.git"
-          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" \
-            fetch --depth 1 origin "${{ github.sha }}"
+          git remote add origin "https://github.com/${REPO}.git"
+          git fetch --depth 1 origin "${SHA}"
           git checkout --detach FETCH_HEAD
 
       - name: Run local validation suite
         run: |
           chmod +x Scripts/test_local.sh
-          ./Scripts/test_local.sh
+          set -o pipefail
+          LOG="${RUNNER_TEMP}/test_local.log"
+          if ! ./Scripts/test_local.sh 2>&1 | tee "$LOG"; then
+            SUMMARY="$({ grep -iE 'error:|XCTAssert|failed|fatal|SyntaxError|Traceback|AssertionError|Missing|must ' "$LOG" || true; } | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            if [[ -z "$SUMMARY" ]]; then
+              SUMMARY="$(tail -n 15 "$LOG" | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            fi
+            echo "::error title=Validation failed::${SUMMARY}"
+            exit 1
+          fi
+
+      - name: Determine version (skip if older than latest semver tag)
+        id: ver
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: 0.1.${{ github.run_number }}
+        run: |
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}"
+          REMOTE_TAGS="$(git ls-remote --tags --refs origin 'refs/tags/v*.*.*')"
+          REMOTE_TAGS="$REMOTE_TAGS" python3 - <<'PY'
+          import os, re, subprocess
+          candidate = os.environ["CANDIDATE"]
+          if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", candidate):
+              raise SystemExit(f"Invalid candidate version: {candidate}")
+          cand_tuple = tuple(int(p) for p in candidate.split("."))
+          highest = (0, 0, 0)
+          for line in os.environ["REMOTE_TAGS"].splitlines():
+              parts = line.split("\t", 1)
+              if len(parts) != 2:
+                  continue
+              tag = parts[1].removeprefix("refs/tags/").strip()
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
+              if m:
+                  val = tuple(int(x) for x in m.groups())
+                  if val > highest:
+                      highest = val
+          should_release = cand_tuple > highest
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={candidate}\n")
+              out.write(f"should_release={'true' if should_release else 'false'}\n")
+              out.write(f"build_number={subprocess.check_output(['date', '-u', '+%Y%m%d.%H%M%S'], text=True).strip()}\n")
+          if not should_release:
+              print(f"::warning::Skipping auto-release v{candidate} because higher tag v{highest[0]}.{highest[1]}.{highest[2]} already exists. Use Manual Release or update ci.yml base version.")
+          PY
 
   macos:
-    name: Test, Build & Release (macOS)
+    name: Test & Build (macOS)
     needs: validate
+    # On main pushes that publish a release, the release job runs swift test + build_app.sh on a single macos-26 runner.
+    if: github.event_name == 'pull_request' || needs.validate.outputs.should_release != 'true'
     runs-on: macos-26
+    timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout repository (SHA-256 compatible)
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
         run: |
-          rm -rf ./* ./.??* 2>/dev/null || true
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}"
           git init --object-format=sha256 .
-          git remote add origin "https://github.com/${{ github.repository }}.git"
-          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" \
-            fetch --depth 1 origin "${{ github.sha }}"
+          git remote add origin "https://github.com/${REPO}.git"
+          git fetch --depth 1 origin "${SHA}"
           git checkout --detach FETCH_HEAD
 
       - name: Show Swift version
         run: swift --version
 
       - name: Run XCTest suite (OrbitCoreTests)
-        run: swift test
+        run: |
+          set -o pipefail
+          LOG="${RUNNER_TEMP}/swift_test.log"
+          if ! swift test 2>&1 | tee "$LOG"; then
+            SUMMARY="$({ grep -iE 'error:|XCTAssert|failed|fatal|undefined symbol|linker command failed' "$LOG" || true; } | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            if [[ -z "$SUMMARY" ]]; then
+              SUMMARY="$(tail -n 15 "$LOG" | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            fi
+            echo "::error title=macOS test/compile failed::${SUMMARY}"
+            exit 1
+          fi
 
-      - name: Build release binary (PR check)
-        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
-        run: swift build -c release --arch arm64
+      - name: Build release binary (arm64)
+        run: |
+          set -o pipefail
+          LOG="${RUNNER_TEMP}/swift_build.log"
+          if ! swift build -c release --arch arm64 2>&1 | tee "$LOG"; then
+            SUMMARY="$({ grep -iE 'error:|failed|fatal|undefined symbol|linker command failed' "$LOG" || true; } | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            if [[ -z "$SUMMARY" ]]; then
+              SUMMARY="$(tail -n 15 "$LOG" | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            fi
+            echo "::error title=macOS release build failed::${SUMMARY}"
+            exit 1
+          fi
 
-      - name: Determine version
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        id: ver
-        run: echo "version=0.1.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+  release:
+    name: Test, Package & Release (macOS)
+    needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.validate.outputs.should_release == 'true'
+    runs-on: macos-26
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    outputs:
+      sha256: ${{ steps.sha.outputs.sha256 }}
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${REPO}.git"
+          git fetch --depth 1 origin "${SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run XCTest suite (OrbitCoreTests)
+        run: |
+          set -o pipefail
+          LOG="${RUNNER_TEMP}/swift_test.log"
+          if ! swift test 2>&1 | tee "$LOG"; then
+            SUMMARY="$({ grep -iE 'error:|XCTAssert|failed|fatal|undefined symbol|linker command failed' "$LOG" || true; } | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            if [[ -z "$SUMMARY" ]]; then
+              SUMMARY="$(tail -n 15 "$LOG" | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            fi
+            echo "::error title=macOS test/compile failed::${SUMMARY}"
+            exit 1
+          fi
 
       - name: Build Apple Silicon Orbit.app & DMG
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
-          VERSION: ${{ steps.ver.outputs.version }}
-          BUILD_NUMBER: ${{ github.run_number }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          BUILD_NUMBER: ${{ needs.validate.outputs.build_number }}
         run: |
           chmod +x Scripts/build_app.sh
-          ./Scripts/build_app.sh
+          set -o pipefail
+          LOG="${RUNNER_TEMP}/build_app.log"
+          if ! ./Scripts/build_app.sh 2>&1 | tee "$LOG"; then
+            SUMMARY="$({ grep -iE 'error:|failed|fatal|undefined symbol|linker command failed' "$LOG" || true; } | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            if [[ -z "$SUMMARY" ]]; then
+              SUMMARY="$(tail -n 15 "$LOG" | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            fi
+            echo "::error title=macOS package failed::${SUMMARY}"
+            exit 1
+          fi
 
       - name: Read SHA256
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: sha
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          HASH=$(awk '{print $1}' "dist/Orbit-${{ steps.ver.outputs.version }}-arm64-macos.zip.sha256")
+          HASH=$(awk '{print $1}' "dist/Orbit-${VERSION}-arm64-macos.zip.sha256")
+          if [[ ! "$HASH" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Error: invalid sha256 '${HASH}'" >&2
+            exit 1
+          fi
           echo "sha256=${HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          gh release create "v${VERSION}" \
-            --repo "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
-            --title "Orbit v${VERSION}" \
-            --generate-notes \
-            --latest \
-            "dist/Orbit-${VERSION}-arm64.dmg" \
-            "dist/Orbit-${VERSION}-arm64.dmg.sha256" \
-            "dist/Orbit-${VERSION}-arm64-macos.zip" \
-            "dist/Orbit-${VERSION}-arm64-macos.zip.sha256"
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: v${{ needs.validate.outputs.version }}
+          name: Orbit v${{ needs.validate.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          make_latest: "true"
+          fail_on_unmatched_files: true
+          files: |
+            dist/Orbit-${{ needs.validate.outputs.version }}-arm64.dmg
+            dist/Orbit-${{ needs.validate.outputs.version }}-arm64.dmg.sha256
+            dist/Orbit-${{ needs.validate.outputs.version }}-arm64-macos.zip
+            dist/Orbit-${{ needs.validate.outputs.version }}-arm64-macos.zip.sha256
 
+  update-cask:
+    name: Update Homebrew Cask
+    needs: [validate, release]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.validate.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
       - name: Update Homebrew Cask
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          SHA: ${{ needs.release.outputs.sha256 }}
         run: |
-          VERSION="${{ steps.ver.outputs.version }}"
-          SHA="${{ steps.sha.outputs.sha256 }}"
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          cat > Casks/orbit.rb <<EOF
-          cask "orbit" do
-            version "${VERSION}"
-            sha256 "${SHA}"
-
-            url "https://github.com/nhm7/orbit/releases/download/v#{version}/Orbit-#{version}-arm64-macos.zip"
-            name "Orbit"
-            desc "Lightweight native macOS utilities for cloud sync, Keep Awake, delayed upgrades, and cache cleanup"
-            homepage "https://github.com/nhm7/orbit"
-
-            depends_on arch: :arm64
-            depends_on macos: :tahoe
-
-            app "Orbit.app"
-
-            zap trash: [
-              "~/Library/Application Support/Orbit",
-              "~/Library/Logs/Orbit",
-            ]
-          end
-          EOF
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${REPO}.git"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks/orbit.rb
-          if ! git diff --cached --quiet; then
+          for attempt in 1 2 3; do
+            if ! git fetch --depth 1 origin main; then
+              sleep $((attempt * 2))
+              continue
+            fi
+            git checkout --detach --force FETCH_HEAD
+            STATUS=$(python3 - <<'PY'
+          import os, pathlib, re
+          path = pathlib.Path("Casks/orbit.rb")
+          text = path.read_text(encoding="utf-8")
+          version = os.environ["VERSION"]
+          sha = os.environ["SHA"]
+          semver = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+          if not re.fullmatch(semver, version):
+              raise SystemExit(f"Invalid version: {version}")
+          if not re.fullmatch(r"[0-9a-f]{64}", sha):
+              raise SystemExit(f"Invalid sha256: {sha}")
+          m_cur = re.search(r'(?m)^\s*version\s+"([^"]*)"', text)
+          m_sha = re.search(r'(?m)^\s*sha256\s+"([^"]*)"', text)
+          if not m_cur or not m_sha:
+              raise SystemExit("Could not find current version/sha256 in Casks/orbit.rb")
+          if re.fullmatch(semver, m_cur.group(1)):
+              cur_tuple = tuple(int(p) for p in m_cur.group(1).split("."))
+              new_tuple = tuple(int(p) for p in version.split("."))
+              if new_tuple < cur_tuple:
+                  print(f"SKIP_OLDER:{m_cur.group(1)}")
+                  raise SystemExit(0)
+              if new_tuple == cur_tuple and m_sha.group(1) != sha:
+                  raise SystemExit(f"Refusing to overwrite sha256 for already-published v{version}")
+          text, n_ver = re.subn(r'(?m)^(\s*version\s+)"[^"]*"', rf'\1"{version}"', text, count=1)
+          text, n_sha = re.subn(r'(?m)^(\s*sha256\s+)"[^"]*"', rf'\1"{sha}"', text, count=1)
+          if n_ver != 1 or n_sha != 1:
+              raise SystemExit(f"Expected 1 version and 1 sha256 replacement, got {n_ver} and {n_sha}")
+          path.write_text(text, encoding="utf-8")
+          print("UPDATED")
+          PY
+            )
+            if [[ "$STATUS" == SKIP_OLDER:* ]]; then
+              echo "::warning::Skipping Casks/orbit.rb update to v${VERSION} because main already has v${STATUS#SKIP_OLDER:}."
+              exit 0
+            fi
+            git add Casks/orbit.rb
+            if git diff --cached --quiet; then
+              exit 0
+            fi
             git commit -m "chore: update Homebrew cask to v${VERSION} [skip ci]"
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" pull --rebase origin main || true
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main
-          fi
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            sleep $((attempt * 2))
+          done
+          echo "Error: failed to push Casks/orbit.rb update after 3 attempts" >&2
+          exit 1

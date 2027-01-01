@@ -3,8 +3,6 @@ import AppKit
 
 struct MenuBarView: View {
     @EnvironmentObject private var store: OrbitStore
-    @Environment(\.openWindow) private var openWindow
-    @State private var showQuitConfirm = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -12,12 +10,37 @@ struct MenuBarView: View {
                 HStack(spacing: 7) {
                     Image(nsImage: OrbitMenuBarIcon.image(active: store.hasAnyActiveTool, needsAttention: store.needsAttention))
                         .frame(width: 16, height: 16)
+                        .accessibilityHidden(true)
                     Text("Orbit")
                         .font(.headline)
                 }
                 Spacer()
             }
             .padding(.horizontal, 4)
+
+            if store.configReadOnlyMessage != nil {
+                Button {
+                    openMainWindow(tab: .settings)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "lock.trianglebadge.exclamationmark")
+                            .foregroundStyle(OrbitTheme.statusAmber)
+                            .accessibilityHidden(true)
+                        Text("Settings are read-only — changes won't be saved.")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(OrbitTheme.statusAmber)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(OrbitTheme.statusAmber.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens Settings to view details")
+            }
 
             if store.pinnedMenuBarTools.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
@@ -63,17 +86,15 @@ struct MenuBarView: View {
                     Image(systemName: "gearshape")
                         .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .help("Settings")
+                .buttonStyle(.borderless)
+                .help("Settings (⌘,)")
                 .accessibilityLabel("Settings")
 
                 Divider()
                     .frame(height: 14)
 
                 Button {
-                    if store.hasAnyBusyTool {
-                        showQuitConfirm = true
-                    } else {
+                    DispatchQueue.main.async {
                         NSApp.terminate(nil)
                     }
                 } label: {
@@ -81,33 +102,18 @@ struct MenuBarView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .help("Stops Keep Awake, Cloud Sync, Upgrades, and Cleaner")
+                .buttonStyle(.borderless)
+                .help("Stops Keep Awake, Cloud Sync, Upgrades, and Cleaner. Any 24×7 macOS power settings you enabled stay active.")
+                .accessibilityHint("Stops Keep Awake, Cloud Sync, Upgrades, and Cleaner. Any 24×7 macOS power settings you enabled stay active.")
             }
             .padding(.horizontal, 4)
         }
         .padding(14)
-        .frame(width: 332)
-        .confirmationDialog(
-            "Quit Orbit while a tool is running?",
-            isPresented: $showQuitConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Quit Anyway", role: .destructive) {
-                NSApp.terminate(nil)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Quitting now will interrupt the sync, update check, or cleanup currently in progress.")
-        }
+        .frame(width: 400)
     }
 
     private func openMainWindow(tab: SidebarItem? = nil) {
-        if let tab {
-            store.selectedSidebarItem = tab
-        }
-        openWindow(id: "main")
-        NSApp.activate()
+        store.requestOpenMainWindow(tab: tab)
     }
 }
 
@@ -129,26 +135,52 @@ private struct MenuBarToolRow: View {
                         Text(statusDetail)
                             .font(.caption2)
                             .foregroundStyle(statusColor)
-                            .lineLimit(2)
+                            .lineLimit(3)
+                            .help(statusDetail)
                     }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityHint("Opens \(tool.title) in the main window")
 
             Spacer(minLength: 4)
 
             quickActionButton
 
-            Toggle("", isOn: Binding(
-                get: { store.isEnabled(tool) },
-                set: { store.setEnabled($0, for: tool) }
-            ))
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .labelsHidden()
-            .accessibilityLabel("\(tool.title): \(tool.activationLabel)")
-            .help(tool.activationLabel)
+            VStack(alignment: .trailing, spacing: 1) {
+                Toggle("", isOn: Binding(
+                    get: { store.isEnabled(tool) },
+                    set: { newValue in
+                        if newValue && tool == .cloudSync && !store.config.cloudSync.dryRun && store.cloudSync.auth.isSignedIn && store.cloudSync.iCloudFolderValid {
+                            store.pendingConfirmation = .enableLiveCloudSync
+                            store.requestOpenMainWindow(tab: .tool(.cloudSync))
+                        } else if newValue && tool == .cleaner && !store.config.cleaner.moveToTrash {
+                            store.pendingConfirmation = .enablePermanentAutoCleanup
+                            store.requestOpenMainWindow(tab: .tool(.cleaner))
+                        } else if newValue && tool == .upgrade && store.config.upgrade.autoUpgradeEnabled && store.config.upgrade.cooldownHours < 1 {
+                            store.pendingConfirmation = .enableUpgradeAutoChecksNoWait
+                            store.requestOpenMainWindow(tab: .tool(.upgrade))
+                        } else {
+                            store.setEnabled(newValue, for: tool)
+                        }
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+                .accessibilityLabel("\(tool.title): \(tool.activationLabel)")
+                .accessibilityHint(toggleHelp)
+                .help(toggleHelp)
+                Text(tool == .power
+                     ? (store.isEnabled(.power) ? "On" : "Off")
+                     : (store.isEnabled(tool)
+                        ? (tool == .cloudSync && store.config.cloudSync.dryRun ? "Test" : "Auto")
+                        : "Off"))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -156,10 +188,38 @@ private struct MenuBarToolRow: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color.primary.opacity(0.035))
         )
+        .onAppear {
+            if tool == .cloudSync {
+                store.cloudSync.refreshICloudFolderValidity(path: store.config.cloudSync.iCloudDrivePath)
+            }
+        }
+        .onChange(of: store.config.cloudSync.iCloudDrivePath) { _, newPath in
+            if tool == .cloudSync {
+                store.cloudSync.refreshICloudFolderValidity(path: newPath)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if tool == .cloudSync {
+                store.cloudSync.refreshICloudFolderValidity(path: store.config.cloudSync.iCloudDrivePath)
+            }
+        }
+    }
+
+    private var toggleHelp: String {
+        if !store.isEnabled(tool) && tool == .cloudSync && !store.config.cloudSync.dryRun && store.cloudSync.auth.isSignedIn && store.cloudSync.iCloudFolderValid {
+            return "Opens Cloud Sync so you can confirm starting live sync"
+        }
+        if !store.isEnabled(tool) && tool == .cleaner && !store.config.cleaner.moveToTrash {
+            return "Opens Cleaner so you can confirm automatic permanent deletion"
+        }
+        if !store.isEnabled(tool) && tool == .upgrade && store.config.upgrade.autoUpgradeEnabled && store.config.upgrade.cooldownHours < 1 {
+            return "Opens Upgrades so you can confirm automatic installs with no waiting period"
+        }
+        return store.isEnabled(tool) ? "Turn off \(tool.activationLabel.lowercased())" : "Turn on \(tool.activationLabel.lowercased())"
     }
 
     private var statusColor: Color {
-        switch store.serviceHealth(for: tool) {
+        switch store.health(for: tool) {
         case .warning: return OrbitTheme.statusAmber
         case .error: return OrbitTheme.alertCoral
         default: return .secondary
@@ -168,50 +228,73 @@ private struct MenuBarToolRow: View {
 
     private var statusDetail: String {
         let rawHealth = store.serviceHealth(for: tool)
-        if !store.isEnabled(tool) {
-            switch rawHealth {
-            case .working(let msg), .warning(let msg), .error(let msg):
-                return msg
-            default:
-                break
-            }
-        }
-
         switch tool {
         case .cloudSync:
             if rawHealth.isBusy { return rawHealth.label }
-            if let summary = store.cloudSync.lastSummary {
+            if case .warning(let msg) = rawHealth, msg == "Sign in needed" || msg == "Choose iCloud folder" {
+                return msg
+            }
+            if let summary = store.cloudSync.lastSummary,
+               !summary.wasCancelled,
+               (summary.abortedMessage != nil || summary.errors > 0) {
                 return summary.compactDescription
             }
-            return store.isEnabled(tool) ? rawHealth.label : "Off"
+            let currentDryRun = store.config.cloudSync.dryRun
+            let mode = currentDryRun ? "Test mode" : "Live"
+            if !store.isEnabled(tool) {
+                switch rawHealth {
+                case .warning(let msg), .error(let msg): return msg
+                default:
+                    if let summary = store.cloudSync.lastSummary {
+                        return ToolSummaryFormatter.cloudSyncSummary(summary, currentDryRun: currentDryRun, prefixWhenOff: true)
+                    }
+                    return "Off · \(mode)"
+                }
+            }
+            if case .warning(let msg) = rawHealth { return msg }
+            if case .error(let msg) = rawHealth { return msg }
+            if let summary = store.cloudSync.lastSummary {
+                return ToolSummaryFormatter.cloudSyncSummary(summary, currentDryRun: currentDryRun, prefixWhenOff: false)
+            }
+            return currentDryRun ? (rawHealth == .idle ? "Test mode" : rawHealth.label) : "Live · \(rawHealth.label)"
         case .power:
-            return store.isEnabled(tool) ? rawHealth.label : "Off"
+            guard store.isEnabled(tool) else {
+                switch rawHealth {
+                case .warning(let msg), .error(let msg): return msg
+                default: return "Off"
+                }
+            }
+            if let until = store.power.activeUntil, until > Date() {
+                return "\(rawHealth.label) · until \(until.formatted(date: .omitted, time: .shortened))"
+            }
+            return rawHealth.label
         case .upgrade:
-            if rawHealth.isBusy { return rawHealth.label }
-            let count = store.upgrade.items.filter { if case .eligible = $0.status { return true }; return false }.count
-            if count > 0 { return "\(count) ready to update" }
-            return store.isEnabled(tool) ? rawHealth.label : "Off"
+            return ToolSummaryFormatter.upgradeSummary(store: store, compact: true, fallback: "Off")
         case .cleaner:
-            if rawHealth.isBusy { return rawHealth.label }
-            if store.cleaner.lastRunWasCancelled {
-                return store.cleaner.lastActionWasClean ? "Cleanup cancelled; some files may have been removed." : "Scan cancelled."
+            let base = ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: "Off", fallbackWhenEmpty: "No old files found")
+            if !store.config.cleaner.moveToTrash && !rawHealth.isBusy {
+                return ToolSummaryFormatter.appendingPermanentDeleteNote(base)
             }
-            if store.cleaner.lastActionWasClean {
-                return store.cleaner.lastCleanedBytes > 0
-                    ? "Cleaned \(ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file))"
-                    : "Scan again to check for old files."
-            }
-            let selected = Set(store.cleaner.availableTargets.filter { store.config.cleaner.isTargetEnabled($0) })
-            guard store.cleaner.lastScannedMinDays == store.config.cleaner.minUnusedDays,
-                  store.cleaner.lastScannedTargets == selected else { return "Scan to check for old files." }
-            let bytes = store.cleaner.reports
-                .filter { store.config.cleaner.isTargetEnabled($0.id) }
-                .reduce(Int64(0)) { $0 + $1.eligibleBytes }
-            if bytes > 0 {
-                return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) + " ready"
-            }
-            return store.isEnabled(tool) ? rawHealth.label : "Off"
+            return base
         }
+    }
+
+    private var hasEnabledUpgradeSource: Bool {
+        let enabled = store.config.upgrade.enabledSourceIDs
+        return store.upgrade.installedSources.contains { enabled.contains($0.rawValue) }
+    }
+
+    private var hasEnabledCleanerTarget: Bool {
+        store.cleaner.availableTargets.contains { store.config.cleaner.isTargetEnabled($0) }
+    }
+
+    private var currentPowerPresetLabel: String {
+        guard store.isEnabled(.power) else { return "Off" }
+        let minutes = store.config.power.durationMinutes
+        if let match = PowerDurationPresets.all.first(where: { $0.minutes == minutes }) {
+            return match.label
+        }
+        return "\(minutes) min"
     }
 
     @ViewBuilder
@@ -219,49 +302,99 @@ private struct MenuBarToolRow: View {
         let busy = store.isBusy(for: tool)
         switch tool {
         case .cloudSync:
+            let disabledReason: String? = busy
+                ? "Sync is already running"
+                : (!store.cloudSync.auth.isSignedIn
+                    ? "Sign in to Google Drive first"
+                    : (!store.cloudSync.iCloudFolderValid ? "Choose an iCloud Drive folder first" : nil))
             Button {
-                Task { await store.cloudSync.syncNow(overrideConfig: store.config.cloudSync) }
+                if !store.config.cloudSync.dryRun {
+                    onOpen()
+                } else {
+                    store.applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
+                    Task { await store.cloudSync.syncNow(overrideConfig: store.config.cloudSync) }
+                }
             } label: {
                 if busy {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Image(systemName: "arrow.clockwise").font(.caption)
+                    Text(store.config.cloudSync.dryRun ? "Test" : "Open…")
+                        .font(.caption2.weight(.medium))
                 }
             }
-            .buttonStyle(.borderless)
-            .disabled(busy || !store.cloudSync.auth.isSignedIn || store.config.cloudSync.iCloudDrivePath.isEmpty)
-            .help("Sync Now")
-            .accessibilityLabel("Sync Cloud folders now")
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(disabledReason != nil)
+            .help(disabledReason ?? (store.config.cloudSync.dryRun ? "Test Sync Now" : "Open Cloud Sync to confirm and start a live sync"))
+            .accessibilityLabel(busy ? "Syncing cloud folders" : (store.config.cloudSync.dryRun ? "Test cloud sync now" : "Open Cloud Sync"))
+            .accessibilityHint(disabledReason ?? (store.config.cloudSync.dryRun ? "" : "Opens Cloud Sync to review folders before syncing live"))
         case .upgrade:
+            let disabledReason: String? = busy
+                ? "Update check is already running"
+                : (!hasEnabledUpgradeSource ? "Select at least one update source first" : nil)
             Button {
                 Task { await store.upgrade.checkForUpdates(config: store.config.upgrade) }
             } label: {
                 if busy {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Image(systemName: "arrow.down.circle").font(.caption)
+                    Text("Check")
+                        .font(.caption2.weight(.medium))
                 }
             }
-            .buttonStyle(.borderless)
-            .disabled(busy)
-            .help("Check for Updates")
-            .accessibilityLabel("Check for updates")
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(disabledReason != nil)
+            .help(disabledReason ?? "Check for Updates")
+            .accessibilityLabel(busy ? "Checking for updates" : "Check for updates")
+            .accessibilityHint(disabledReason ?? "")
         case .cleaner:
+            let disabledReason: String? = busy
+                ? "Cleaner is already running"
+                : (!hasEnabledCleanerTarget ? "Select at least one supported cache target first" : nil)
             Button {
                 Task { await store.cleaner.scan(config: store.config.cleaner) }
             } label: {
                 if busy {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Image(systemName: "magnifyingglass").font(.caption)
+                    Text("Scan")
+                        .font(.caption2.weight(.medium))
                 }
             }
-            .buttonStyle(.borderless)
-            .disabled(busy)
-            .help("Scan Unused Caches")
-            .accessibilityLabel("Scan unused caches")
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(disabledReason != nil)
+            .help(disabledReason ?? "Scan Unused Caches")
+            .accessibilityLabel(busy ? "Scanning unused caches" : "Scan unused caches")
+            .accessibilityHint(disabledReason ?? "")
         case .power:
-            EmptyView()
+            Menu {
+                ForEach(PowerDurationPresets.all, id: \.minutes) { preset in
+                    Button {
+                        store.config.power.durationMinutes = preset.minutes
+                        var prefs = store.preferences(for: .power)
+                        prefs.enabled = true
+                        store.config.setPreferences(prefs, for: .power)
+                        store.saveAndApply(.power)
+                    } label: {
+                        if store.isEnabled(.power) && store.config.power.durationMinutes == preset.minutes {
+                            Label(preset.label, systemImage: "checkmark")
+                        } else {
+                            Text(preset.label)
+                        }
+                    }
+                }
+            } label: {
+                Text("Timer")
+                    .font(.caption2.weight(.medium))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.visible)
+            .fixedSize()
+            .help("Start Keep Awake for a set duration")
+            .accessibilityLabel("Keep Awake duration presets")
+            .accessibilityValue(currentPowerPresetLabel)
         }
     }
 }

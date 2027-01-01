@@ -34,5 +34,65 @@ final class CleanerPolicyTests: XCTestCase {
     func testBoundaryRetentionRespectsMinimumOneDay() {
         let twelveHoursAgo = now.addingTimeInterval(-12 * 3600)
         XCTAssertFalse(CleanerPolicy.isEligibleForCleanup(lastUsed: twelveHoursAgo, minUnusedDays: 0, now: now))
+        XCTAssertFalse(CleanerPolicy.isEligibleForCleanup(lastUsed: twelveHoursAgo, minUnusedDays: -5, now: now))
+    }
+
+    func testExactCutoffAndFutureDateArePreserved() {
+        let exactCutoff = now.addingTimeInterval(-14 * 86_400)
+        XCTAssertFalse(CleanerPolicy.isEligibleForCleanup(lastUsed: exactCutoff, minUnusedDays: 14, now: now))
+        let future = now.addingTimeInterval(3600)
+        XCTAssertFalse(CleanerPolicy.isEligibleForCleanup(lastUsed: future, minUnusedDays: 1, now: now))
+    }
+
+    func testCargoCrateArchiveFilter() {
+        XCTAssertTrue(CleanerPolicy.isCargoCrateArchive(name: "serde-1.0.200.crate"))
+        XCTAssertTrue(CleanerPolicy.isCargoCrateArchive(name: "TOKIO.CRATE"))
+        XCTAssertFalse(CleanerPolicy.isCargoCrateArchive(name: "index.db"))
+        XCTAssertFalse(CleanerPolicy.isCargoCrateArchive(name: ".cache"))
+    }
+
+    func testIsAllowedFileRejectsTraversalControlCharsAndInvalidCargoNames() {
+        XCTAssertTrue(CleanerPolicy.isAllowedFile(targetID: "cargo", name: "crate-1.0.CRATE", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "cargo", name: ".crate", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: ".", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "..", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "a/b", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "bad\nname", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "bad\u{7F}name", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "bad\u{85}name", isSymbolicLink: false))
+        XCTAssertTrue(CleanerPolicy.isCargoCrateArchive(name: "a.crate"))
+        XCTAssertFalse(CleanerPolicy.isCargoCrateArchive(name: ""))
+        XCTAssertFalse(CleanerPolicy.isCargoCrateArchive(name: ".crate"))
+    }
+
+    func testValidatedEnvDirectory() {
+        let home = URL(fileURLWithPath: "/Users/example", isDirectory: true)
+        let fallback = home.appendingPathComponent(".cargo", isDirectory: true)
+
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: nil, fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "relative/path", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/../other", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/cargo\n", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/users/example", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/System/Library/Caches", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/Desktop/cargo", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/Documents", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/Downloads/x", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/.ssh/cargo", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Library", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Volumes", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/Library", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/etc/cargo", fallback: fallback, homeDirectory: home), fallback)
+
+        let custom = CleanerPolicy.validatedEnvDirectory(rawValue: "  /Volumes/External/cargo  ", fallback: fallback, homeDirectory: home)
+        XCTAssertEqual(custom.path, "/Volumes/External/cargo")
+        let tabbed = CleanerPolicy.validatedEnvDirectory(rawValue: "\t/Volumes/External/cargo\t", fallback: fallback, homeDirectory: home)
+        XCTAssertEqual(tabbed, fallback)
+        let libSub = CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/Library/Caches/cargo", fallback: fallback, homeDirectory: home)
+        XCTAssertEqual(libSub.path, "/Users/example/Library/Caches/cargo")
+        // Non-ASCII whitespace (NBSP) must not be trimmed away.
+        let nbsp = CleanerPolicy.validatedEnvDirectory(rawValue: "\u{00A0}/Volumes/External/cargo", fallback: fallback, homeDirectory: home)
+        XCTAssertEqual(nbsp, fallback)
     }
 }
