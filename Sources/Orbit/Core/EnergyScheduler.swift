@@ -1,15 +1,25 @@
 import Foundation
 import IOKit.ps
+import os
 
 /// Energy-efficient background scheduler built on NSBackgroundActivityScheduler.
 /// Lets macOS coalesce wakeups and honor App Nap for minimal CPU & battery impact.
 @MainActor
 final class EnergyScheduler {
     private var schedulers: [String: NSBackgroundActivityScheduler] = [:]
+    private let activeTasks = OSAllocatedUnfairLock<[String: (id: UUID, task: Task<Void, Never>)]>(initialState: [:])
 
     deinit {
         for (_, scheduler) in schedulers {
             scheduler.invalidate()
+        }
+        let running = activeTasks.withLock { map -> [Task<Void, Never>] in
+            let tasks = map.values.map(\.task)
+            map.removeAll()
+            return tasks
+        }
+        for task in running {
+            task.cancel()
         }
     }
 
@@ -28,6 +38,7 @@ final class EnergyScheduler {
         scheduler.interval = clampedInterval
         scheduler.tolerance = max(15, clampedInterval * toleranceRatio)
         scheduler.qualityOfService = qos
+        let taskStore = activeTasks
         scheduler.schedule { [weak scheduler] completion in
             guard let scheduler else {
                 completion(.finished)
@@ -45,10 +56,24 @@ final class EnergyScheduler {
             case .userInteractive: taskPriority = .high
             default: taskPriority = .utility
             }
-            Task(priority: taskPriority) {
+            let runID = UUID()
+            let task = Task(priority: taskPriority) {
+                defer {
+                    taskStore.withLock { map in
+                        if map[identifier]?.id == runID {
+                            map.removeValue(forKey: identifier)
+                        }
+                    }
+                }
                 await action()
                 completion(.finished)
             }
+            let replaced = taskStore.withLock { map -> Task<Void, Never>? in
+                let previous = map[identifier]?.task
+                map[identifier] = (runID, task)
+                return previous
+            }
+            replaced?.cancel()
         }
         schedulers[identifier] = scheduler
     }
@@ -56,6 +81,10 @@ final class EnergyScheduler {
     func cancel(identifier: String) {
         schedulers[identifier]?.invalidate()
         schedulers.removeValue(forKey: identifier)
+        let task = activeTasks.withLock { map -> Task<Void, Never>? in
+            map.removeValue(forKey: identifier)?.task
+        }
+        task?.cancel()
     }
 
     /// Returns true on desktop Macs (Mac mini, Studio, iMac) or when a MacBook is plugged into AC power.
@@ -89,8 +118,10 @@ final class PowerSourceMonitor {
             let retainedBox = Unmanaged<WeakBox>.fromOpaque(context).retain()
             let isAC = EnergyScheduler.isOnACPower()
             DispatchQueue.main.async {
-                let box = retainedBox.takeRetainedValue()
-                box.monitor?.onChange(isAC)
+                MainActor.assumeIsolated {
+                    let box = retainedBox.takeRetainedValue()
+                    box.monitor?.onChange(isAC)
+                }
             }
         }
         if let created = IOPSNotificationCreateRunLoopSource(callback, retained.toOpaque())?.takeRetainedValue() {
@@ -103,13 +134,29 @@ final class PowerSourceMonitor {
     }
 
     deinit {
-        if let source {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            CFRunLoopSourceInvalidate(source)
-        }
-        if let box {
-            DispatchQueue.main.async {
-                box.release()
+        let currentSource = source
+        let currentBox = box
+        if currentSource != nil || currentBox != nil {
+            if Thread.isMainThread {
+                if let currentSource {
+                    CFRunLoopRemoveSource(CFRunLoopGetMain(), currentSource, .commonModes)
+                    CFRunLoopSourceInvalidate(currentSource)
+                }
+                if let currentBox {
+                    DispatchQueue.main.async {
+                        currentBox.release()
+                    }
+                }
+            } else {
+                nonisolated(unsafe) let src = currentSource
+                nonisolated(unsafe) let retainedBox = currentBox
+                DispatchQueue.main.async {
+                    if let src {
+                        CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+                        CFRunLoopSourceInvalidate(src)
+                    }
+                    retainedBox?.release()
+                }
             }
         }
     }

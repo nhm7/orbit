@@ -7,6 +7,19 @@ final class OrbitStore: ObservableObject {
     @Published var config: OrbitConfig
     @Published var selectedSidebarItem: SidebarItem = .overview
     @Published var isOnACPower: Bool = EnergyScheduler.isOnACPower()
+    @Published private(set) var configReadOnlyMessage: String?
+
+    // Lifted transient UI drafts & disclosures so tab switches never drop edits or progress.
+    @Published var cloudSyncClientIDDraft: String = ""
+    @Published var cloudSyncClientSecretDraft: String = ""
+    @Published var cloudSyncAuthError: String?
+    @Published var cloudSyncExclusionsDraft: String = ""
+    @Published var cloudSyncExclusionsDirty: Bool = false
+    @Published var cloudSyncDetectFeedback: String?
+    @Published var cloudSyncShowMoreOptions: Bool = false
+    @Published var cloudSyncDraftsLoaded: Bool = false
+    @Published var powerShowPermanentSettings: Bool = false
+    @Published var powerShowTerminalCommand: Bool = false
 
     let cloudSync = CloudSyncService()
     let power = PowerManager()
@@ -15,10 +28,13 @@ final class OrbitStore: ObservableObject {
 
     private var cancellables: Set<AnyCancellable> = []
     private var powerSourceMonitor: PowerSourceMonitor?
+    private var startupTask: Task<Void, Never>?
+    private var pendingOpenMainWindow = false
     nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
 
     init() {
         self.config = ConfigStore.load()
+        self.configReadOnlyMessage = ConfigStore.readOnlyMessage
 
         // Forward nested ObservableObject updates so every SwiftUI view and MenuBarExtra stays live.
         let forward: () -> Void = { [weak self] in
@@ -70,9 +86,7 @@ final class OrbitStore: ObservableObject {
         NotificationService.shared.onOpenSoftwareUpdate = { [weak self] in
             guard let self else { return }
             self.selectedSidebarItem = .tool(.upgrade)
-            if let openMain = self.onOpenMainWindow {
-                openMain()
-            }
+            self.requestOpenMainWindow()
             self.upgrade.openMacOSSoftwareUpdateSettings()
         }
 
@@ -86,7 +100,7 @@ final class OrbitStore: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.refreshPowerSource()
             }
         }
@@ -97,13 +111,76 @@ final class OrbitStore: ObservableObject {
 
         applyAllServices(preservePowerDeadline: true)
 
-        Task {
-            await upgrade.detectInstalledSources()
-            await cleaner.detectAvailableTargets()
+        startupTask = Task { [weak self] in
+            guard let self else { return }
+            await self.upgrade.detectInstalledSources()
+            guard !Task.isCancelled else { return }
+            await self.cleaner.detectAvailableTargets()
         }
     }
 
-    var onOpenMainWindow: (() -> Void)?
+    var onOpenMainWindow: (() -> Void)? {
+        didSet {
+            if pendingOpenMainWindow, let open = onOpenMainWindow {
+                pendingOpenMainWindow = false
+                open()
+            }
+        }
+    }
+
+    func requestOpenMainWindow(tab: SidebarItem? = nil) {
+        if let tab {
+            selectedSidebarItem = tab
+        }
+        if let onOpenMainWindow {
+            onOpenMainWindow()
+        } else {
+            pendingOpenMainWindow = true
+        }
+    }
+
+    func refreshActiveTool() {
+        switch selectedSidebarItem {
+        case .tool(.cloudSync):
+            guard !isBusy(for: .cloudSync),
+                  cloudSync.auth.isSignedIn,
+                  CloudSyncService.isValidDirectory(atPath: config.cloudSync.iCloudDrivePath) else { return }
+            applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
+            Task { await cloudSync.syncNow(overrideConfig: config.cloudSync) }
+        case .tool(.power):
+            Task { await power.refreshSystemPowerSnapshot() }
+        case .tool(.upgrade):
+            guard !isBusy(for: .upgrade) else { return }
+            let enabled = config.upgrade.enabledSourceIDs
+            guard upgrade.installedSources.contains(where: { enabled.contains($0.rawValue) }) else { return }
+            Task { await upgrade.checkForUpdates(config: config.upgrade) }
+        case .tool(.cleaner):
+            guard !isBusy(for: .cleaner),
+                  cleaner.availableTargets.contains(where: { config.cleaner.isTargetEnabled($0) }) else { return }
+            Task { await cleaner.scan(config: config.cleaner) }
+        case .overview:
+            refreshPowerSource()
+        case .activity:
+            OrbitLogger.shared.refreshLogFileExists()
+        case .settings:
+            NotificationService.shared.refreshAuthorizationStatus()
+        }
+    }
+
+    func applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: Bool = false) {
+        guard cloudSyncExclusionsDirty else { return }
+        let parsed = cloudSyncExclusionsDraft
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        config.cloudSync.excludePatterns = parsed
+        cloudSyncExclusionsDirty = false
+        cloudSyncExclusionsDraft = parsed
+            .filter { !$0.contains("\r") && !$0.contains("\n") }
+            .joined(separator: ", ")
+        ConfigStore.save(config)
+        cloudSync.apply(enabled: isEnabled(.cloudSync), config: config.cloudSync, skipInitialSync: skipInitialSync)
+    }
 
     deinit {
         if let wakeObserver {
@@ -164,6 +241,9 @@ final class OrbitStore: ObservableObject {
     }
 
     func setEnabled(_ enabled: Bool, for id: ToolID) {
+        if id == .cloudSync && enabled && cloudSyncExclusionsDirty {
+            applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
+        }
         var prefs = preferences(for: id)
         prefs.enabled = enabled
         config.setPreferences(prefs, for: id)
@@ -225,10 +305,6 @@ final class OrbitStore: ObservableObject {
         }
     }
 
-    var hasAnyBusyTool: Bool {
-        ToolID.allCases.contains { isBusy(for: $0) }
-    }
-
     var pinnedMenuBarTools: [ToolID] {
         ToolID.allCases.filter { isShownInMenuBar($0) }
     }
@@ -249,6 +325,8 @@ final class OrbitStore: ObservableObject {
     }
 
     func shutdown() {
+        startupTask?.cancel()
+        startupTask = nil
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil

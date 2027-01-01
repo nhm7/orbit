@@ -112,9 +112,15 @@ public enum DriveHelpers {
         for segment in segments.dropLast() {
             parentURL = parentURL.appendingPathComponent(segment).standardizedFileURL
             guard parentURL.path.hasPrefix(rootPrefix) else { return nil }
-            if let attrs = try? fm.attributesOfItem(atPath: parentURL.path),
-               attrs[.type] as? FileAttributeType == .typeSymbolicLink {
-                return nil
+            do {
+                let attrs = try fm.attributesOfItem(atPath: parentURL.path)
+                if attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                    return nil
+                }
+            } catch {
+                if !isNotFoundError(error) {
+                    return nil
+                }
             }
         }
 

@@ -197,4 +197,30 @@ final class DriveHelpersTests: XCTestCase {
             XCTAssertTrue(DriveHelpers.isEntireICloudDrive(path: symlink.path))
         }
     }
+
+    func testPre1970RangeOverflowAndBoundaryNames() {
+        let pre1970 = Date(timeIntervalSince1970: -0.25)
+        let pre1970Formatted = DriveHelpers.formatRFC3339(pre1970)
+        XCTAssertEqual(pre1970Formatted, "1969-12-31T23:59:59.750Z")
+        let reparsed = DriveHelpers.parseRFC3339(pre1970Formatted)
+        XCTAssertNotNil(reparsed)
+        if let reparsed {
+            XCTAssertEqual(reparsed.timeIntervalSince1970, -0.25, accuracy: 0.001)
+        }
+
+        XCTAssertEqual(DriveHelpers.formatRFC3339(Date(timeIntervalSince1970: 0.9999)), "1970-01-01T00:00:01.000Z")
+        XCTAssertTrue(DriveHelpers.isSafeDriveEntryName(String(repeating: "a", count: 255)))
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName(String(repeating: "a", count: 256)))
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName("bad\u{0001}name"))
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName("bad\u{007F}name"))
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName("bad\u{0080}name"))
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName("bad\u{009F}name"))
+
+        XCTAssertNil(DriveHelpers.resolveSafeChildURL(root: URL(fileURLWithPath: "/tmp/orbit-root"), relativePath: "docs//file.txt"))
+        XCTAssertNil(DriveHelpers.resolveSafeChildURL(root: URL(fileURLWithPath: "/tmp/orbit-root"), relativePath: "docs/bad\nname.txt"))
+
+        XCTAssertNil(DriveHelpers.parseUploadedRangeEnd("bytes=0-99999999999999999999999999"))
+        XCTAssertNil(DriveHelpers.parseUploadedRangeEnd("bytes=0--1"))
+        XCTAssertNil(DriveHelpers.parseUploadedRangeEnd("bytes=0-10, 12-15"))
+    }
 }

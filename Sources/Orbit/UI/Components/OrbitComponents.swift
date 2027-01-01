@@ -35,6 +35,16 @@ struct StatusPill: View {
                     .controlSize(.mini)
                     .scaleEffect(0.75)
                     .accessibilityHidden(true)
+            } else if case .warning = health {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(health.color)
+                    .accessibilityHidden(true)
+            } else if case .error = health {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(health.color)
+                    .accessibilityHidden(true)
             } else {
                 Circle()
                     .fill(health.color)
@@ -175,6 +185,50 @@ extension ToolID {
 
 @MainActor
 enum ToolSummaryFormatter {
+    static func upgradeSummary(store: OrbitStore, compact: Bool, fallback: String) -> String {
+        let rawHealth = store.serviceHealth(for: .upgrade)
+        if compact && rawHealth.isBusy { return rawHealth.label }
+        let scoped = store.upgrade.enabledItems
+        let failedCount = scoped.filter { if case .failed = $0.status { return true }; return false }.count
+        let ready = store.upgrade.installableEligibleItems.count
+        let waiting = scoped.filter { if case .coolingDown = $0.status { return true }; return false }.count
+        let hasMacOSUpdate = store.config.upgrade.checkMacOSUpdates && store.upgrade.pendingMacOSUpdateLabel != nil
+
+        var parts: [String] = []
+        if failedCount > 0 {
+            if compact {
+                parts.append(failedCount == 1 ? "1 failed" : "\(failedCount) failed")
+            } else {
+                parts.append(failedCount == 1 ? "1 update failed" : "\(failedCount) updates failed")
+            }
+        }
+        if ready > 0 {
+            parts.append(compact ? "\(ready) ready" : "\(ready) update\(ready == 1 ? "" : "s") ready")
+        }
+        if hasMacOSUpdate {
+            let downloaded = store.upgrade.isMacOSUpdateDownloaded ? (compact ? " (downloaded)" : " · downloaded") : ""
+            if compact {
+                parts.append("macOS update\(downloaded)")
+            } else if let macLabel = store.upgrade.pendingMacOSUpdateLabel {
+                parts.append(parts.isEmpty ? "macOS update: \(macLabel)\(downloaded)" : "macOS update available\(downloaded)")
+            }
+        }
+        if !parts.isEmpty {
+            if compact && failedCount == 0 && !hasMacOSUpdate && waiting > 0 {
+                parts.append("\(waiting) waiting")
+            }
+            return parts.joined(separator: " · ")
+        }
+        if compact {
+            if case .error(let msg) = rawHealth { return msg }
+            if case .warning(let msg) = rawHealth { return msg }
+        }
+        if waiting > 0 {
+            return compact ? "\(waiting) waiting" : "\(waiting) update\(waiting == 1 ? "" : "s") still in wait period."
+        }
+        return compact ? (store.isEnabled(.upgrade) ? rawHealth.label : fallback) : fallback
+    }
+
     static func cleanerSummary(
         store: OrbitStore,
         fallbackWhenOff: String,

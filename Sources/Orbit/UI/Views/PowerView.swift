@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Accessibility
 
 struct PowerView: View {
     @EnvironmentObject private var store: OrbitStore
@@ -7,8 +8,6 @@ struct PowerView: View {
     @State private var copyResetTask: Task<Void, Never>?
     @State private var showAlwaysOnConfirm = false
     @State private var showRestoreConfirm = false
-    @State private var showPermanentSettings = false
-    @State private var showTerminalCommand = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
@@ -27,7 +26,7 @@ struct PowerView: View {
                             Text(store.power.activeSummary)
                                 .font(.subheadline.weight(.medium))
                             if let until = store.power.activeUntil {
-                                TimelineView(.periodic(from: .now, by: 1)) { context in
+                                TimelineView(.explicit([until, until.addingTimeInterval(1)])) { context in
                                     if until > context.date {
                                         Text("Turns off in \(until, style: .relative) (\(until.formatted(date: .abbreviated, time: .shortened))).")
                                             .font(.caption)
@@ -125,7 +124,7 @@ struct PowerView: View {
             }
 
             OrbitCard {
-                DisclosureGroup("Keep Mac awake when Orbit is not running", isExpanded: $showPermanentSettings) {
+                DisclosureGroup("Keep Mac awake when Orbit is not running", isExpanded: $store.powerShowPermanentSettings) {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(alignment: .top) {
                             Text("Changes your Mac's built-in power settings for when it's plugged in. Useful for a Mac mini that should run 24×7.")
@@ -143,6 +142,8 @@ struct PowerView: View {
                             }
                             .controlSize(.small)
                             .disabled(store.power.isRefreshingSnapshot)
+                            .accessibilityLabel(store.power.isRefreshingSnapshot ? "Refreshing power settings" : "Refresh power settings")
+                            .help("Read current plugged-in power settings from macOS")
                         }
 
                         if store.power.snapshotReadFailed {
@@ -214,7 +215,7 @@ struct PowerView: View {
                             }
                         }
 
-                        DisclosureGroup("Show Terminal command", isExpanded: $showTerminalCommand) {
+                        DisclosureGroup("Show Terminal command", isExpanded: $store.powerShowTerminalCommand) {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("Running this command manually will not save a backup for Orbit's Restore button.")
                                     .font(.caption2)
@@ -231,6 +232,7 @@ struct PowerView: View {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(PowerManager.recommendedAlwaysOnCommand, forType: .string)
                                     copiedCommand = true
+                                    AccessibilityNotification.Announcement("Copied Terminal command").post()
                                     copyResetTask?.cancel()
                                     copyResetTask = Task { @MainActor in
                                         try? await Task.sleep(for: .seconds(2))
@@ -249,7 +251,7 @@ struct PowerView: View {
                     .padding(.top, 12)
                 }
                 .font(.subheadline.weight(.medium))
-                .onChange(of: showPermanentSettings) { _, expanded in
+                .onChange(of: store.powerShowPermanentSettings) { _, expanded in
                     if expanded {
                         Task { await store.power.refreshSystemPowerSnapshot() }
                     } else {

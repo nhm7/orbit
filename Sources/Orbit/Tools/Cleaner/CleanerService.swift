@@ -3,75 +3,56 @@ import Darwin
 import os
 import OrbitCore
 
-enum CacheTargetID: String, CaseIterable, Codable, Identifiable, Sendable {
-    case uv
-    case npm
-    case homebrew
+enum CacheTargetID: String, CaseIterable, Identifiable, Sendable {
     case claudeCode
-    case pip
-    case pnpm
     case cargo
-    case xcodeDerivedData
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .uv: return "uv Cache"
-        case .npm: return "npm Cache"
-        case .homebrew: return "Homebrew Downloads"
         case .claudeCode: return "Claude Code Temp Files"
-        case .pip: return "pip Cache"
-        case .pnpm: return "pnpm Cache"
         case .cargo: return "Cargo Cache"
-        case .xcodeDerivedData: return "Xcode Build Files"
         }
     }
 
     var description: String {
         switch self {
-        case .uv: return "Prunes unused Python cache entries safely using uv"
-        case .npm: return "Verifies and clears stale Node.js cache entries using npm"
-        case .homebrew: return "Removes old Homebrew downloads using brew cleanup"
         case .claudeCode: return "Removes old debug logs & shell snapshots (never sign-ins or settings)"
-        case .pip: return "Clears downloaded Python package cache via pip"
-        case .pnpm: return "Prunes unreferenced pnpm store packages safely"
         case .cargo: return "Removes old Rust crate downloads (whole archive files only)"
-        case .xcodeDerivedData: return "Removes whole inactive Xcode build folders"
         }
     }
 
     var executableNames: [String] {
         switch self {
-        case .uv: return ["uv"]
-        case .npm: return ["npm"]
-        case .homebrew: return ["brew"]
         case .claudeCode: return ["claude"]
-        case .pip: return ["pip", "pip3"]
-        case .pnpm: return ["pnpm"]
         case .cargo: return ["cargo"]
-        case .xcodeDerivedData: return ["xcodebuild"]
         }
     }
 
     var processNamesToRespect: [String] {
         switch self {
-        case .uv: return ["uv", "uvx"]
-        case .npm: return ["npm"]
-        case .homebrew: return ["brew"]
         case .claudeCode: return ["claude"]
-        case .pip: return ["pip", "pip3"]
-        case .pnpm: return ["pnpm"]
         case .cargo: return ["cargo", "rustc"]
-        case .xcodeDerivedData: return ["Xcode", "xcodebuild"]
+        }
+    }
+
+    /// Extended-regex argv patterns for script/versioned installs whose kernel `p_comm` is not the CLI name.
+    var scriptProcessPatternsToRespect: [String] {
+        switch self {
+        case .claudeCode:
+            return ["@anthropic-ai/claude-code|\\.local/share/claude/versions/"]
+        case .cargo:
+            return []
         }
     }
 
     private static func envDirectory(named name: String, fallback: URL) -> URL {
         if let raw = ProcessInfo.processInfo.environment[name]?.trimmingCharacters(in: .whitespacesAndNewlines),
            raw.hasPrefix("/"),
-           raw != "/",
-           !raw.split(separator: "/").contains("..") {
+           !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
+           !raw.split(separator: "/").contains(".."),
+           URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL.path != "/" {
             return URL(fileURLWithPath: raw, isDirectory: true)
         }
         return fallback
@@ -80,28 +61,22 @@ enum CacheTargetID: String, CaseIterable, Codable, Identifiable, Sendable {
     var paths: [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         switch self {
-        case .uv: return [home.appendingPathComponent(".cache/uv")]
-        case .npm: return [home.appendingPathComponent(".npm/_cacache")]
-        case .homebrew: return [home.appendingPathComponent("Library/Caches/Homebrew")]
         case .claudeCode:
             let claudeDir = Self.envDirectory(named: "CLAUDE_CONFIG_DIR", fallback: home.appendingPathComponent(".claude"))
             return [
                 claudeDir.appendingPathComponent("debug"),
                 claudeDir.appendingPathComponent("shell-snapshots")
             ]
-        case .pip: return [home.appendingPathComponent("Library/Caches/pip")]
-        case .pnpm: return [home.appendingPathComponent("Library/Caches/pnpm")]
         case .cargo:
             let cargoHome = Self.envDirectory(named: "CARGO_HOME", fallback: home.appendingPathComponent(".cargo"))
             return [cargoHome.appendingPathComponent("registry/cache")]
-        case .xcodeDerivedData: return [home.appendingPathComponent("Library/Developer/Xcode/DerivedData")]
         }
     }
 
     var defaultEnabled: Bool {
         switch self {
         case .claudeCode: return true
-        case .uv, .npm, .homebrew, .pip, .pnpm, .cargo, .xcodeDerivedData: return false
+        case .cargo: return false
         }
     }
 
@@ -374,6 +349,22 @@ final class CleanerService: ObservableObject {
                     break
                 }
             }
+            if !busy && !cancelledDuringCheck {
+                for pattern in target.scriptProcessPatternsToRespect {
+                    let check = await ProcessRunner.checkProcessMatching(pattern: pattern)
+                    if Task.isCancelled {
+                        cancelledDuringCheck = true
+                        break
+                    }
+                    if check != .notRunning {
+                        busy = true
+                        if check == .unknown {
+                            OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not verify whether a script-based \(target.title) process is running; skipping for safety")
+                        }
+                        break
+                    }
+                }
+            }
             if cancelledDuringCheck { break }
             if busy {
                 reports.append(CacheTargetReport(id: target, eligibleBytes: 0, eligibleFiles: 0, skippedBecauseBusy: true, cleanedBytes: 0, errorCount: 0))
@@ -597,6 +588,18 @@ final class CleanerService: ObservableObject {
             eligibleFiles += 1
 
             guard !dryRun else { continue }
+            var freshSt = stat()
+            guard fstatat(curFD, name, &freshSt, AT_SYMLINK_NOFOLLOW) == 0,
+                  (freshSt.st_mode & S_IFMT) == S_IFREG,
+                  freshSt.st_dev == st.st_dev,
+                  freshSt.st_ino == st.st_ino,
+                  freshSt.st_size == st.st_size,
+                  freshSt.st_mtimespec.tv_sec == st.st_mtimespec.tv_sec,
+                  freshSt.st_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec else {
+                errorCount += 1
+                OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(name) because it changed between scan and removal")
+                continue
+            }
             if moveToTrash {
                 // macOS Trash API is URL-only: verify root, every ancestor directory, and leaf fstatat right before moving to Trash.
                 guard let fileURL = dirURL?.appendingPathComponent(name, isDirectory: false),
@@ -605,18 +608,6 @@ final class CleanerService: ObservableObject {
                     stopRoot = true
                     OrbitLogger.shared.log(.warning, category: "Cleaner", "Stopped cleaning \(target.title) because a cache folder changed during cleanup")
                     break
-                }
-                var freshSt = stat()
-                guard fstatat(curFD, name, &freshSt, AT_SYMLINK_NOFOLLOW) == 0,
-                      (freshSt.st_mode & S_IFMT) == S_IFREG,
-                      freshSt.st_dev == st.st_dev,
-                      freshSt.st_ino == st.st_ino,
-                      freshSt.st_size == st.st_size,
-                      freshSt.st_mtimespec.tv_sec == st.st_mtimespec.tv_sec,
-                      freshSt.st_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec else {
-                    errorCount += 1
-                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(name) because it changed between scan and removal")
-                    continue
                 }
                 do {
                     try fm.trashItem(at: fileURL, resultingItemURL: nil)

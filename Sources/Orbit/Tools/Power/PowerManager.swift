@@ -91,8 +91,8 @@ final class PowerManager: ObservableObject {
     @Published private(set) var activeSummary: String = "Keep Awake is off."
     @Published private(set) var activeUntil: Date?
     @Published private(set) var pmsetSnapshot = ParsedPmset()
-    @Published private(set) var hasSavedACSnapshot = false
     @Published private(set) var savedACSnapshot: PmsetACSnapshot?
+    var hasSavedACSnapshot: Bool { savedACSnapshot != nil }
     var canRestoreSavedACSnapshot: Bool { savedACSnapshot?.restoreArguments() != nil }
     @Published private(set) var isRefreshingSnapshot = false
     @Published private(set) var applyingSystemAction: SystemProfileAction?
@@ -113,6 +113,7 @@ final class PowerManager: ObservableObject {
     nonisolated(unsafe) private var expirationTimer: Timer?
     nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
     private var activeConfig: PowerConfig = .default
+    private var needsSnapshotRefresh = false
 
     init() {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -120,7 +121,7 @@ final class PowerManager: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.checkExpirationOnWake()
             }
         }
@@ -142,7 +143,6 @@ final class PowerManager: ObservableObject {
     func apply(enabled: Bool, config: PowerConfig, preserveExistingDeadline: Bool = false) {
         activeConfig = config
         savedACSnapshot = config.previousACSnapshot
-        hasSavedACSnapshot = config.previousACSnapshot != nil
 
         guard enabled else {
             releaseAssertions()
@@ -187,7 +187,7 @@ final class PowerManager: ObservableObject {
         if clampedMinutes > 0 {
             if preserveExistingDeadline, let existing = config.activeUntil {
                 if existing <= Date() {
-                    expireTimer()
+                    expireTimer(force: true)
                     return
                 }
                 targetDeadline = existing
@@ -203,12 +203,18 @@ final class PowerManager: ObservableObject {
         let assertionsChanged = (hasSystemAssertion != wantSystem) || (hasDisplayAssertion != wantDisplay)
 
         if !wantSystem && hasSystemAssertion {
-            IOPMAssertionRelease(systemAssertionID)
+            let status = IOPMAssertionRelease(systemAssertionID)
+            if status != kIOReturnSuccess {
+                OrbitLogger.shared.log(.warning, category: "Keep Awake", "Failed to release system sleep assertion (code \(status))")
+            }
             hasSystemAssertion = false
             systemAssertionID = 0
         }
         if !wantDisplay && hasDisplayAssertion {
-            IOPMAssertionRelease(displayAssertionID)
+            let status = IOPMAssertionRelease(displayAssertionID)
+            if status != kIOReturnSuccess {
+                OrbitLogger.shared.log(.warning, category: "Keep Awake", "Failed to release display sleep assertion (code \(status))")
+            }
             hasDisplayAssertion = false
             displayAssertionID = 0
         }
@@ -308,12 +314,18 @@ final class PowerManager: ObservableObject {
         activeUntil = nil
 
         if hasDisplayAssertion {
-            IOPMAssertionRelease(displayAssertionID)
+            let status = IOPMAssertionRelease(displayAssertionID)
+            if status != kIOReturnSuccess {
+                OrbitLogger.shared.log(.warning, category: "Keep Awake", "Failed to release display sleep assertion (code \(status))")
+            }
             hasDisplayAssertion = false
             displayAssertionID = 0
         }
         if hasSystemAssertion {
-            IOPMAssertionRelease(systemAssertionID)
+            let status = IOPMAssertionRelease(systemAssertionID)
+            if status != kIOReturnSuccess {
+                OrbitLogger.shared.log(.warning, category: "Keep Awake", "Failed to release system sleep assertion (code \(status))")
+            }
             hasSystemAssertion = false
             systemAssertionID = 0
         }
@@ -325,7 +337,7 @@ final class PowerManager: ObservableObject {
         activeUntil = deadline
         let remaining = max(1, deadline.timeIntervalSinceNow)
         let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.expireTimer()
             }
         }
@@ -339,8 +351,8 @@ final class PowerManager: ObservableObject {
         expireTimer()
     }
 
-    private func expireTimer() {
-        if let until = activeUntil, until > Date() {
+    private func expireTimer(force: Bool = false) {
+        if !force, let until = activeUntil, until > Date() {
             scheduleExpiration(at: until)
             return
         }
@@ -354,18 +366,24 @@ final class PowerManager: ObservableObject {
     }
 
     func refreshSystemPowerSnapshot() async {
-        guard !isRefreshingSnapshot else { return }
-        isRefreshingSnapshot = true
-        defer { isRefreshingSnapshot = false }
-        let result = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
-        guard result.succeeded, !result.stdout.isEmpty else {
-            snapshotReadFailed = true
-            let detail = result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr
-            OrbitLogger.shared.log(.warning, category: "Keep Awake", "Could not read pmset -g custom: \(detail)")
+        if isRefreshingSnapshot {
+            needsSnapshotRefresh = true
             return
         }
-        snapshotReadFailed = false
-        pmsetSnapshot = ParsedPmset.parse(result.stdout)
+        isRefreshingSnapshot = true
+        defer { isRefreshingSnapshot = false }
+        repeat {
+            needsSnapshotRefresh = false
+            let result = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
+            guard result.succeeded, !result.stdout.isEmpty else {
+                snapshotReadFailed = true
+                let detail = result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr
+                OrbitLogger.shared.log(.warning, category: "Keep Awake", "Could not read pmset -g custom: \(detail)")
+                continue
+            }
+            snapshotReadFailed = false
+            pmsetSnapshot = ParsedPmset.parse(result.stdout)
+        } while needsSnapshotRefresh
     }
 
     private static let alwaysOnArgs = ["pmset", "-c", "sleep", "0", "disksleep", "0", "womp", "1", "autorestart", "1", "displaysleep", "10"]
@@ -423,12 +441,10 @@ final class PowerManager: ObservableObject {
             if let pendingBackup {
                 activeConfig.previousACSnapshot = pendingBackup
                 savedACSnapshot = pendingBackup
-                hasSavedACSnapshot = true
                 onConfigPersist?(activeConfig)
             } else if restoringSnapshot || clearingCorruptSnapshot {
                 activeConfig.previousACSnapshot = nil
                 savedACSnapshot = nil
-                hasSavedACSnapshot = false
                 onConfigPersist?(activeConfig)
             }
             await refreshSystemPowerSnapshot()
@@ -444,10 +460,19 @@ final class PowerManager: ObservableObject {
             systemProfileWasCancelled = false
             systemProfileFeedback = msg
             OrbitLogger.shared.log(.info, category: "Keep Awake", msg)
-        } else if result.stderr.contains("(-128)") || result.stderr.localizedCaseInsensitiveContains("user canceled") || result.stderr.localizedCaseInsensitiveContains("user cancelled") {
+        } else if result.stderr == "Command cancelled"
+                    || result.stderr.contains("(-128)")
+                    || result.stderr.localizedCaseInsensitiveContains("user canceled")
+                    || result.stderr.localizedCaseInsensitiveContains("user cancelled") {
             systemProfileIsError = false
             systemProfileWasCancelled = true
             systemProfileFeedback = "Cancelled — no settings were changed."
+        } else if result.stderr.hasPrefix("Command timed out") {
+            let msg = "Password prompt timed out. Check the readings above — if you approved the prompt right before timeout, macOS settings may have changed without saving a backup."
+            systemProfileIsError = true
+            systemProfileWasCancelled = false
+            systemProfileFeedback = msg
+            OrbitLogger.shared.log(.warning, category: "Keep Awake", msg)
         } else {
             let detail = result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr
             let msg = "Couldn't update macOS power settings: \(detail)"

@@ -21,10 +21,20 @@ public struct ParsedPmset: Equatable, Sendable {
         self.autoRestartOnPowerLoss = autoRestartOnPowerLoss
     }
 
-    private static let maxReasonableMinutes = 525_600 // 1 year
+    static let maxReasonableMinutes = 525_600 // 1 year
 
-    fileprivate static func extractACSectionLines(from rawOutput: String) -> [String]? {
-        let lines = rawOutput.split(whereSeparator: { $0.isNewline }).map(String.init)
+    fileprivate static func parseNonNegativeMinutes(_ value: String) -> Int? {
+        guard !value.isEmpty,
+              value.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let mins = Int(value),
+              mins >= 0,
+              mins <= maxReasonableMinutes else {
+            return nil
+        }
+        return mins
+    }
+
+    fileprivate static func extractACSectionLines(from lines: [String]) -> [String]? {
         let loweredLines = lines.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
         guard let acIndex = loweredLines.firstIndex(where: { $0 == "ac power:" }) else {
             return nil
@@ -44,7 +54,7 @@ public struct ParsedPmset: Equatable, Sendable {
         let lines = rawOutput.split(whereSeparator: { $0.isNewline }).map(String.init)
         let relevantLines: [String]
 
-        if let acLines = extractACSectionLines(from: rawOutput) {
+        if let acLines = extractACSectionLines(from: lines) {
             relevantLines = acLines
         } else if lines.contains(where: {
             let lower = $0.trimmingCharacters(in: .whitespaces).lowercased()
@@ -64,15 +74,15 @@ public struct ParsedPmset: Equatable, Sendable {
             let value = String(parts[1])
             switch key {
             case "sleep":
-                if let mins = Int(value), mins >= 0, mins <= maxReasonableMinutes {
+                if let mins = parseNonNegativeMinutes(value) {
                     result.sleepMinutes = mins == 0 ? "Never" : "\(mins) min"
                 }
             case "disksleep":
-                if let mins = Int(value), mins >= 0, mins <= maxReasonableMinutes {
+                if let mins = parseNonNegativeMinutes(value) {
                     result.diskSleepMinutes = mins == 0 ? "Never" : "\(mins) min"
                 }
             case "displaysleep":
-                if let mins = Int(value), mins >= 0, mins <= maxReasonableMinutes {
+                if let mins = parseNonNegativeMinutes(value) {
                     result.displaySleepMinutes = mins == 0 ? "Never" : "\(mins) min"
                 }
             case "womp":
@@ -93,8 +103,6 @@ public struct ParsedPmset: Equatable, Sendable {
 
 /// Persisted snapshot of AC Power `pmset -g custom` integer settings saved before 24×7 Mode runs.
 public struct PmsetACSnapshot: Codable, Equatable, Sendable {
-    private static let maxReasonableMinutes = 525_600 // 1 year
-
     public var sleep: Int?
     public var disksleep: Int?
     public var womp: Int?
@@ -121,7 +129,8 @@ public struct PmsetACSnapshot: Codable, Equatable, Sendable {
     /// Strictly parses only the `AC Power:` section of `pmset -g custom`.
     /// Never falls back to `pmset -g` so Battery Power values are never backed up as AC settings.
     public static func parseCustomOutput(_ rawOutput: String, capturedAt: Date = Date()) -> PmsetACSnapshot? {
-        guard let acLines = ParsedPmset.extractACSectionLines(from: rawOutput) else {
+        let lines = rawOutput.split(whereSeparator: { $0.isNewline }).map(String.init)
+        guard let acLines = ParsedPmset.extractACSectionLines(from: lines) else {
             return nil
         }
 
@@ -134,11 +143,11 @@ public struct PmsetACSnapshot: Codable, Equatable, Sendable {
             let value = String(parts[1])
             switch key {
             case "sleep":
-                if let mins = Int(value), mins >= 0, mins <= maxReasonableMinutes { snapshot.sleep = mins; foundAny = true }
+                if let mins = ParsedPmset.parseNonNegativeMinutes(value) { snapshot.sleep = mins; foundAny = true }
             case "disksleep":
-                if let mins = Int(value), mins >= 0, mins <= maxReasonableMinutes { snapshot.disksleep = mins; foundAny = true }
+                if let mins = ParsedPmset.parseNonNegativeMinutes(value) { snapshot.disksleep = mins; foundAny = true }
             case "displaysleep":
-                if let mins = Int(value), mins >= 0, mins <= maxReasonableMinutes { snapshot.displaysleep = mins; foundAny = true }
+                if let mins = ParsedPmset.parseNonNegativeMinutes(value) { snapshot.displaysleep = mins; foundAny = true }
             case "womp":
                 if value == "0" || value == "1" { snapshot.womp = Int(value); foundAny = true }
             case "autorestart":
@@ -154,11 +163,11 @@ public struct PmsetACSnapshot: Codable, Equatable, Sendable {
     public func restoreArguments() -> [String]? {
         var args = ["-c"]
         if let sleep {
-            guard sleep >= 0 && sleep <= Self.maxReasonableMinutes else { return nil }
+            guard sleep >= 0 && sleep <= ParsedPmset.maxReasonableMinutes else { return nil }
             args.append(contentsOf: ["sleep", String(sleep)])
         }
         if let disksleep {
-            guard disksleep >= 0 && disksleep <= Self.maxReasonableMinutes else { return nil }
+            guard disksleep >= 0 && disksleep <= ParsedPmset.maxReasonableMinutes else { return nil }
             args.append(contentsOf: ["disksleep", String(disksleep)])
         }
         if let womp {
@@ -170,7 +179,7 @@ public struct PmsetACSnapshot: Codable, Equatable, Sendable {
             args.append(contentsOf: ["autorestart", String(autorestart)])
         }
         if let displaysleep {
-            guard displaysleep >= 0 && displaysleep <= Self.maxReasonableMinutes else { return nil }
+            guard displaysleep >= 0 && displaysleep <= ParsedPmset.maxReasonableMinutes else { return nil }
             args.append(contentsOf: ["displaysleep", String(displaysleep)])
         }
         return args.count > 1 ? args : nil

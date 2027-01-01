@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import Accessibility
 import OrbitCore
 
 struct UpgradeView: View {
@@ -8,6 +10,8 @@ struct UpgradeView: View {
     @State private var showAutoUpgradeNoWaitConfirm = false
     @State private var pendingNoWaitCooldown = false
     @State private var showMoreOptions = false
+    @State private var copiedClaudeCommand = false
+    @State private var claudeCopyResetTask: Task<Void, Never>?
 
     private var toolItems: [UpgradeItem] {
         store.upgrade.enabledItems.filter { $0.source != .macOS }
@@ -118,6 +122,7 @@ struct UpgradeView: View {
                         }
                         .buttonStyle(.borderless)
                         .foregroundStyle(.secondary)
+                        .help("Dismiss message")
                         .accessibilityLabel("Dismiss message")
                     }
                 }
@@ -189,9 +194,27 @@ struct UpgradeView: View {
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                         if item.source == .claudeCode && isNativeClaudeCode {
-                                            Text("Run \"claude update\" in Terminal to update a non-npm install.")
+                                            HStack(spacing: 6) {
+                                                Text("Orbit cannot update this install automatically. Run \"claude update\" in Terminal.")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                Button(copiedClaudeCommand ? "Copied!" : "Copy") {
+                                                    NSPasteboard.general.clearContents()
+                                                    NSPasteboard.general.setString("claude update", forType: .string)
+                                                    copiedClaudeCommand = true
+                                                    AccessibilityNotification.Announcement("Copied claude update command").post()
+                                                    claudeCopyResetTask?.cancel()
+                                                    claudeCopyResetTask = Task { @MainActor in
+                                                        try? await Task.sleep(for: .seconds(2))
+                                                        if !Task.isCancelled {
+                                                            copiedClaudeCommand = false
+                                                        }
+                                                    }
+                                                }
+                                                .buttonStyle(.link)
                                                 .font(.caption2)
-                                                .foregroundStyle(.secondary)
+                                                .accessibilityLabel(copiedClaudeCommand ? "Copied claude update command" : "Copy claude update command")
+                                            }
                                         }
                                     }
                                     Spacer(minLength: 10)
@@ -211,6 +234,7 @@ struct UpgradeView: View {
                                         }
                                         .buttonStyle(.link)
                                         .font(.caption2)
+                                        .accessibilityLabel("View log for \(item.name)")
                                     }
                                 }
                             }
@@ -322,6 +346,7 @@ struct UpgradeView: View {
                                 .font(.subheadline.weight(.medium))
                             Spacer()
                             Picker("Check interval", selection: bindingInt(\.checkIntervalHours)) {
+                                Text("Every hour").tag(1)
                                 Text("Every 6 hours").tag(6)
                                 Text("Twice a day").tag(12)
                                 Text("Once a day").tag(24)
@@ -338,6 +363,7 @@ struct UpgradeView: View {
                                 .foregroundStyle(store.config.upgrade.checkMacOSUpdates ? .primary : .secondary)
                             Spacer()
                             Picker("Reminder days", selection: bindingInt(\.macOSReminderDays)) {
+                                Text("1 day").tag(1)
                                 Text("2 days").tag(2)
                                 Text("5 days").tag(5)
                                 Text("1 week").tag(7)
@@ -352,7 +378,8 @@ struct UpgradeView: View {
                         Divider()
 
                         Toggle("Only run scheduled checks and installs when plugged into power", isOn: binding(\.onlyOnACPower))
-                        Toggle("Download waiting macOS updates automatically after \(store.config.upgrade.macOSReminderDays) days", isOn: binding(\.autoInitiateMacOSUpdate))
+                        let days = store.config.upgrade.macOSReminderDays
+                        Toggle("Download waiting macOS updates automatically after \(days) day\(days == 1 ? "" : "s")", isOn: binding(\.autoInitiateMacOSUpdate))
                             .disabled(!store.config.upgrade.checkMacOSUpdates)
                     }
                     .padding(.top, 12)
@@ -363,6 +390,10 @@ struct UpgradeView: View {
             OrbitCard {
                 MenuBarPinToggle(tool: .upgrade)
             }
+        }
+        .onDisappear {
+            claudeCopyResetTask?.cancel()
+            claudeCopyResetTask = nil
         }
         .task {
             await store.upgrade.detectInstalledSources()
@@ -495,13 +526,16 @@ struct UpgradeView: View {
             case .failed: return OrbitTheme.alertCoral
             }
         }()
+        let manualNote = isManualClaude ? "Orbit cannot update this Claude Code install automatically. Run \"claude update\" in Terminal." : ""
         Text(text)
             .font(.caption.weight(.medium))
             .foregroundStyle(color)
             .lineLimit(1)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(Capsule().fill(color.opacity(0.14)))
+            .background(Capsule().fill(color.opacity(0.10)))
+            .help(manualNote)
+            .accessibilityHint(manualNote)
     }
 
     private func sourceBinding(_ source: UpgradeSource) -> Binding<Bool> {

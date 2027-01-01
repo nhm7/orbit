@@ -52,7 +52,7 @@ flowchart LR
 
 - **No Electron or WebViews** — native SwiftUI/AppKit keeps memory footprint minimal.
 - **No busy polling** — Cloud Sync listens locally via macOS `FSEvents` with debounce coalescing, skips MD5 hashing of unchanged files using a local baseline manifest (`~/Library/Application Support/Orbit/manifests/`), and checks Google Drive via the lightweight Changes API (`startPageToken` + `/drive/v3/changes`).
-- **Coalesced wakeups** — `NSBackgroundActivityScheduler` sets a 25% tolerance window and `.background` QoS so macOS schedules work alongside other system maintenance.
+- **Coalesced wakeups** — `NSBackgroundActivityScheduler` sets a 25% tolerance window (minimum 15 seconds) and `.background` QoS so macOS schedules work alongside other system maintenance.
 - **Native IOKit assertions & live power source monitoring** — Keep Awake uses `IOPMAssertionCreateWithName` directly (no child `caffeinate` processes), persists timer deadlines across relaunches, and tracks AC/battery state live via `IOPSNotificationCreateRunLoopSource`.
 - **Clean subprocess teardown** — CLI commands run inside their own `posix_spawn` process groups (`POSIX_SPAWN_SETPGROUP`) so timeouts, cancellations, and app quit reap child trees without pipe-drain deadlocks.
 - **AC Power Awareness** — Heavy scheduled tasks (upgrades and cache cleanup) can automatically skip when a MacBook is on battery power while running continuously on desktop Macs (Mac mini, Studio, iMac).
@@ -67,6 +67,7 @@ Color restraint keeps the interface calm and legible in Light, Dark, and High Co
 | `powerOrange` / `powerButtonTint` | Keep Awake badges & accessible prominent button fill |
 | `upgradeIndigo` / `upgradeButtonTint` / `upgradeIndigoText` | Upgrades badges, button fill, & adaptive badge text |
 | `cleanerTeal` / `cleanerButtonTint` | Cleaner badges & accessible prominent button fill |
+| `destructiveButtonTint` | Accessible prominent button fill for permanent deletion |
 | `statusGreen` (adaptive green) | Active / healthy state |
 | `statusAmber` (adaptive ochre / warm amber) | Warnings, test mode, and cooldown badges |
 | `alertCoral` (adaptive coral / red) | Errors and failed states |

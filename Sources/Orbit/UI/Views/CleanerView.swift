@@ -84,14 +84,20 @@ struct CleanerView: View {
                         }
                         .controlSize(.small)
                         .disabled(isBusy || isRedetecting)
+                        .accessibilityLabel(isRedetecting ? "Re-detecting cache targets" : "Re-detect cache targets")
+                        .help("Check which supported cache folders exist on this Mac")
                     }
 
                     if detectedTargets.isEmpty {
+                        let checkedPaths = CacheTargetID.allCases
+                            .flatMap(\.paths)
+                            .map { $0.path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~") }
+                            .joined(separator: ", ")
                         VStack(alignment: .leading, spacing: 4) {
                             Text("No supported tool caches were found on this Mac.")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
-                            Text("Orbit checks ~/.claude/debug, ~/.claude/shell-snapshots, and ~/.cargo/registry/cache.")
+                            Text("Orbit checks \(checkedPaths).")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -127,6 +133,7 @@ struct CleanerView: View {
                                 if isChecked, let report {
                                     reportLabel(report)
                                         .opacity(isScanStale ? 0.45 : 1.0)
+                                        .accessibilityHint(isScanStale ? "Outdated — scan again to refresh" : "")
                                 }
                             }
                             .padding(.vertical, 3)
@@ -184,6 +191,7 @@ struct CleanerView: View {
                                 get: { store.config.cleaner.minUnusedDays },
                                 set: { store.config.cleaner.minUnusedDays = $0; store.saveAndApply(.cleaner) }
                             )) {
+                                Text("1 day").tag(1)
                                 Text("7 days").tag(7)
                                 Text("14 days").tag(14)
                                 Text("30 days").tag(30)
@@ -203,6 +211,7 @@ struct CleanerView: View {
                                 get: { store.config.cleaner.intervalHours },
                                 set: { store.config.cleaner.intervalHours = $0; store.saveAndApply(.cleaner) }
                             )) {
+                                Text("Every 6 hours").tag(6)
                                 Text("Once a day").tag(24)
                                 Text("Once a week").tag(168)
                                 Text("Every 2 weeks").tag(336)
@@ -299,6 +308,7 @@ struct CleanerView: View {
                     }
                     .buttonStyle(.link)
                     .font(.caption)
+                    .accessibilityLabel("View Cleaner log")
                 }
             }
         }
@@ -376,7 +386,7 @@ struct CleanerView: View {
                 )
             }
             .buttonStyle(.borderedProminent)
-            .tint(store.config.cleaner.moveToTrash ? OrbitTheme.cleanerButtonTint : OrbitTheme.alertCoral)
+            .tint(store.config.cleaner.moveToTrash ? OrbitTheme.cleanerButtonTint : OrbitTheme.destructiveButtonTint)
             .disabled(cleanDisabledReason != nil)
             .help(cleanDisabledReason ?? (store.config.cleaner.moveToTrash ? "Move eligible old files to Trash" : "Permanently delete eligible old files"))
         }

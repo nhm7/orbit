@@ -78,6 +78,12 @@ struct ActivityLogView: View {
                 }
             }
         }
+        .onAppear {
+            logger.refreshLogFileExists()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            logger.refreshLogFileExists()
+        }
         .confirmationDialog("Clear Activity Log View?", isPresented: $showClearConfirm, titleVisibility: .visible) {
             Button("Clear View") {
                 logger.clear()
@@ -227,6 +233,10 @@ struct SettingsView: View {
                                 }
                                 .controlSize(.small)
                             }
+                        } else if store.config.notificationsEnabled && notifications.authorizationStatus == .notDetermined {
+                            Text("macOS will ask for notification permission when Orbit sends its first update alert.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -297,12 +307,12 @@ struct SettingsView: View {
                         .disabled(!configExists)
                         .help(configExists ? "Reveal config.json in Finder." : "config.json will be created when you change a setting.")
                     }
-                    if ConfigStore.readOnlyDueToFailedBackup {
+                    if let readOnlyMessage = store.configReadOnlyMessage {
                         HStack(spacing: 6) {
                             Image(systemName: "exclamationmark.triangle")
                                 .foregroundStyle(OrbitTheme.statusAmber)
                                 .accessibilityHidden(true)
-                            Text("Orbit couldn't read or back up config.json, so new changes aren't being saved yet. Move or fix the file in Finder, then relaunch Orbit.")
+                            Text(readOnlyMessage)
                                 .font(.caption)
                                 .foregroundStyle(OrbitTheme.statusAmber)
                         }

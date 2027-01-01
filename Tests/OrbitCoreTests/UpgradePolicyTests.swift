@@ -301,5 +301,24 @@ final class UpgradePolicyTests: XCTestCase {
         } else {
             XCTFail("Expected coolingDown for Date.distantFuture")
         }
+
+        XCTAssertEqual(
+            UpgradePolicy.parseClaudeVersion(from: "Warning: Node 20.11.0 is deprecated for Claude Code\n2.1.12 (Claude Code)"),
+            "2.1.12"
+        )
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3-1-alpha", "1.2.3-2-alpha"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3_10", "1.2.3_2"), 1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3.post0", "1.2.3.post"), 0)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.0.0RC1", "1.0.0"), -1)
+        XCTAssertEqual(
+            UpgradePolicy.evaluateCooldown(publishedAt: baseDate.addingTimeInterval(-24 * 3600), cooldownHours: 24, now: baseDate),
+            .eligible
+        )
+        XCTAssertEqual(
+            UpgradePolicy.evaluateCooldown(publishedAt: baseDate, cooldownHours: -5, now: baseDate),
+            .eligible
+        )
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg[a,]"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg[@]"))
     }
 }

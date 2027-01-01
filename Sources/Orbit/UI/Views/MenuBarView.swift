@@ -3,7 +3,6 @@ import AppKit
 
 struct MenuBarView: View {
     @EnvironmentObject private var store: OrbitStore
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -58,13 +57,13 @@ struct MenuBarView: View {
                 Spacer()
 
                 Button {
-                    openMainWindow(tab: .settings)
+                    store.requestOpenMainWindow(tab: .settings)
                 } label: {
                     Image(systemName: "gearshape")
                         .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .help("Settings")
+                .buttonStyle(.borderless)
+                .help("Settings (⌘,)")
                 .accessibilityLabel("Settings")
 
                 Divider()
@@ -79,22 +78,17 @@ struct MenuBarView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .help("Stops Keep Awake, Cloud Sync, Upgrades, and Cleaner. Permanent 24×7 macOS power settings stay active.")
             }
             .padding(.horizontal, 4)
         }
         .padding(14)
-        .frame(width: 344)
+        .frame(width: 360)
     }
 
     private func openMainWindow(tab: SidebarItem? = nil) {
-        if let tab {
-            store.selectedSidebarItem = tab
-        }
-        store.updateDockIconVisibility(windowOpen: true)
-        openWindow(id: "main")
-        NSApp.activate()
+        store.requestOpenMainWindow(tab: tab)
     }
 }
 
@@ -117,7 +111,7 @@ private struct MenuBarToolRow: View {
                         Text(statusDetail)
                             .font(.caption2)
                             .foregroundStyle(statusColor)
-                            .lineLimit(3)
+                            .lineLimit(2)
                             .help(statusDetail)
                     }
                 }
@@ -142,7 +136,7 @@ private struct MenuBarToolRow: View {
                 .help(store.isEnabled(tool) ? "Turn off \(tool.activationLabel.lowercased())" : "Turn on \(tool.activationLabel.lowercased())")
                 if tool != .power {
                     Text(store.isEnabled(tool) ? "Auto" : "Manual")
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                 }
@@ -174,8 +168,7 @@ private struct MenuBarToolRow: View {
         }
         Task {
             let exists = await Task.detached(priority: .utility) {
-                var isDir: ObjCBool = false
-                return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+                CloudSyncService.isValidDirectory(atPath: path)
             }.value
             if store.config.cloudSync.iCloudDrivePath == path {
                 iCloudReady = exists
@@ -193,26 +186,18 @@ private struct MenuBarToolRow: View {
 
     private var statusDetail: String {
         let rawHealth = store.serviceHealth(for: tool)
-        if !store.isEnabled(tool) {
-            switch rawHealth {
-            case .working(let msg):
-                return msg
-            case .warning(let msg), .error(let msg):
-                if tool != .cleaner && tool != .upgrade {
-                    return msg
-                }
-            default:
-                break
-            }
-        }
-
         switch tool {
         case .cloudSync:
             if rawHealth.isBusy { return rawHealth.label }
-            guard store.isEnabled(tool) else { return "Off" }
             if let summary = store.cloudSync.lastSummary,
                summary.abortedMessage != nil || summary.errors > 0 {
                 return summary.compactDescription
+            }
+            if !store.isEnabled(tool) {
+                switch rawHealth {
+                case .warning(let msg), .error(let msg): return msg
+                default: return "Off"
+                }
             }
             if case .warning(let msg) = rawHealth { return msg }
             if case .error(let msg) = rawHealth { return msg }
@@ -221,37 +206,18 @@ private struct MenuBarToolRow: View {
             }
             return rawHealth.label
         case .power:
-            return store.isEnabled(tool) ? rawHealth.label : "Off"
-        case .upgrade:
-            if rawHealth.isBusy { return rawHealth.label }
-            let scoped = store.upgrade.enabledItems
-            let failedCount = scoped.filter { if case .failed = $0.status { return true }; return false }.count
-            let readyCount = store.upgrade.installableEligibleItems.count
-            let waitingCount = scoped.filter { if case .coolingDown = $0.status { return true }; return false }.count
-            let hasMacOSUpdate = store.config.upgrade.checkMacOSUpdates && store.upgrade.pendingMacOSUpdateLabel != nil
-            var parts: [String] = []
-            if failedCount > 0 {
-                parts.append(failedCount == 1 ? "1 failed" : "\(failedCount) failed")
-            }
-            if readyCount > 0 {
-                parts.append("\(readyCount) ready")
-            }
-            if hasMacOSUpdate {
-                let downloaded = store.upgrade.isMacOSUpdateDownloaded ? " (downloaded)" : ""
-                parts.append("macOS update\(downloaded)")
-            }
-            if !parts.isEmpty {
-                if failedCount == 0 && !hasMacOSUpdate && waitingCount > 0 {
-                    parts.append("\(waitingCount) waiting")
+            guard store.isEnabled(tool) else {
+                switch rawHealth {
+                case .warning(let msg), .error(let msg): return msg
+                default: return "Off"
                 }
-                return parts.joined(separator: " · ")
             }
-            if case .error(let msg) = rawHealth { return msg }
-            if case .warning(let msg) = rawHealth { return msg }
-            if waitingCount > 0 {
-                return "\(waitingCount) waiting"
+            if let until = store.power.activeUntil, until > Date() {
+                return "\(rawHealth.label) · until \(until.formatted(date: .omitted, time: .shortened))"
             }
-            return store.isEnabled(tool) ? rawHealth.label : "Off"
+            return rawHealth.label
+        case .upgrade:
+            return ToolSummaryFormatter.upgradeSummary(store: store, compact: true, fallback: "Off")
         case .cleaner:
             return ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: "Off", fallbackWhenEmpty: "No old files found")
         }
@@ -277,6 +243,7 @@ private struct MenuBarToolRow: View {
                     ? "Sign in to Google Drive first"
                     : (!iCloudReady ? "Choose an iCloud Drive folder first" : nil))
             Button {
+                store.applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
                 Task { await store.cloudSync.syncNow(overrideConfig: store.config.cloudSync) }
             } label: {
                 if busy {
@@ -289,6 +256,7 @@ private struct MenuBarToolRow: View {
             .disabled(disabledReason != nil)
             .help(disabledReason ?? (store.config.cloudSync.dryRun ? "Test Sync Now" : "Sync Now"))
             .accessibilityLabel(busy ? "Syncing cloud folders" : (store.config.cloudSync.dryRun ? "Test cloud sync now" : "Sync cloud folders now"))
+            .accessibilityHint(disabledReason ?? "")
         case .upgrade:
             let disabledReason: String? = busy
                 ? "Update check is already running"
@@ -306,6 +274,7 @@ private struct MenuBarToolRow: View {
             .disabled(disabledReason != nil)
             .help(disabledReason ?? "Check for Updates")
             .accessibilityLabel(busy ? "Checking for updates" : "Check for updates")
+            .accessibilityHint(disabledReason ?? "")
         case .cleaner:
             let disabledReason: String? = busy
                 ? "Cleaner is already running"
@@ -323,6 +292,7 @@ private struct MenuBarToolRow: View {
             .disabled(disabledReason != nil)
             .help(disabledReason ?? "Scan Unused Caches")
             .accessibilityLabel(busy ? "Scanning unused caches" : "Scan unused caches")
+            .accessibilityHint(disabledReason ?? "")
         case .power:
             EmptyView()
         }

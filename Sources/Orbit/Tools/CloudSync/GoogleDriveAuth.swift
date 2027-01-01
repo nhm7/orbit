@@ -68,6 +68,7 @@ final class GoogleDriveAuth: ObservableObject {
     private var activeRefreshWaiterIDs = Set<UUID>()
     private var refreshGeneration: UInt64 = 0
     private var sessionGeneration: UInt64 = 0
+    private var activeTokenOwnerGeneration: UInt64 = 0
 
     private static let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -194,7 +195,10 @@ final class GoogleDriveAuth: ObservableObject {
             return p
         }(), generation: generation, clearOnInvalidGrant: false, clearRefreshIfOmitted: true)
 
-        guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
+        guard generation == sessionGeneration else {
+            if activeTokenOwnerGeneration == generation { clearTokensOnly() }
+            throw GoogleAuthError.cancelled
+        }
 
         guard saveClientCredentials(clientID: trimmedID, clientSecret: trimmedSecret) else {
             clearTokensOnly()
@@ -219,7 +223,10 @@ final class GoogleDriveAuth: ObservableObject {
                 OrbitLogger.shared.log(.info, category: "Cloud Sync", "Identified Google Drive account (\(email))")
             }
         }
-        guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
+        guard generation == sessionGeneration else {
+            if activeTokenOwnerGeneration == generation { clearTokensOnly() }
+            throw GoogleAuthError.cancelled
+        }
         isSignedIn = true
         OrbitLogger.shared.log(.info, category: "Cloud Sync", "Signed in to Google Drive")
     }
@@ -333,7 +340,9 @@ final class GoogleDriveAuth: ObservableObject {
                 guard let self, self.refreshGeneration == myRefreshGen else { return }
                 self.activeRefreshWaiterIDs.remove(waiterID)
                 if self.activeRefreshWaiterIDs.isEmpty {
+                    self.refreshGeneration &+= 1
                     self.refreshTask?.cancel()
+                    self.refreshTask = nil
                 }
             }
         }
@@ -349,6 +358,7 @@ final class GoogleDriveAuth: ObservableObject {
         KeychainStore.delete(account: Keys.expiresAt)
         KeychainStore.delete(account: Keys.email)
         KeychainStore.delete(account: Keys.accountID)
+        activeTokenOwnerGeneration = 0
         accountEmail = nil
         accountID = nil
         isSignedIn = false
@@ -388,6 +398,7 @@ final class GoogleDriveAuth: ObservableObject {
             throw GoogleAuthError.tokenExchangeFailed("Malformed token response.")
         }
 
+        activeTokenOwnerGeneration = generation
         guard KeychainStore.save(accessToken, account: Keys.accessToken) else {
             throw GoogleAuthError.keychainWriteFailed
         }
@@ -615,11 +626,7 @@ final class GoogleDriveAuth: ObservableObject {
             return
         }
         guard buffer.count < 16_384 else {
-            if let crlf = buffer.range(of: Data("\r\n".utf8)) {
-                completion(String(data: buffer[..<crlf.lowerBound], encoding: .utf8))
-            } else {
-                completion(nil)
-            }
+            completion(nil)
             return
         }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, isComplete, _ in

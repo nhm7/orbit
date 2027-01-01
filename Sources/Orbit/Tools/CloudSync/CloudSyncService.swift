@@ -45,7 +45,6 @@ struct CloudSyncConfig: Codable, Equatable, Sendable {
     var debounceSeconds: Int
     var dryRun: Bool
     var moveConflictsAside: Bool
-    var propagateDeletions: Bool
     var excludePatterns: [String]
     var lastChangePageToken: String?
 
@@ -69,9 +68,8 @@ struct CloudSyncConfig: Codable, Equatable, Sendable {
         direction: SyncDirection = .bidirectional,
         sweepIntervalMinutes: Int = 30,
         debounceSeconds: Int = 8,
-        dryRun: Bool = false,
+        dryRun: Bool = true,
         moveConflictsAside: Bool = true,
-        propagateDeletions: Bool = false,
         excludePatterns: [String] = defaultExcludes,
         lastChangePageToken: String? = nil
     ) {
@@ -83,7 +81,6 @@ struct CloudSyncConfig: Codable, Equatable, Sendable {
         self.debounceSeconds = debounceSeconds
         self.dryRun = dryRun
         self.moveConflictsAside = moveConflictsAside
-        self.propagateDeletions = propagateDeletions
         self.excludePatterns = excludePatterns
         self.lastChangePageToken = lastChangePageToken
     }
@@ -96,9 +93,8 @@ struct CloudSyncConfig: Codable, Equatable, Sendable {
         direction = try c.decodeIfPresent(SyncDirection.self, forKey: .direction) ?? .bidirectional
         sweepIntervalMinutes = try c.decodeIfPresent(Int.self, forKey: .sweepIntervalMinutes) ?? 30
         debounceSeconds = try c.decodeIfPresent(Int.self, forKey: .debounceSeconds) ?? 8
-        dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+        dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? true
         moveConflictsAside = try c.decodeIfPresent(Bool.self, forKey: .moveConflictsAside) ?? true
-        propagateDeletions = try c.decodeIfPresent(Bool.self, forKey: .propagateDeletions) ?? false
         excludePatterns = try c.decodeIfPresent([String].self, forKey: .excludePatterns) ?? Self.defaultExcludes
         lastChangePageToken = try c.decodeIfPresent(String.self, forKey: .lastChangePageToken)
     }
@@ -113,14 +109,13 @@ struct SyncSummary: Equatable, Sendable {
     var copiedToICloud: Int = 0
     var copiedToGoogle: Int = 0
     var conflictsPreserved: Int = 0
-    var deletedCount: Int = 0
     var skippedCount: Int = 0
     var errors: Int = 0
     var wasDryRun: Bool = false
     var abortedMessage: String?
 
     var totalChanges: Int {
-        copiedToICloud + copiedToGoogle + deletedCount
+        copiedToICloud + copiedToGoogle
     }
 
     var compactDescription: String {
@@ -141,9 +136,6 @@ struct SyncSummary: Equatable, Sendable {
         if conflictsPreserved > 0 {
             parts.append(conflictsPreserved == 1 ? "1 conflict saved" : "\(conflictsPreserved) conflicts saved")
         }
-        if deletedCount > 0 {
-            parts.append(wasDryRun ? "\(deletedCount) would move to Trash" : "\(deletedCount) moved to Trash")
-        }
         if skippedCount > 0 {
             parts.append(skippedCount == 1 ? "1 item skipped" : "\(skippedCount) items skipped")
         }
@@ -157,21 +149,24 @@ struct SyncSummary: Equatable, Sendable {
 /// Safe weak-reference box for FSEventStreamContext so queued callbacks never UAF during teardown.
 private final class WeakCloudSyncBox: @unchecked Sendable {
     weak var service: CloudSyncService?
+    let rootNoSlash: String
     let rootPrefix: String
     let excludes: [String]
     init(_ service: CloudSyncService, rootPath: String, excludes: [String]) {
         self.service = service
         let resolved = URL(fileURLWithPath: rootPath, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
         self.rootPrefix = resolved.hasSuffix("/") ? resolved : resolved + "/"
+        self.rootNoSlash = resolved.count > 1 && resolved.hasSuffix("/") ? String(resolved.dropLast()) : resolved
         self.excludes = excludes
     }
 
     func shouldIgnore(fullPath: String) -> Bool {
-        let resolvedURL = URL(fileURLWithPath: fullPath).resolvingSymlinksInPath().standardizedFileURL
-        let normalized = resolvedURL.path
-        let rootNoSlash = rootPrefix.count > 1 && rootPrefix.hasSuffix("/")
-            ? String(rootPrefix.dropLast())
-            : rootPrefix
+        let normalized: String
+        if fullPath == rootNoSlash || fullPath.hasPrefix(rootPrefix) {
+            normalized = fullPath
+        } else {
+            normalized = URL(fileURLWithPath: fullPath).resolvingSymlinksInPath().standardizedFileURL.path
+        }
         if normalized == rootNoSlash {
             return false
         }
@@ -179,7 +174,7 @@ private final class WeakCloudSyncBox: @unchecked Sendable {
         if normalized.hasPrefix(rootPrefix) {
             relative = String(normalized.dropFirst(rootPrefix.count))
         } else {
-            relative = resolvedURL.lastPathComponent
+            relative = URL(fileURLWithPath: normalized).lastPathComponent
         }
         guard !relative.isEmpty else { return false }
         let components = relative.split(separator: "/")
@@ -251,19 +246,23 @@ final class CloudSyncService: ObservableObject {
             .appendingPathComponent("\(hex).json", isDirectory: false)
     }
 
-    private nonisolated static func isValidDirectory(atPath path: String) -> Bool {
+    nonisolated static func isValidDirectory(atPath path: String) -> Bool {
         guard !path.isEmpty else { return false }
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
     }
 
     func apply(enabled: Bool, config: CloudSyncConfig, skipInitialSync: Bool = false) {
-        var previousConfig = activeConfig
-        var nextConfig = config
-        // The cursor is progress, not part of the folder pair or its sync rules.
-        previousConfig.lastChangePageToken = nil
-        nextConfig.lastChangePageToken = nil
-        let configurationChanged = previousConfig != nextConfig
+        var previousSyncRules = activeConfig
+        var nextSyncRules = config
+        // The cursor and timing intervals are not part of the folder pair or its copy rules.
+        previousSyncRules.lastChangePageToken = nil
+        previousSyncRules.sweepIntervalMinutes = 0
+        previousSyncRules.debounceSeconds = 0
+        nextSyncRules.lastChangePageToken = nil
+        nextSyncRules.sweepIntervalMinutes = 0
+        nextSyncRules.debounceSeconds = 0
+        let configurationChanged = previousSyncRules != nextSyncRules
         let starting = enabled && !isEnabled
         let invalidateRun = configurationChanged || !enabled || !auth.isSignedIn
         if invalidateRun {
@@ -377,12 +376,10 @@ final class CloudSyncService: ObservableObject {
         pendingLocalChanges = false
         suppressLocalEventsUntil = .distantPast
         if !activeConfig.iCloudDrivePath.isEmpty {
-            let acctKey = auth.accountID ?? auth.accountEmail?.lowercased()
-            let url = Self.manifestURL(for: activeConfig, accountKey: acctKey)
-            try? FileManager.default.removeItem(at: url)
-            let legacyURL = Self.manifestURL(for: activeConfig, accountKey: nil)
-            if legacyURL != url {
-                try? FileManager.default.removeItem(at: legacyURL)
+            let candidateKeys: Set<String?> = [auth.accountID, auth.accountEmail?.lowercased(), nil]
+            for key in candidateKeys {
+                let url = Self.manifestURL(for: activeConfig, accountKey: key)
+                try? FileManager.default.removeItem(at: url)
             }
         }
         lastSummary = nil
@@ -436,8 +433,8 @@ final class CloudSyncService: ObservableObject {
                         activeConfig.lastChangePageToken = result.newPageToken
                         onChangePageTokenUpdate?(result.newPageToken)
                     }
-                    if case .warning("Check failed") = health {
-                        health = isWatching ? .active(activeConfig.dryRun ? "Test mode" : "Watching") : .idle
+                    if case .warning("Check failed") = health, isWatching {
+                        health = .active(activeConfig.dryRun ? "Test mode" : "Watching")
                     }
                 }
             } else {
@@ -455,7 +452,13 @@ final class CloudSyncService: ObservableObject {
             await syncNow(overrideConfig: activeConfig)
         } catch {
             if Self.isCancellationError(error) || generation != configurationGeneration { return }
-            health = auth.isSignedIn ? .warning("Check failed") : .warning("Sign in needed")
+            if !auth.isSignedIn {
+                health = .warning("Sign in needed")
+            } else if case .warning("Watch failed") = health {
+                // Keep the watcher failure visible until watching succeeds again.
+            } else {
+                health = .warning("Check failed")
+            }
             OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Google Drive check failed: \(error.localizedDescription)")
         }
     }
@@ -616,14 +619,15 @@ final class CloudSyncService: ObservableObject {
         }
         OrbitLogger.shared.log(summary.errors > 0 ? .warning : .info, category: "Cloud Sync", summary.compactDescription)
         let needsAnotherPass = pendingLocalChanges && isEnabled && isWatching && auth.isSignedIn && !wasCancelled
-        if needsAnotherPass || !isEnabled || !auth.isSignedIn {
+        if needsAnotherPass || wasCancelled || !isEnabled || !auth.isSignedIn {
             pendingLocalChanges = false
         }
         if needsAnotherPass { scheduleDebouncedSync(bypassSuppression: true) }
     }
 
     private func startWatching(path: String, excludes: [String]) {
-        let box = WeakCloudSyncBox(self, rootPath: path, excludes: excludes)
+        let resolvedPath = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
+        let box = WeakCloudSyncBox(self, rootPath: resolvedPath, excludes: excludes)
         let retainedPointer = Unmanaged.passRetained(box).toOpaque()
         var context = FSEventStreamContext(
             version: 0,
@@ -661,10 +665,22 @@ final class CloudSyncService: ObservableObject {
             }
             guard shouldSync else { return }
             Task { @MainActor in
+                guard let service = box.service else { return }
                 if rootChanged {
-                    OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Watched iCloud Drive folder moved or changed")
+                    OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Watched iCloud Drive folder moved or changed; reconnecting watcher")
+                    service.stopEventStreamOnly()
+                    if service.isEnabled && service.auth.isSignedIn && Self.isValidDirectory(atPath: service.activeConfig.iCloudDrivePath) {
+                        service.startWatching(path: service.activeConfig.iCloudDrivePath, excludes: service.activeConfig.excludePatterns)
+                        if !service.isWatching {
+                            service.health = .warning("Watch failed")
+                            return
+                        }
+                    } else {
+                        service.health = service.auth.isSignedIn ? .warning("Choose iCloud folder") : .warning("Sign in needed")
+                        return
+                    }
                 }
-                box.service?.scheduleDebouncedSync()
+                service.scheduleDebouncedSync()
             }
         }
 
@@ -675,7 +691,7 @@ final class CloudSyncService: ObservableObject {
             kCFAllocatorDefault,
             callback,
             &context,
-            [path] as CFArray,
+            [resolvedPath] as CFArray,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
             1.5,
             flags
@@ -798,7 +814,7 @@ final class CloudSyncService: ObservableObject {
 
         let remoteFiles: [String: RemoteDriveFile]
         let nativePaths: Set<String>
-        var folderCache: [String: String]
+        let folderCache: [String: String]
         do {
             let tree = try await GoogleDriveClient.listTree(
                 rootFolderID: remoteRootID,
@@ -826,25 +842,34 @@ final class CloudSyncService: ObservableObject {
             return (summary, logs, nil)
         }
 
+        var canonicalMemo: [String: String] = [:]
+        func canonical(_ path: String) -> String {
+            if let cached = canonicalMemo[path] { return cached }
+            let computed = DriveHelpers.canonicalPath(path)
+            canonicalMemo[path] = computed
+            return computed
+        }
+
         let localFiles = localScan.files
         let evictedPaths = localScan.evictedPaths
-        let evictedCanonical = Set(evictedPaths.map(DriveHelpers.canonicalPath))
+        let evictedCanonical = Set(evictedPaths.map(canonical))
 
         // Only intra-side collisions or file/folder/native-doc type clashes abort sync.
         // Cross-side NFC/NFD or case-only spelling differences reconcile cleanly via canonical keys.
+        let nonRootRemoteFolders = folderCache.keys.filter { !$0.isEmpty }
         let localPaths = Set(localFiles.keys).union(localScan.directories).union(evictedPaths)
-        let remotePaths = Set(remoteFiles.keys).union(folderCache.keys.filter { !$0.isEmpty }).union(nativePaths)
-        let remoteFolderCanonical = Set(folderCache.keys.filter { !$0.isEmpty }.map(DriveHelpers.canonicalPath))
-        let remoteFileCanonical = Set(remoteFiles.keys.map(DriveHelpers.canonicalPath))
-        let nativeCanonical = Set(nativePaths.map(DriveHelpers.canonicalPath))
-        let localDirCanonical = Set(localScan.directories.map(DriveHelpers.canonicalPath))
-        let localFileCanonical = Set(localFiles.keys.map(DriveHelpers.canonicalPath))
-        let localAllCanonical = Set(localPaths.map(DriveHelpers.canonicalPath))
+        let remotePaths = Set(remoteFiles.keys).union(nonRootRemoteFolders).union(nativePaths)
+        let remoteFolderCanonical = Set(nonRootRemoteFolders.map(canonical))
+        let remoteFileCanonical = Set(remoteFiles.keys.map(canonical))
+        let nativeCanonical = Set(nativePaths.map(canonical))
+        let localDirCanonical = Set(localScan.directories.map(canonical))
+        let localFileCanonical = Set(localFiles.keys.map(canonical))
+        let localAllCanonical = Set(localPaths.map(canonical))
 
         var remoteByCanonical: [String: String] = [:]
         var conflicts: [String] = []
         for path in remotePaths.sorted() {
-            let key = DriveHelpers.canonicalPath(path)
+            let key = canonical(path)
             if let existing = remoteByCanonical[key], existing != path {
                 if !nativePaths.contains(existing) || !nativePaths.contains(path) {
                     conflicts.append(path)
@@ -855,7 +880,7 @@ final class CloudSyncService: ObservableObject {
         }
         var localByCanonical: [String: String] = [:]
         for path in localPaths.sorted() {
-            let key = DriveHelpers.canonicalPath(path)
+            let key = canonical(path)
             if let existing = localByCanonical[key], existing != path {
                 conflicts.append(path)
             } else {
@@ -879,31 +904,30 @@ final class CloudSyncService: ObservableObject {
             return (summary, logs, nil)
         }
 
+        var canonicalFolderCache: [String: String] = [:]
+        for (path, folderID) in folderCache {
+            canonicalFolderCache[path.isEmpty ? "" : canonical(path)] = folderID
+        }
+
         var localFilesByCanonical: [String: LocalFileMeta] = [:]
         for (path, meta) in localFiles {
-            localFilesByCanonical[DriveHelpers.canonicalPath(path)] = meta
+            localFilesByCanonical[canonical(path)] = meta
         }
         var remoteFilesByCanonical: [String: RemoteDriveFile] = [:]
         for (path, file) in remoteFiles {
-            remoteFilesByCanonical[DriveHelpers.canonicalPath(path)] = file
+            remoteFilesByCanonical[canonical(path)] = file
         }
 
         let allCanonicalKeys = Set(localFilesByCanonical.keys).union(remoteFilesByCanonical.keys)
         let fm = FileManager.default
 
         func isUnderProtectedPath(_ path: String) -> Bool {
-            var current = DriveHelpers.canonicalPath(path)
+            var current = canonical(path)
             while !current.isEmpty {
                 if evictedCanonical.contains(current) { return true }
                 current = relativeParent(of: current)
             }
             return false
-        }
-
-        func existingFolderKey(for parentDir: String) -> String {
-            let targetCanonical = DriveHelpers.canonicalPath(parentDir)
-            if folderCache[parentDir] != nil { return parentDir }
-            return folderCache.keys.first { DriveHelpers.canonicalPath($0) == targetCanonical } ?? parentDir
         }
 
         func isProvablyPreCommitUploadError(_ error: Error) -> Bool {
@@ -912,7 +936,8 @@ final class CloudSyncService: ObservableObject {
             case .localFileChanged, .remoteFileChanged, .unsafePath:
                 return true
             case .httpError(let code, _):
-                return (400...499).contains(code)
+                // Exclude 403 rate limits, 408 timeout, 410 expired-after-commit, and 429 throttle.
+                return code == 400 || code == 401 || code == 404 || code == 413 || code == 415 || code == 422
             default:
                 return false
             }
@@ -1006,11 +1031,10 @@ final class CloudSyncService: ObservableObject {
                     summary.copiedToGoogle += 1
                 } else {
                     do {
-                        let parentDir = existingFolderKey(for: relativeParent(of: key))
                         let parentID = try await GoogleDriveClient.ensureFolderPath(
-                            parentDir,
+                            relativeParent(of: key),
                             rootFolderID: remoteRootID,
-                            folderCache: &folderCache,
+                            canonicalFolderCache: &canonicalFolderCache,
                             accessToken: tokenProvider(),
                             tokenProvider: tokenProvider,
                             tokenRefresher: tokenRefresher
@@ -1480,6 +1504,8 @@ final class CloudSyncService: ObservableObject {
                     relativePath: relative, url: fileURL, modificationDate: snapshot.modified,
                     size: Int64(snapshot.size), snapshot: snapshot
                 )
+            } catch SyncFileSnapshot.CaptureError.notRegularFile {
+                continue // became symlink/directory mid-scan
             } catch {
                 if !DriveHelpers.isNotFoundError(error) {
                     hadError = true

@@ -401,7 +401,18 @@ enum ProcessRunner {
     /// Scoped to the current user (`-u`) so another user's process does not block cleanup.
     static func checkProcessRunning(named processName: String) async -> ProcessCheckResult {
         let uid = String(getuid())
-        let res = await run("/usr/bin/pgrep", arguments: ["-u", uid, "-q", "-x", processName], timeout: 5)
+        let res = await run("/usr/bin/pgrep", arguments: ["-u", uid, "-q", "-x", "--", processName], timeout: 5)
+        switch res.exitCode {
+        case 0: return .running
+        case 1: return .notRunning
+        default: return .unknown
+        }
+    }
+
+    /// Matches script-based or versioned-binary processes by full command line for the current user.
+    static func checkProcessMatching(pattern: String) async -> ProcessCheckResult {
+        let uid = String(getuid())
+        let res = await run("/usr/bin/pgrep", arguments: ["-u", uid, "-q", "-f", "--", pattern], timeout: 5)
         switch res.exitCode {
         case 0: return .running
         case 1: return .notRunning

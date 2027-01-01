@@ -133,17 +133,35 @@ final class SyncManifestTests: XCTestCase {
         )
         try manifest.save(to: url)
 
-        guard case .loaded(let loaded) = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync") else {
+        guard case .loaded(let loaded) = SyncManifest.load(
+            from: url,
+            expectedRootFolderID: "root",
+            expectedLocalRootPath: "/tmp/sync",
+            expectedAccountEmail: "user@example.com"
+        ) else {
             return XCTFail("Expected loaded manifest")
         }
         XCTAssertEqual(loaded.entries[DriveHelpers.canonicalPath("a.txt")]?.remoteID, "r1")
         XCTAssertEqual(loaded.updatedAt.timeIntervalSince1970, t0.timeIntervalSince1970, accuracy: 0.001)
 
-        if case .missing = SyncManifest.load(from: url, expectedRootFolderID: "other", expectedLocalRootPath: "/tmp/sync") {
+        if case .missing = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync") {
+            // expected fail-closed when manifest is account-owned and caller identity is unknown
+        } else {
+            XCTFail("Expected missing when expected account identity is absent for account-owned manifest")
+        }
+
+        if case .missing = SyncManifest.load(from: url, expectedRootFolderID: "other", expectedLocalRootPath: "/tmp/sync", expectedAccountEmail: "user@example.com") {
             // expected folder mismatch fallback
         } else {
             XCTFail("Expected missing on mismatched rootFolderID")
         }
+
+        let unsupported = SyncManifest(version: 2, rootFolderID: "root", localRootPath: "/tmp/sync", updatedAt: t0)
+        try unsupported.save(to: url)
+        guard case .corrupt(_, let versionBackup) = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync") else {
+            return XCTFail("Expected corrupt result for unsupported manifest version")
+        }
+        XCTAssertNotNil(versionBackup)
 
         try Data("{corrupt".utf8).write(to: url)
         guard case .corrupt(_, let backupURL) = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync") else {
@@ -180,6 +198,83 @@ final class SyncManifestTests: XCTestCase {
         )
     }
 
+    func testClassifyOneWayNoConflictMD5OverrideAndBoundaryTiming() {
+        XCTAssertEqual(
+            SyncManifest.classify(
+                localChangedFromBaseline: true,
+                remoteChangedFromBaseline: true,
+                sameSize: false,
+                timeDelta: -3600,
+                md5Matches: false,
+                direction: .googleToICloud,
+                moveConflictsAside: true
+            ),
+            .download
+        )
+        XCTAssertEqual(
+            SyncManifest.classify(
+                localChangedFromBaseline: true,
+                remoteChangedFromBaseline: true,
+                sameSize: false,
+                timeDelta: 3600,
+                md5Matches: false,
+                direction: .iCloudToGoogle,
+                moveConflictsAside: true
+            ),
+            .upload
+        )
+        XCTAssertEqual(
+            SyncManifest.classify(
+                localChangedFromBaseline: true,
+                remoteChangedFromBaseline: true,
+                sameSize: true,
+                timeDelta: 3600,
+                md5Matches: true,
+                direction: .bidirectional,
+                moveConflictsAside: true
+            ),
+            .noChange
+        )
+        XCTAssertEqual(
+            SyncManifest.classify(
+                localChangedFromBaseline: true,
+                remoteChangedFromBaseline: true,
+                sameSize: false,
+                timeDelta: -10,
+                md5Matches: false,
+                direction: .bidirectional,
+                moveConflictsAside: false
+            ),
+            .upload
+        )
+        XCTAssertEqual(
+            SyncManifest.classify(
+                localChangedFromBaseline: nil,
+                remoteChangedFromBaseline: nil,
+                sameSize: false,
+                timeDelta: 0,
+                md5Matches: false,
+                direction: .bidirectional,
+                moveConflictsAside: true
+            ),
+            .conflict(remoteWins: true)
+        )
+
+        let entry = SyncManifestEntry(
+            relativePath: "file.bin",
+            remoteID: "r1",
+            remoteModified: t0,
+            remoteSize: 100,
+            remoteMD5: "abc123",
+            localModified: t0,
+            localSize: 100
+        )
+        XCTAssertTrue(SyncManifest.remoteMatchesBaseline(id: "r1", size: 100, modified: t0.addingTimeInterval(1.9), md5: "abc123", baseline: entry))
+        XCTAssertFalse(SyncManifest.remoteMatchesBaseline(id: "r1", size: 100, modified: t0.addingTimeInterval(2.0), md5: "abc123", baseline: entry))
+        XCTAssertTrue(SyncManifest.localMatchesBaseline(size: 100, modified: t0.addingTimeInterval(1.9), baseline: entry))
+        XCTAssertFalse(SyncManifest.localMatchesBaseline(size: 100, modified: t0.addingTimeInterval(2.0), baseline: entry))
+    }
+
     func testAccountMismatchTreatsManifestAsMissing() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-manifest-acct-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -211,6 +306,12 @@ final class SyncManifestTests: XCTestCase {
             // expected
         } else {
             XCTFail("Expected missing on mismatched accountEmail")
+        }
+
+        if case .missing = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync") {
+            // expected fail-closed
+        } else {
+            XCTFail("Expected missing when caller omits account identity for account-owned manifest")
         }
     }
 }

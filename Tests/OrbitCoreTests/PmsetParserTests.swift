@@ -118,4 +118,21 @@ final class PmsetParserTests: XCTestCase {
         XCTAssertEqual(ParsedPmset.parse("sleep 525601\ndisplaysleep 525600").sleepMinutes, "—")
         XCTAssertEqual(ParsedPmset.parse("sleep 525601\ndisplaysleep 525600").displaySleepMinutes, "525600 min")
     }
+
+    func testStrictDigitsUPSAndSnapshotValidation() {
+        XCTAssertEqual(ParsedPmset.parse("UPS Power:\n sleep 5\n womp 1\n"), ParsedPmset())
+        XCTAssertEqual(ParsedPmset.parse("AC Power:\n sleep +10\n disksleep -0\n displaysleep 0\n").sleepMinutes, "—")
+        XCTAssertEqual(ParsedPmset.parse("AC Power:\n sleep +10\n disksleep -0\n displaysleep 0\n").diskSleepMinutes, "—")
+        XCTAssertEqual(ParsedPmset.parse("AC Power:\n sleep 0\n disksleep 0\n displaysleep 0\n").diskSleepMinutes, "Never")
+        XCTAssertEqual(ParsedPmset.parse("AC Power:\n sleep 0\n disksleep 0\n displaysleep 0\n").displaySleepMinutes, "Never")
+
+        XCTAssertNil(PmsetACSnapshot.parseCustomOutput("AC Power:\n sleep +10\n"))
+        XCTAssertNil(PmsetACSnapshot.parseCustomOutput("AC Power:\n womp 2\n autorestart yes\n"))
+        XCTAssertNil(PmsetACSnapshot.parseCustomOutput("AC Power:\n sleep 525601\n"))
+        XCTAssertNil(PmsetACSnapshot.parseCustomOutput("AC Power:\n"))
+        XCTAssertNil(PmsetACSnapshot.parseCustomOutput("UPS Power:\n sleep 5\n"))
+        XCTAssertNil(PmsetACSnapshot(disksleep: -1).restoreArguments())
+        XCTAssertNil(PmsetACSnapshot(displaysleep: 525_601).restoreArguments())
+        XCTAssertNil(PmsetACSnapshot(autorestart: 2).restoreArguments())
+    }
 }

@@ -61,9 +61,9 @@ struct OrbitApp: App {
     init() {
         let createdStore = OrbitStore()
         _store = StateObject(wrappedValue: createdStore)
-        appDelegate.confirmTerminate = {
+        appDelegate.confirmTerminate = { [weak createdStore] in
             MainActor.assumeIsolated {
-                guard let message = createdStore.quitConfirmationMessage() else { return true }
+                guard let message = createdStore?.quitConfirmationMessage() else { return true }
                 NSApp.activate()
                 let alert = NSAlert()
                 alert.messageText = "Quit Orbit?"
@@ -75,9 +75,14 @@ struct OrbitApp: App {
                 return alert.runModal() == .alertSecondButtonReturn
             }
         }
-        appDelegate.onTerminate = {
+        appDelegate.onTerminate = { [weak createdStore] in
             MainActor.assumeIsolated {
-                createdStore.shutdown()
+                createdStore?.shutdown()
+            }
+        }
+        appDelegate.onOpenMainWindow = { [weak createdStore] in
+            MainActor.assumeIsolated {
+                createdStore?.requestOpenMainWindow()
             }
         }
     }
@@ -108,6 +113,29 @@ struct OrbitApp: App {
                     NSApp.activate()
                 }
                 .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandMenu("Navigate") {
+                Button("Overview") { store.requestOpenMainWindow(tab: .overview) }
+                    .keyboardShortcut("1", modifiers: .command)
+                Divider()
+                Button("Cloud Sync") { store.requestOpenMainWindow(tab: .tool(.cloudSync)) }
+                    .keyboardShortcut("2", modifiers: .command)
+                Button("Keep Awake") { store.requestOpenMainWindow(tab: .tool(.power)) }
+                    .keyboardShortcut("3", modifiers: .command)
+                Button("Upgrades") { store.requestOpenMainWindow(tab: .tool(.upgrade)) }
+                    .keyboardShortcut("4", modifiers: .command)
+                Button("Cleaner") { store.requestOpenMainWindow(tab: .tool(.cleaner)) }
+                    .keyboardShortcut("5", modifiers: .command)
+                Divider()
+                Button("Activity Log") { store.requestOpenMainWindow(tab: .activity) }
+                    .keyboardShortcut("6", modifiers: .command)
+                Button("Settings") { store.requestOpenMainWindow(tab: .settings) }
+                    .keyboardShortcut("7", modifiers: .command)
+                Divider()
+                Button("Refresh Active View") {
+                    store.refreshActiveTool()
+                }
+                .keyboardShortcut("r", modifiers: .command)
             }
             CommandGroup(replacing: .help) {
                 Button("Orbit Help on GitHub") {

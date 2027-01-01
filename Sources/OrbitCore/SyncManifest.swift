@@ -207,16 +207,22 @@ public struct SyncManifest: Codable, Equatable, Sendable {
                   manifest.localRootPath == expectedLocalRootPath else {
                 return .missing
             }
-            if let expectedAccountID, !expectedAccountID.isEmpty,
-               let storedID = manifest.accountID, !storedID.isEmpty {
-                guard storedID == expectedAccountID else {
+            let hasStoredID = manifest.accountID.map { !$0.isEmpty } ?? false
+            let hasStoredEmail = manifest.accountEmail.map { !$0.isEmpty } ?? false
+            let hasExpectedID = expectedAccountID.map { !$0.isEmpty } ?? false
+            let hasExpectedEmail = expectedAccountEmail.map { !$0.isEmpty } ?? false
+
+            if hasExpectedID, hasStoredID {
+                guard manifest.accountID == expectedAccountID else {
                     return .missing
                 }
-            } else if let expectedAccountEmail, !expectedAccountEmail.isEmpty,
-                      let storedEmail = manifest.accountEmail, !storedEmail.isEmpty {
-                guard storedEmail.caseInsensitiveCompare(expectedAccountEmail) == .orderedSame else {
+            } else if hasExpectedEmail, hasStoredEmail {
+                guard manifest.accountEmail?.caseInsensitiveCompare(expectedAccountEmail!) == .orderedSame else {
                     return .missing
                 }
+            } else if (hasStoredID || hasStoredEmail) && !hasExpectedID && !hasExpectedEmail {
+                // Fail closed: never reuse an account-owned baseline when the current account identity is unknown.
+                return .missing
             }
             return .loaded(manifest)
         } catch {

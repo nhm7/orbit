@@ -465,6 +465,15 @@ final class UpgradeService: ObservableObject {
                 guard !Task.isCancelled else { return false }
                 // Re-check power and user toggles after softwareupdate --list finishes.
                 shouldAutoDownloadMacOS = wantsDownload && canAutoDownloadNow()
+                if wantsDownload && !shouldAutoDownloadMacOS {
+                    let reminderCfg = await self.sendMacOSWaitingReminderIfNeeded(config: cfg, label: self.pendingMacOSUpdateLabel, days: self.macOSUpdateDaysSeen)
+                    if reminderCfg != cfg {
+                        cfg = reminderCfg
+                        self.activeConfig.lastNotifiedMacOSUpdateLabel = reminderCfg.lastNotifiedMacOSUpdateLabel
+                        self.activeConfig.lastNotifiedMacOSUpdateAt = reminderCfg.lastNotifiedMacOSUpdateAt
+                        self.onConfigPersist?(self.activeConfig)
+                    }
+                }
                 if let warning {
                     checkWarnings.append(warning)
                     OrbitLogger.shared.log(.warning, category: "Upgrades", warning)
@@ -484,8 +493,16 @@ final class UpgradeService: ObservableObject {
 
             if shouldAutoDownloadMacOS {
                 startedMacOSDownload = true
-                await self.performMacOSUpdateDownload(label: self.pendingMacOSUpdateLabel, openSettingsOnFailure: false)
-                if Task.isCancelled { return false }
+                let downloaded = await self.performMacOSUpdateDownload(label: self.pendingMacOSUpdateLabel, openSettingsOnFailure: false, runID: runID)
+                if Task.isCancelled || self.activeRunID != runID { return false }
+                if !downloaded {
+                    let reminderCfg = await self.sendMacOSWaitingReminderIfNeeded(config: self.activeConfig, label: self.pendingMacOSUpdateLabel, days: self.macOSUpdateDaysSeen)
+                    if reminderCfg != self.activeConfig {
+                        self.activeConfig.lastNotifiedMacOSUpdateLabel = reminderCfg.lastNotifiedMacOSUpdateLabel
+                        self.activeConfig.lastNotifiedMacOSUpdateAt = reminderCfg.lastNotifiedMacOSUpdateAt
+                        self.onConfigPersist?(self.activeConfig)
+                    }
+                }
             }
 
             let scoped = self.enabledItems
@@ -507,6 +524,10 @@ final class UpgradeService: ObservableObject {
         let cfg = config ?? activeConfig
         guard !isRunning else { return }
         if !ignoreBattery && cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
+            if isScheduled || automatic {
+                OrbitLogger.shared.log(.info, category: "Upgrades", "Skipped scheduled upgrade while on battery")
+                return
+            }
             statusIsWarning = true
             statusMessage = "Plug in your Mac to install updates, or turn off \"Only run scheduled checks and installs when plugged into power\"."
             health = .warning("On battery")
@@ -638,7 +659,7 @@ final class UpgradeService: ObservableObject {
                     self.updateHealthFromItems()
                 }
             }
-            await self.performMacOSUpdateDownload(label: self.pendingMacOSUpdateLabel, openSettingsOnFailure: true)
+            _ = await self.performMacOSUpdateDownload(label: self.pendingMacOSUpdateLabel, openSettingsOnFailure: true, runID: runID)
         }
         activeRunCancel = { task.cancel() }
         await withTaskCancellationHandler {
@@ -648,7 +669,8 @@ final class UpgradeService: ObservableObject {
         }
     }
 
-    private func performMacOSUpdateDownload(label: String?, openSettingsOnFailure: Bool) async {
+    @discardableResult
+    private func performMacOSUpdateDownload(label: String?, openSettingsOnFailure: Bool, runID: UUID) async -> Bool {
         let previousAttempt = activeConfig.lastMacOSDownloadAttemptAt
         var cfg = activeConfig
         cfg.lastMacOSDownloadAttemptAt = Date()
@@ -669,12 +691,15 @@ final class UpgradeService: ObservableObject {
         }
         let result = await ProcessRunner.run("/usr/sbin/softwareupdate", arguments: args, timeout: 3600)
         if Task.isCancelled {
-            var reverted = activeConfig
-            reverted.lastMacOSDownloadAttemptAt = previousAttempt
-            activeConfig = reverted
-            onConfigPersist?(reverted)
-            return
+            if activeRunID == runID {
+                var reverted = activeConfig
+                reverted.lastMacOSDownloadAttemptAt = previousAttempt
+                activeConfig = reverted
+                onConfigPersist?(reverted)
+            }
+            return false
         }
+        guard activeRunID == runID else { return false }
         if result.succeeded {
             if let label {
                 var updated = activeConfig
@@ -691,6 +716,7 @@ final class UpgradeService: ObservableObject {
                 enabled: notificationsEnabledProvider?() ?? false,
                 identifier: "dev.nhm7.orbit.macos-update"
             )
+            return true
         } else {
             let msg = openSettingsOnFailure
                 ? "Couldn't download automatically — opening System Settings instead."
@@ -700,6 +726,7 @@ final class UpgradeService: ObservableObject {
             if openSettingsOnFailure {
                 openMacOSSoftwareUpdateSettings()
             }
+            return false
         }
     }
 
@@ -848,6 +875,9 @@ final class UpgradeService: ObservableObject {
     private func checkGlobalNpm(cooldownHours: Int) async -> ([UpgradeItem], String?) {
         guard ProcessRunner.resolveExecutable("npm") != nil else { return ([], nil) }
         let res = await ProcessRunner.run("npm", arguments: ["outdated", "-g", "--json"], timeout: 60)
+        guard res.exitCode == 0 || res.exitCode == 1 else {
+            return ([], "Couldn't check npm updates.")
+        }
         if res.succeeded && res.stdout.isEmpty {
             return ([], nil)
         }
@@ -1061,7 +1091,10 @@ final class UpgradeService: ObservableObject {
     ) -> UpgradeItem? {
         let now = Date()
         let latestDate = datedVersions.first(where: { $0.version == latestVersion || UpgradePolicy.compareVersions($0.version, latestVersion) == 0 })?.publishedAt
-        if let safe = UpgradePolicy.selectSafeVersion(datedVersions: datedVersions, currentVersion: currentVersion, cooldownHours: cooldownHours, latestVersion: latestVersion, now: now) {
+        let clampedDates: [(version: String, publishedAt: Date)] = cooldownHours <= 0
+            ? datedVersions.map { ($0.version, min($0.publishedAt, now)) }
+            : datedVersions
+        if let safe = UpgradePolicy.selectSafeVersion(datedVersions: clampedDates, currentVersion: currentVersion, cooldownHours: cooldownHours, latestVersion: latestVersion, now: now) {
             return UpgradeItem(
                 id: id,
                 source: source,
@@ -1093,11 +1126,45 @@ final class UpgradeService: ObservableObject {
 
     // MARK: - macOS Updates
 
+    private func sendMacOSWaitingReminderIfNeeded(config: UpgradeConfig, label: String?, days: Int) async -> UpgradeConfig {
+        var cfg = config
+        guard let label, days >= activeConfig.macOSReminderDays else { return cfg }
+        let now = Date()
+        let alreadyNotifiedRecently: Bool
+        if cfg.lastNotifiedMacOSUpdateLabel == label, let last = cfg.lastNotifiedMacOSUpdateAt {
+            if last > now {
+                cfg.lastNotifiedMacOSUpdateAt = now
+                alreadyNotifiedRecently = true
+            } else {
+                alreadyNotifiedRecently = now.timeIntervalSince(last) < 86_400
+            }
+        } else {
+            alreadyNotifiedRecently = false
+        }
+        if !alreadyNotifiedRecently {
+            let dayWord = days == 1 ? "day" : "days"
+            let delivered = await NotificationService.shared.send(
+                title: "macOS Update Waiting",
+                body: "\(label) has been available for \(days) \(dayWord).",
+                enabled: notificationsEnabledProvider?() ?? false,
+                identifier: "dev.nhm7.orbit.macos-update"
+            )
+            if delivered {
+                cfg.lastNotifiedMacOSUpdateLabel = label
+                cfg.lastNotifiedMacOSUpdateAt = Date()
+            }
+        }
+        return cfg
+    }
+
     private func checkMacOS(config: UpgradeConfig, allowAutoDownload: Bool) async -> (UpgradeConfig, Bool, String?) {
         var cfg = config
         let res = await ProcessRunner.run("/usr/sbin/softwareupdate", arguments: ["--list"], timeout: 60)
         guard res.succeeded else {
             return (cfg, false, "Couldn't check macOS updates.")
+        }
+        guard !Task.isCancelled else {
+            return (cfg, false, nil)
         }
         guard let label = UpgradePolicy.parseMacOSUpdateLabel(from: res.stdout) else {
             pendingMacOSUpdateLabel = nil
@@ -1129,8 +1196,9 @@ final class UpgradeService: ObservableObject {
 
         let days = max(0, Calendar.current.dateComponents([.day], from: firstSeen, to: now).day ?? 0)
         macOSUpdateDaysSeen = days
+        let reminderDays = activeConfig.macOSReminderDays
 
-        if allowAutoDownload && days >= cfg.macOSReminderDays && cfg.autoInitiateMacOSUpdate {
+        if allowAutoDownload && days >= reminderDays && activeConfig.autoInitiateMacOSUpdate {
             let alreadyDownloaded = cfg.lastDownloadedMacOSUpdateLabel == label
             let attemptedRecently: Bool
             if let lastAttempt = cfg.lastMacOSDownloadAttemptAt {
@@ -1149,32 +1217,7 @@ final class UpgradeService: ObservableObject {
             }
         }
 
-        if days >= cfg.macOSReminderDays {
-            let alreadyNotifiedRecently: Bool
-            if cfg.lastNotifiedMacOSUpdateLabel == label, let last = cfg.lastNotifiedMacOSUpdateAt {
-                if last > now {
-                    cfg.lastNotifiedMacOSUpdateAt = now
-                    alreadyNotifiedRecently = true
-                } else {
-                    alreadyNotifiedRecently = now.timeIntervalSince(last) < 86_400
-                }
-            } else {
-                alreadyNotifiedRecently = false
-            }
-            if !alreadyNotifiedRecently {
-                let dayWord = days == 1 ? "day" : "days"
-                let delivered = await NotificationService.shared.send(
-                    title: "macOS Update Waiting",
-                    body: "\(label) has been available for \(days) \(dayWord).",
-                    enabled: notificationsEnabledProvider?() ?? false,
-                    identifier: "dev.nhm7.orbit.macos-update"
-                )
-                if delivered {
-                    cfg.lastNotifiedMacOSUpdateLabel = label
-                    cfg.lastNotifiedMacOSUpdateAt = Date()
-                }
-            }
-        }
+        cfg = await sendMacOSWaitingReminderIfNeeded(config: cfg, label: label, days: days)
         return (cfg, false, nil)
     }
 }

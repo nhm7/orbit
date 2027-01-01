@@ -52,8 +52,7 @@ private struct OverviewToolCard: View {
     private var summaryText: String {
         switch tool {
         case .cloudSync:
-            if let summary = store.cloudSync.lastSummary,
-               summary.abortedMessage != nil || summary.errors > 0 || summary.totalChanges > 0 {
+            if let summary = store.cloudSync.lastSummary {
                 return summary.compactDescription
             }
             return tool.subtitle
@@ -63,28 +62,7 @@ private struct OverviewToolCard: View {
             }
             return tool.subtitle
         case .upgrade:
-            let scoped = store.upgrade.enabledItems
-            let failedCount = scoped.filter { if case .failed = $0.status { return true }; return false }.count
-            let ready = store.upgrade.installableEligibleItems.count
-            let waiting = scoped.filter { if case .coolingDown = $0.status { return true }; return false }.count
-            var parts: [String] = []
-            if failedCount > 0 {
-                parts.append(failedCount == 1 ? "1 update failed" : "\(failedCount) updates failed")
-            }
-            if ready > 0 {
-                parts.append("\(ready) update\(ready == 1 ? "" : "s") ready")
-            }
-            if let macLabel = store.upgrade.pendingMacOSUpdateLabel, store.config.upgrade.checkMacOSUpdates {
-                let downloaded = store.upgrade.isMacOSUpdateDownloaded ? " · downloaded" : ""
-                parts.append(parts.isEmpty ? "macOS update: \(macLabel)\(downloaded)" : "macOS update available\(downloaded)")
-            }
-            if !parts.isEmpty {
-                return parts.joined(separator: " · ")
-            }
-            if waiting > 0 {
-                return "\(waiting) update\(waiting == 1 ? "" : "s") still in wait period."
-            }
-            return tool.subtitle
+            return ToolSummaryFormatter.upgradeSummary(store: store, compact: false, fallback: tool.subtitle)
         case .cleaner:
             return ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: tool.subtitle, fallbackWhenEmpty: "No old files found.")
         }

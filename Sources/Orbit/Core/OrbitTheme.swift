@@ -10,58 +10,56 @@ enum OrbitTheme {
     static let cleanerTeal = Color.teal
 
     // Accessible prominent-button fill tints (contrast >= 4.5:1 with white label text in Light & Dark Mode)
-    static let syncButtonTint = Color(nsColor: NSColor(name: nil) { appearance in
-        if isDark(appearance) {
-            return NSColor(srgbRed: 0.14, green: 0.42, blue: 0.88, alpha: 1.0)
-        }
-        return NSColor(srgbRed: 0.08, green: 0.36, blue: 0.78, alpha: 1.0)
-    })
-    static let powerButtonTint = Color(nsColor: NSColor(name: nil) { appearance in
-        if isDark(appearance) {
-            return NSColor(srgbRed: 0.72, green: 0.30, blue: 0.02, alpha: 1.0)
-        }
-        return NSColor(srgbRed: 0.68, green: 0.28, blue: 0.0, alpha: 1.0)
-    })
-    static let upgradeButtonTint = Color(nsColor: NSColor(name: nil) { appearance in
-        if isDark(appearance) {
-            return NSColor(srgbRed: 0.36, green: 0.32, blue: 0.82, alpha: 1.0)
-        }
-        return NSColor(srgbRed: 0.31, green: 0.27, blue: 0.75, alpha: 1.0)
-    })
-    static let cleanerButtonTint = Color(nsColor: NSColor(name: nil) { appearance in
-        if isDark(appearance) {
-            return NSColor(srgbRed: 0.05, green: 0.48, blue: 0.50, alpha: 1.0)
-        }
-        return NSColor(srgbRed: 0.04, green: 0.42, blue: 0.44, alpha: 1.0)
-    })
+    static let syncButtonTint = adaptive(
+        light: (0.08, 0.36, 0.78),
+        dark: (0.14, 0.42, 0.88)
+    )
+    static let powerButtonTint = adaptive(
+        light: (0.68, 0.28, 0.0),
+        dark: (0.72, 0.30, 0.02)
+    )
+    static let upgradeButtonTint = adaptive(
+        light: (0.31, 0.27, 0.75),
+        dark: (0.36, 0.32, 0.82)
+    )
+    static let cleanerButtonTint = adaptive(
+        light: (0.04, 0.42, 0.44),
+        dark: (0.05, 0.48, 0.50)
+    )
+    static let destructiveButtonTint = adaptive(
+        light: (0.70, 0.14, 0.12),
+        dark: (0.72, 0.16, 0.14)
+    )
 
     // Adaptive indigo text token for badges on tinted backgrounds
-    static let upgradeIndigoText = Color(nsColor: NSColor(name: nil) { appearance in
-        if isDark(appearance) {
-            return NSColor(srgbRed: 0.70, green: 0.68, blue: 1.0, alpha: 1.0)
-        }
-        return NSColor(srgbRed: 0.26, green: 0.22, blue: 0.68, alpha: 1.0)
-    })
+    static let upgradeIndigoText = adaptive(
+        light: (0.26, 0.22, 0.68),
+        dark: (0.70, 0.68, 1.0)
+    )
 
     // Semantic status colors (adaptive Light/Dark/High-Contrast for WCAG AA text legibility)
-    static let statusGreen = Color(nsColor: NSColor(name: nil) { appearance in
-        if isDark(appearance) {
-            return NSColor(srgbRed: 0.30, green: 0.85, blue: 0.46, alpha: 1.0)
-        }
-        return NSColor(srgbRed: 0.08, green: 0.45, blue: 0.20, alpha: 1.0)
-    })
-    static let statusAmber = Color(nsColor: NSColor(name: nil) { appearance in
-        if isDark(appearance) {
-            return NSColor(srgbRed: 1.0, green: 0.82, blue: 0.25, alpha: 1.0)
-        }
-        return NSColor(srgbRed: 0.55, green: 0.36, blue: 0.0, alpha: 1.0)
-    })
-    static let alertCoral = Color(nsColor: NSColor(name: nil) { appearance in
-        if isDark(appearance) {
-            return NSColor(srgbRed: 1.0, green: 0.42, blue: 0.38, alpha: 1.0)
-        }
-        return NSColor(srgbRed: 0.70, green: 0.14, blue: 0.12, alpha: 1.0)
-    })
+    static let statusGreen = adaptive(
+        light: (0.08, 0.45, 0.20),
+        dark: (0.30, 0.85, 0.46)
+    )
+    static let statusAmber = adaptive(
+        light: (0.55, 0.36, 0.0),
+        dark: (1.0, 0.82, 0.25)
+    )
+    static let alertCoral = adaptive(
+        light: (0.70, 0.14, 0.12),
+        dark: (1.0, 0.44, 0.40)
+    )
+
+    private static func adaptive(
+        light: (CGFloat, CGFloat, CGFloat),
+        dark: (CGFloat, CGFloat, CGFloat)
+    ) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let rgb = isDark(appearance) ? dark : light
+            return NSColor(srgbRed: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1.0)
+        })
+    }
 
     private static func isDark(_ appearance: NSAppearance) -> Bool {
         let match = appearance.bestMatch(from: [

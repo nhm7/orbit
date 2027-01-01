@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct MainWindowView: View {
     @EnvironmentObject private var store: OrbitStore
@@ -25,6 +26,18 @@ struct MainWindowView: View {
                                 ProgressView()
                                     .controlSize(.mini)
                                     .scaleEffect(0.75)
+                                    .help(health.label)
+                                    .accessibilityHidden(true)
+                            } else if case .warning = health {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(health.color)
+                                    .help(health.label)
+                                    .accessibilityHidden(true)
+                            } else if case .error = health {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(health.color)
                                     .help(health.label)
                                     .accessibilityHidden(true)
                             } else if health != .off {
@@ -57,15 +70,25 @@ struct MainWindowView: View {
                         Color.clear
                             .frame(height: 0)
                             .id("detail-top")
-                        if ConfigStore.readOnlyDueToFailedBackup {
+                        if let readOnlyMessage = store.configReadOnlyMessage {
                             HStack(spacing: 8) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(OrbitTheme.statusAmber)
                                     .accessibilityHidden(true)
-                                Text("Orbit couldn't read or back up config.json, so changes aren't being saved. Check Settings or fix the file in Finder, then relaunch Orbit.")
+                                Text(readOnlyMessage)
                                     .font(.caption)
                                     .foregroundStyle(OrbitTheme.statusAmber)
                                 Spacer()
+                                if store.selectedSidebarItem != .settings {
+                                    Button("Open Settings") {
+                                        store.selectedSidebarItem = .settings
+                                    }
+                                    .controlSize(.small)
+                                }
+                                Button("Show in Finder") {
+                                    NSWorkspace.shared.activateFileViewerSelecting([ConfigStore.configURL])
+                                }
+                                .controlSize(.small)
                             }
                             .padding(.horizontal, OrbitTheme.contentPadding)
                             .padding(.top, 12)

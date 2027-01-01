@@ -106,10 +106,15 @@ public enum UpgradePolicy {
     private static let claudeVersionRegex = try! NSRegularExpression(pattern: #"\b[vV]?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\b"#)
 
     /// Extracts the semantic version string from `claude --version` output.
-    /// Prefers a line mentioning "Claude Code" so leading warning lines never win.
+    /// Skips diagnostic warning/error lines and prefers a line mentioning "Claude Code".
     public static func parseClaudeVersion(from output: String) -> String? {
         let lines = output.split(whereSeparator: { $0.isNewline }).map(String.init)
-        let prioritized = lines.filter { $0.localizedCaseInsensitiveContains("claude code") } + lines.reversed()
+        let nonDiagnostic = lines.filter { line in
+            let lower = line.trimmingCharacters(in: .whitespaces).lowercased()
+            return !lower.hasPrefix("warning:") && !lower.hasPrefix("error:")
+        }
+        let candidates = nonDiagnostic.isEmpty ? lines : nonDiagnostic
+        let prioritized = candidates.filter { $0.localizedCaseInsensitiveContains("claude code") } + candidates.reversed()
         for line in prioritized {
             guard let match = claudeVersionRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
                   match.numberOfRanges >= 2,
@@ -419,15 +424,19 @@ public enum UpgradePolicy {
     private static func prereleaseSegments(_ body: String) -> [(phase: Int, numbers: [Int])]? {
         guard isPrerelease(body) else { return nil }
         let searchText: String
+        let strippedReleasePrefix: Bool
         if let dashIdx = body.firstIndex(of: "-") {
             let prefix = String(body[..<dashIdx])
             if prefix.range(of: pep440PreCheckPattern, options: .regularExpression) != nil {
                 searchText = body
+                strippedReleasePrefix = false
             } else {
                 searchText = String(body[body.index(after: dashIdx)...])
+                strippedReleasePrefix = true
             }
         } else {
             searchText = body
+            strippedReleasePrefix = false
         }
 
         let matches = preTagExtractRegex.matches(in: searchText, range: NSRange(searchText.startIndex..., in: searchText))
@@ -437,6 +446,16 @@ public enum UpgradePolicy {
         }
 
         var segments: [(phase: Int, numbers: [Int])] = []
+        if strippedReleasePrefix,
+           matches[0].numberOfRanges >= 2,
+           let firstTagRange = Range(matches[0].range(at: 1), in: searchText),
+           firstTagRange.lowerBound > searchText.startIndex {
+            let leadText = searchText[..<firstTagRange.lowerBound]
+            let leadNumbers = leadText.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            if !leadNumbers.isEmpty {
+                segments.append((phase: 0, numbers: leadNumbers))
+            }
+        }
         for match in matches where match.numberOfRanges >= 3 {
             guard let tagRange = Range(match.range(at: 1), in: searchText),
                   let numRange = Range(match.range(at: 2), in: searchText) else { continue }

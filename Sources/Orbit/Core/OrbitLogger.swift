@@ -25,7 +25,7 @@ final class OrbitLogger: ObservableObject {
     let logFileURL: URL
     private let maxMemoryEntries = 250
     private let maxFileBytes: off_t = 1_048_576 // 1 MB rolling cap
-    private let queue = DispatchQueue(label: "dev.nhm7.orbit.logger", qos: .background)
+    private let queue = DispatchQueue(label: "dev.nhm7.orbit.logger", qos: .utility)
     private let systemLogger = Logger(subsystem: "dev.nhm7.orbit", category: "OrbitLogger")
     private var markedExists = false
     private let formatter: ISO8601DateFormatter = {
@@ -41,6 +41,18 @@ final class OrbitLogger: ObservableObject {
         let exists = FileManager.default.fileExists(atPath: self.logFileURL.path)
         self.logFileExists = exists
         self.markedExists = exists
+    }
+
+    func refreshLogFileExists() {
+        let exists = FileManager.default.fileExists(atPath: logFileURL.path)
+        queue.async { [weak self] in
+            self?.markedExists = exists
+        }
+        DispatchQueue.main.async {
+            if self.logFileExists != exists {
+                self.logFileExists = exists
+            }
+        }
     }
 
     func log(_ level: LogEntry.Level, category: String, _ message: String) {
@@ -80,7 +92,13 @@ final class OrbitLogger: ObservableObject {
         let dir = logFileURL.deletingLastPathComponent()
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            if let attrs = try? fm.attributesOfItem(atPath: dir.path),
+               attrs[.type] as? FileAttributeType != .typeSymbolicLink {
+                try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            } else {
+                systemLogger.error("Refusing to write orbit.log through a symbolic link directory")
+                return
+            }
         } catch {
             systemLogger.error("Failed to create log directory: \(error.localizedDescription, privacy: .public)")
             return
@@ -94,21 +112,27 @@ final class OrbitLogger: ObservableObject {
         }
 
         var st = stat()
-        if fstat(fd, &st) == 0, st.st_size > maxFileBytes {
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(fd)
+            systemLogger.error("Refusing to write to non-regular orbit.log")
+            return
+        }
+        if st.st_size > maxFileBytes {
             Darwin.close(fd)
             let rotatedURL = dir.appendingPathComponent("orbit.log.1")
-            do {
-                if fm.fileExists(atPath: rotatedURL.path) {
-                    try fm.removeItem(at: rotatedURL)
-                }
-                try fm.moveItem(at: logFileURL, to: rotatedURL)
-            } catch {
-                systemLogger.error("Failed to rotate orbit.log: \(error.localizedDescription, privacy: .public)")
+            if Darwin.rename(logFileURL.path, rotatedURL.path) != 0 {
+                let err = errno
+                systemLogger.error("Failed to rotate orbit.log atomically (errno \(err, privacy: .public))")
             }
             fd = openLogFileDescriptor()
             if fd < 0 {
                 let err = errno
                 systemLogger.error("Failed to reopen orbit.log after rotation (errno \(err, privacy: .public))")
+                return
+            }
+            var reopenedSt = stat()
+            guard fstat(fd, &reopenedSt) == 0, (reopenedSt.st_mode & S_IFMT) == S_IFREG else {
+                Darwin.close(fd)
                 return
             }
         }
@@ -123,21 +147,22 @@ final class OrbitLogger: ObservableObject {
         let line = "[\(formatter.string(from: entry.timestamp))] [\(entry.level.rawValue)] [\(safeCategory)] \(safeMessage)\n"
         guard let data = line.data(using: .utf8) else { return }
 
-        let wroteAll = data.withUnsafeBytes { rawBuffer -> Bool in
-            guard let base = rawBuffer.baseAddress else { return true }
+        let writeResult: (ok: Bool, err: Int32) = data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return (true, 0) }
             var totalWritten = 0
             while totalWritten < rawBuffer.count {
                 let written = Darwin.write(fd, base.advanced(by: totalWritten), rawBuffer.count - totalWritten)
                 if written < 0 {
-                    if errno == EINTR { continue }
-                    return false
+                    let currentErr = errno
+                    if currentErr == EINTR { continue }
+                    return (false, currentErr)
                 }
                 totalWritten += written
             }
-            return true
+            return (true, 0)
         }
 
-        if wroteAll {
+        if writeResult.ok {
             if !markedExists {
                 markedExists = true
                 DispatchQueue.main.async {
@@ -147,8 +172,7 @@ final class OrbitLogger: ObservableObject {
                 }
             }
         } else {
-            let err = errno
-            systemLogger.error("Failed to append to orbit.log (errno \(err, privacy: .public))")
+            systemLogger.error("Failed to append to orbit.log (errno \(writeResult.err, privacy: .public))")
         }
     }
 }
