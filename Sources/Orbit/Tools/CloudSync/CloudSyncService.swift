@@ -678,7 +678,7 @@ final class CloudSyncService: ObservableObject {
     private nonisolated static func performAPISync(
         config: CloudSyncConfig,
         accountEmail: String?,
-        tokenProvider: @Sendable () -> String,
+        tokenProvider: @escaping GoogleDriveClient.TokenProvider,
         tokenRefresher: @escaping GoogleDriveClient.TokenRefresher
     ) async -> (SyncSummary, [String], SyncManifest?) {
         var summary = SyncSummary(wasDryRun: config.dryRun)
@@ -1195,7 +1195,7 @@ final class CloudSyncService: ObservableObject {
         parentID: String,
         existingFileID: String?,
         expectedRemoteModified: Date?,
-        tokenProvider: @Sendable () -> String,
+        tokenProvider: @escaping GoogleDriveClient.TokenProvider,
         tokenRefresher: @escaping GoogleDriveClient.TokenRefresher,
         logs: inout [String]
     ) async throws -> (id: String?, modifiedTime: Date?, md5Checksum: String?, size: Int64?, localStillMatches: Bool) {
