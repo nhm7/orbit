@@ -416,7 +416,7 @@ enum GoogleDriveClient {
 
     // MARK: - Streaming File Operations
 
-    private static func verifyNoSymlinkAncestors(of destination: URL, within rootURL: URL) throws {
+    static func verifyNoSymlinkAncestors(of destination: URL, within rootURL: URL) throws {
         let rootPath = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
         let destParentPath = destination.deletingLastPathComponent().standardizedFileURL.path
         let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
