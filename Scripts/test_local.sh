@@ -83,7 +83,7 @@ fi
 
 echo "==> 5. Checking GitHub Actions workflow YAML"
 if command -v ruby >/dev/null 2>&1; then
-  ruby -ryaml -e 'Dir[".github/workflows/*.{yml,yaml}"].sort.each { |f| d = YAML.load_file(f); raise "Invalid #{f}" unless d.is_a?(Hash) && d["jobs"].is_a?(Hash) && !d["jobs"].empty?; puts "    OK: #{f}" }'
+  ruby -ryaml -e 'files = Dir[".github/workflows/*.{yml,yaml}"].sort; raise "No workflows found" if files.empty?; files.each { |f| d = YAML.safe_load_file(f); raise "Invalid #{f}" unless d.is_a?(Hash) && d["jobs"].is_a?(Hash) && !d["jobs"].empty?; puts "    OK: #{f}" }'
 elif python3 -c "import yaml" >/dev/null 2>&1; then
   python3 - <<'EOF'
 import pathlib, yaml
@@ -255,7 +255,7 @@ bad = 0
 for p in sorted(list(pathlib.Path("Sources").rglob("*.swift")) + list(pathlib.Path("Tests").rglob("*.swift"))):
     bad += scan_swift(p.read_text(encoding="utf-8"), p)
 if bad:
-    sys.exit(bad)
+    sys.exit(1)
 print("    OK: Swift files balanced and clean")
 EOF
 

@@ -47,6 +47,7 @@ enum GoogleAuthError: LocalizedError, Sendable {
 final class GoogleDriveAuth: ObservableObject {
     @Published private(set) var isSignedIn = false
     @Published private(set) var accountEmail: String?
+    @Published private(set) var accountID: String?
     @Published private(set) var isSigningIn = false
 
     private enum Keys {
@@ -56,11 +57,13 @@ final class GoogleDriveAuth: ObservableObject {
         static let refreshToken = "refresh_token"
         static let expiresAt = "expires_at"
         static let email = "account_email"
+        static let accountID = "account_id"
     }
 
     private let scope = "https://www.googleapis.com/auth/drive"
     private var activeListener: NWListener?
     private var activeTimeoutWork: DispatchWorkItem?
+    private var activeSignInCancel: (@Sendable () -> Void)?
     private var refreshTask: Task<String, Error>?
     private var activeRefreshWaiterIDs = Set<UUID>()
     private var refreshGeneration: UInt64 = 0
@@ -75,6 +78,7 @@ final class GoogleDriveAuth: ObservableObject {
 
     init() {
         accountEmail = KeychainStore.load(account: Keys.email)
+        accountID = KeychainStore.load(account: Keys.accountID)
         let hasRefresh: Bool
         switch KeychainStore.loadResult(account: Keys.refreshToken) {
         case .found(let token):
@@ -178,10 +182,6 @@ final class GoogleDriveAuth: ObservableObject {
 
         guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
 
-        guard saveClientCredentials(clientID: trimmedID, clientSecret: trimmedSecret) else {
-            throw GoogleAuthError.keychainWriteFailed
-        }
-
         let token = try await requestToken(params: {
             var p: [String: String] = [
                 "code": code.code,
@@ -195,20 +195,48 @@ final class GoogleDriveAuth: ObservableObject {
         }(), generation: generation, clearOnInvalidGrant: false, clearRefreshIfOmitted: true)
 
         guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
-        accountEmail = nil
-        KeychainStore.delete(account: Keys.email)
-        isSignedIn = true
-        OrbitLogger.shared.log(.info, category: "Cloud Sync", "Signed in to Google Drive")
 
-        Task { @MainActor [weak self] in
-            if let email = await Self.fetchUserEmail(accessToken: token),
-               let self,
-               self.sessionGeneration == generation,
-               self.isSignedIn {
-                self.accountEmail = email
+        guard saveClientCredentials(clientID: trimmedID, clientSecret: trimmedSecret) else {
+            clearTokensOnly()
+            throw GoogleAuthError.keychainWriteFailed
+        }
+
+        accountEmail = nil
+        accountID = nil
+        KeychainStore.delete(account: Keys.email)
+        KeychainStore.delete(account: Keys.accountID)
+        if let identity = await Self.fetchUserIdentity(accessToken: token),
+           generation == sessionGeneration {
+            if let email = identity.email, !email.isEmpty {
+                accountEmail = email
                 KeychainStore.save(email, account: Keys.email)
+            }
+            if let permissionID = identity.permissionID, !permissionID.isEmpty {
+                accountID = permissionID
+                KeychainStore.save(permissionID, account: Keys.accountID)
+            }
+            if let email = identity.email {
                 OrbitLogger.shared.log(.info, category: "Cloud Sync", "Identified Google Drive account (\(email))")
             }
+        }
+        guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
+        isSignedIn = true
+        OrbitLogger.shared.log(.info, category: "Cloud Sync", "Signed in to Google Drive")
+    }
+
+    func ensureAccountIdentityLoaded(accessToken: String) async {
+        guard isSignedIn, (accountEmail == nil || accountID == nil) else { return }
+        let generation = sessionGeneration
+        guard let identity = await Self.fetchUserIdentity(accessToken: accessToken),
+              generation == sessionGeneration,
+              isSignedIn else { return }
+        if let email = identity.email, !email.isEmpty {
+            accountEmail = email
+            KeychainStore.save(email, account: Keys.email)
+        }
+        if let permissionID = identity.permissionID, !permissionID.isEmpty {
+            accountID = permissionID
+            KeychainStore.save(permissionID, account: Keys.accountID)
         }
     }
 
@@ -320,7 +348,9 @@ final class GoogleDriveAuth: ObservableObject {
         KeychainStore.delete(account: Keys.refreshToken)
         KeychainStore.delete(account: Keys.expiresAt)
         KeychainStore.delete(account: Keys.email)
+        KeychainStore.delete(account: Keys.accountID)
         accountEmail = nil
+        accountID = nil
         isSignedIn = false
     }
 
@@ -382,8 +412,8 @@ final class GoogleDriveAuth: ObservableObject {
         return accessToken
     }
 
-    private nonisolated static func fetchUserEmail(accessToken: String) async -> String? {
-        guard let url = URL(string: "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)") else {
+    private nonisolated static func fetchUserIdentity(accessToken: String) async -> (email: String?, permissionID: String?)? {
+        guard let url = URL(string: "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,permissionId)") else {
             return nil
         }
         var request = URLRequest(url: url)
@@ -391,11 +421,15 @@ final class GoogleDriveAuth: ObservableObject {
         guard let (data, response) = try? await session.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let user = json["user"] as? [String: Any],
-              let email = user["emailAddress"] as? String else {
+              let user = json["user"] as? [String: Any] else {
             return nil
         }
-        return email
+        let email = user["emailAddress"] as? String
+        let permissionID = user["permissionId"] as? String
+        if email == nil && permissionID == nil {
+            return nil
+        }
+        return (email, permissionID)
     }
 
     // MARK: - Loopback HTTP Listener (127.0.0.1 ephemeral port)
@@ -422,6 +456,16 @@ final class GoogleDriveAuth: ObservableObject {
             var finish: (@Sendable (Result<(code: String, port: UInt16), Error>) -> Void)?
         }
         let finishState = OSAllocatedUnfairLock<CallbackFinishState>(initialState: CallbackFinishState())
+        activeSignInCancel = {
+            let pendingFinish = finishState.withLock { state -> (@Sendable (Result<(code: String, port: UInt16), Error>) -> Void)? in
+                state.cancelled = true
+                return state.finish
+            }
+            pendingFinish?(.failure(GoogleAuthError.cancelled))
+        }
+        defer {
+            activeSignInCancel = nil
+        }
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -563,20 +607,28 @@ final class GoogleDriveAuth: ObservableObject {
         buffer: Data,
         completion: @escaping @Sendable (String?) -> Void
     ) {
-        if let crlf = buffer.range(of: Data("\r\n".utf8)) {
+        // Wait for the end of HTTP headers (\r\n\r\n) before responding to avoid TCP RST in browsers.
+        if buffer.range(of: Data("\r\n\r\n".utf8)) != nil,
+           let crlf = buffer.range(of: Data("\r\n".utf8)) {
             let lineData = buffer[..<crlf.lowerBound]
             completion(String(data: lineData, encoding: .utf8))
             return
         }
-        guard buffer.count < 8192 else {
-            completion(nil)
+        guard buffer.count < 16_384 else {
+            if let crlf = buffer.range(of: Data("\r\n".utf8)) {
+                completion(String(data: buffer[..<crlf.lowerBound], encoding: .utf8))
+            } else {
+                completion(nil)
+            }
             return
         }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, isComplete, _ in
             if let data, !data.isEmpty {
                 var next = buffer
                 next.append(data)
                 receiveRequestLine(on: connection, buffer: next, completion: completion)
+            } else if isComplete, let crlf = buffer.range(of: Data("\r\n".utf8)) {
+                completion(String(data: buffer[..<crlf.lowerBound], encoding: .utf8))
             } else {
                 completion(nil)
             }
@@ -603,6 +655,9 @@ final class GoogleDriveAuth: ObservableObject {
     private func stopListener() {
         activeTimeoutWork?.cancel()
         activeTimeoutWork = nil
+        let cancelCallback = activeSignInCancel
+        activeSignInCancel = nil
+        cancelCallback?()
         if let listener = activeListener {
             listener.stateUpdateHandler = nil
             listener.newConnectionHandler = nil

@@ -53,13 +53,29 @@ struct MainWindowView: View {
         } detail: {
             ScrollViewReader { proxy in
                 ScrollView {
-                    Color.clear
-                        .frame(height: 0)
-                        .id("detail-top")
-                    detailView
-                        .padding(OrbitTheme.contentPadding)
-                        .frame(maxWidth: 880, alignment: .leading)
-                        .frame(maxWidth: .infinity, alignment: .top)
+                    VStack(spacing: 0) {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("detail-top")
+                        if ConfigStore.readOnlyDueToFailedBackup {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(OrbitTheme.statusAmber)
+                                    .accessibilityHidden(true)
+                                Text("Orbit couldn't read or back up config.json, so changes aren't being saved. Check Settings or fix the file in Finder, then relaunch Orbit.")
+                                    .font(.caption)
+                                    .foregroundStyle(OrbitTheme.statusAmber)
+                                Spacer()
+                            }
+                            .padding(.horizontal, OrbitTheme.contentPadding)
+                            .padding(.top, 12)
+                            .frame(maxWidth: 880, alignment: .leading)
+                        }
+                        detailView
+                            .padding(OrbitTheme.contentPadding)
+                            .frame(maxWidth: 880, alignment: .leading)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .top)
                 }
                 .onChange(of: store.selectedSidebarItem) { _, _ in
                     proxy.scrollTo("detail-top", anchor: .top)

@@ -9,7 +9,7 @@ public enum UpgradePolicy {
     /// Background installs are limited to sources that can install a selected version.
     /// Claude Code stays manual until its installation method can be identified reliably.
     public static func canInstallAutomatically(sourceID: String, targetVersion: String?) -> Bool {
-        guard let targetVersion, !targetVersion.isEmpty else { return false }
+        guard let targetVersion, isSafeVersion(targetVersion) else { return false }
         return sourceID == "npmGlobal" || sourceID == "uvTools"
     }
 
@@ -38,7 +38,8 @@ public enum UpgradePolicy {
         if elapsedHours >= requiredHours {
             return .eligible
         }
-        let remaining = max(1, Int(ceil(requiredHours - elapsedHours)))
+        let rawRemaining = ceil(requiredHours - elapsedHours)
+        let remaining = rawRemaining >= Double(Int.max) ? Int.max : max(1, Int(rawRemaining))
         return .coolingDown(hoursRemaining: remaining)
     }
 
@@ -53,12 +54,13 @@ public enum UpgradePolicy {
     ) -> String? {
         let cutoff = now.addingTimeInterval(-(Double(max(0, cooldownHours)) * 3600.0))
         return datedVersions
-            .filter {
-                !isPrerelease($0.version)
-                    && isSafeVersion($0.version)
-                    && $0.publishedAt <= cutoff
-                    && compareVersions($0.version, currentVersion) > 0
-                    && (latestVersion == nil || compareVersions($0.version, latestVersion!) <= 0)
+            .filter { entry in
+                let withinLatest = latestVersion.map { compareVersions(entry.version, $0) <= 0 } ?? true
+                return !isPrerelease(entry.version)
+                    && isSafeVersion(entry.version)
+                    && entry.publishedAt <= cutoff
+                    && compareVersions(entry.version, currentVersion) > 0
+                    && withinLatest
             }
             .sorted { compareVersions($0.version, $1.version) > 0 }
             .first?
@@ -92,10 +94,10 @@ public enum UpgradePolicy {
         if lower.contains("/node_modules/@anthropic-ai/claude-code/") {
             return .npm
         }
-        if lower.contains("/caskroom/claude-code/") {
+        if lower.contains("/caskroom/claude-code/") || lower.contains("/caskroom/claude-code@") {
             return .homebrewCask
         }
-        if lower.contains("/.local/share/claude/versions/") || lower.contains("/.local/bin/claude") {
+        if lower.contains("/.local/share/claude/versions/") || lower.hasSuffix("/.local/bin/claude") {
             return .native
         }
         return .unknown
@@ -244,6 +246,8 @@ public enum UpgradePolicy {
         }
         let basePart = spec.split(separator: "[", maxSplits: 1).first.map(String.init) ?? spec
         guard !basePart.isEmpty else { return false }
+        let atCheck = basePart.hasPrefix("@") ? basePart.dropFirst() : basePart[...]
+        guard !atCheck.contains("@") else { return false }
         let segments = basePart.split(separator: "/", omittingEmptySubsequences: false)
         for segment in segments {
             guard !segment.isEmpty, segment != ".", segment != ".." else { return false }

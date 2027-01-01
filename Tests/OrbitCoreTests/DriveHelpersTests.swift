@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import OrbitCore
 
@@ -174,8 +175,26 @@ final class DriveHelpersTests: XCTestCase {
         XCTAssertNil(DriveHelpers.parseUploadedRangeEnd("bytes=0-abc"))
         XCTAssertNil(DriveHelpers.parseUploadedRangeEnd("bytes=0-\u{0661}"))
 
-        XCTAssertNotNil(DriveHelpers.parseRFC3339("2026-12-31T12:00:00+02:00"))
-        XCTAssertNotNil(DriveHelpers.parseRFC3339("2026-12-31T12:00:00.5-05:30"))
+        XCTAssertEqual(
+            DriveHelpers.parseRFC3339("2026-12-31T12:00:00+02:00")?.timeIntervalSince1970,
+            DriveHelpers.parseRFC3339("2026-12-31T10:00:00Z")?.timeIntervalSince1970
+        )
+        let parsedOffset = DriveHelpers.parseRFC3339("2026-12-31T12:00:00.5-05:30")
+        let parsedUTC = DriveHelpers.parseRFC3339("2026-12-31T17:30:00.5Z")
+        XCTAssertNotNil(parsedOffset)
+        XCTAssertNotNil(parsedUTC)
+        if let parsedOffset, let parsedUTC {
+            XCTAssertEqual(parsedOffset.timeIntervalSince1970, parsedUTC.timeIntervalSince1970, accuracy: 0.001)
+        }
         XCTAssertNil(DriveHelpers.parseRFC3339("2026-12-31T12:00:00.Z"))
+
+        let tempBase = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-icloud-sym-\(UUID().uuidString)", isDirectory: true)
+        let fakeCloud = tempBase.appendingPathComponent("com~apple~CloudDocs", isDirectory: true)
+        let symlink = tempBase.appendingPathComponent("icloud-link", isDirectory: true)
+        try? FileManager.default.createDirectory(at: fakeCloud, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+        if (try? FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: fakeCloud)) != nil {
+            XCTAssertTrue(DriveHelpers.isEntireICloudDrive(path: symlink.path))
+        }
     }
 }

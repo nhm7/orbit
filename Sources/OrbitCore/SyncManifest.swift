@@ -61,6 +61,7 @@ public struct SyncManifest: Codable, Equatable, Sendable {
     public var rootFolderID: String
     public var localRootPath: String
     public var accountEmail: String?
+    public var accountID: String?
     public var updatedAt: Date
     public var entries: [String: SyncManifestEntry]
 
@@ -69,6 +70,7 @@ public struct SyncManifest: Codable, Equatable, Sendable {
         rootFolderID: String,
         localRootPath: String,
         accountEmail: String? = nil,
+        accountID: String? = nil,
         updatedAt: Date = Date(),
         entries: [String: SyncManifestEntry] = [:]
     ) {
@@ -76,6 +78,7 @@ public struct SyncManifest: Codable, Equatable, Sendable {
         self.rootFolderID = rootFolderID
         self.localRootPath = localRootPath
         self.accountEmail = accountEmail
+        self.accountID = accountID
         self.updatedAt = updatedAt
         self.entries = entries
     }
@@ -168,7 +171,9 @@ public struct SyncManifest: Codable, Equatable, Sendable {
     public static func load(
         from url: URL,
         expectedRootFolderID: String,
-        expectedLocalRootPath: String
+        expectedLocalRootPath: String,
+        expectedAccountID: String? = nil,
+        expectedAccountEmail: String? = nil
     ) -> SyncManifestLoadResult {
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else {
@@ -201,6 +206,17 @@ public struct SyncManifest: Codable, Equatable, Sendable {
             guard manifest.rootFolderID == expectedRootFolderID,
                   manifest.localRootPath == expectedLocalRootPath else {
                 return .missing
+            }
+            if let expectedAccountID, !expectedAccountID.isEmpty,
+               let storedID = manifest.accountID, !storedID.isEmpty {
+                guard storedID == expectedAccountID else {
+                    return .missing
+                }
+            } else if let expectedAccountEmail, !expectedAccountEmail.isEmpty,
+                      let storedEmail = manifest.accountEmail, !storedEmail.isEmpty {
+                guard storedEmail.caseInsensitiveCompare(expectedAccountEmail) == .orderedSame else {
+                    return .missing
+                }
             }
             return .loaded(manifest)
         } catch {

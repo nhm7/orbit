@@ -85,4 +85,12 @@ final class SyncRulesTests: XCTestCase {
             XCTAssertTrue(SyncRules.isConflictCopy(name: copyURL.lastPathComponent), copyURL.lastPathComponent)
         }
     }
+
+    func testUnicodeNormalizedExcludePatterns() {
+        let nfc = "Büro"
+        let nfd = "Bu\u{0308}ro"
+        XCTAssertTrue(SyncRules.shouldExclude(name: nfd, patterns: [nfc]))
+        XCTAssertTrue(SyncRules.shouldExclude(name: nfc, patterns: [nfd]))
+        XCTAssertTrue(SyncRules.shouldExclude(name: "Cafe\u{0301}.tmp", patterns: ["café.*"]))
+    }
 }

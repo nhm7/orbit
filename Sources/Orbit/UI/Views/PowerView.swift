@@ -27,14 +27,17 @@ struct PowerView: View {
                             Text(store.power.activeSummary)
                                 .font(.subheadline.weight(.medium))
                             if let until = store.power.activeUntil {
-                                if until > Date() {
-                                    Text("Turns off in \(until, style: .relative) (\(until.formatted(date: .abbreviated, time: .shortened))).")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Text("Turning off shortly…")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                TimelineView(.periodic(from: .now, by: 1)) { context in
+                                    if until > context.date {
+                                        Text("Turns off in \(until, style: .relative) (\(until.formatted(date: .abbreviated, time: .shortened))).")
+                                            .font(.caption)
+                                            .monospacedDigit()
+                                            .foregroundStyle(.secondary)
+                                    } else {
+                                        Text("Turning off shortly…")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             } else if store.power.isAsserting {
                                 Text("Works as long as Orbit is running.")
@@ -194,13 +197,19 @@ struct PowerView: View {
                         }
 
                         if let feedback = store.power.systemProfileFeedback {
+                            let iconName = store.power.systemProfileIsError
+                                ? "exclamationmark.circle.fill"
+                                : (store.power.systemProfileWasCancelled ? "info.circle" : "checkmark.circle")
+                            let tint: Color = store.power.systemProfileIsError
+                                ? OrbitTheme.alertCoral
+                                : (store.power.systemProfileWasCancelled ? .secondary : OrbitTheme.statusGreen)
                             HStack(spacing: 6) {
-                                Image(systemName: store.power.systemProfileIsError ? "exclamationmark.circle.fill" : "checkmark.circle")
-                                    .foregroundStyle(store.power.systemProfileIsError ? OrbitTheme.alertCoral : OrbitTheme.statusGreen)
+                                Image(systemName: iconName)
+                                    .foregroundStyle(tint)
                                     .accessibilityHidden(true)
                                 Text(feedback)
                                     .font(.caption)
-                                    .foregroundStyle(store.power.systemProfileIsError ? OrbitTheme.alertCoral : OrbitTheme.statusGreen)
+                                    .foregroundStyle(tint)
                                     .textSelection(.enabled)
                             }
                         }

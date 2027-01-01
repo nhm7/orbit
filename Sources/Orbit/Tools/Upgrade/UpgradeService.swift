@@ -235,6 +235,11 @@ final class UpgradeService: ObservableObject {
     var onConfigPersist: ((UpgradeConfig) -> Void)?
     var notificationsEnabledProvider: (() -> Bool)?
 
+    func clearStatusMessage() {
+        statusMessage = nil
+        statusIsWarning = false
+    }
+
     private let scheduler = EnergyScheduler()
     private var activeRunCancel: (@Sendable () -> Void)?
     private var activeRunID: UUID?
@@ -246,7 +251,7 @@ final class UpgradeService: ObservableObject {
 
     private static let maxConcurrentRegistryRequests = 4
 
-    private static let httpSession: URLSession = {
+    private nonisolated static let httpSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 40
@@ -536,6 +541,7 @@ final class UpgradeService: ObservableObject {
                 if Task.isCancelled || self.activeRunID != runID { break }
                 let item = self.items[idx]
                 guard case .eligible = item.status else { continue }
+                guard self.isInstallableItem(item) else { continue }
                 if automatic && (!self.isEnabled || !self.activeConfig.autoUpgradeEnabled) { break }
                 guard UpgradePolicy.shouldInstall(sourceID: item.source.rawValue, enabledSourceIDs: self.activeConfig.enabledSourceIDs,
                                                   automatic: automatic, targetVersion: item.targetVersion) else { continue }
@@ -643,6 +649,7 @@ final class UpgradeService: ObservableObject {
     }
 
     private func performMacOSUpdateDownload(label: String?, openSettingsOnFailure: Bool) async {
+        let previousAttempt = activeConfig.lastMacOSDownloadAttemptAt
         var cfg = activeConfig
         cfg.lastMacOSDownloadAttemptAt = Date()
         activeConfig = cfg
@@ -650,13 +657,24 @@ final class UpgradeService: ObservableObject {
 
         health = .working("Downloading macOS update…")
         let args: [String]
-        if let label, !label.isEmpty, !label.hasPrefix("-") {
+        let hasSafeLabel = label.map { raw in
+            !raw.isEmpty
+                && !raw.hasPrefix("-")
+                && !raw.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+        } ?? false
+        if hasSafeLabel, let label {
             args = ["--download", label]
         } else {
             args = ["--download", "--recommended"]
         }
         let result = await ProcessRunner.run("/usr/sbin/softwareupdate", arguments: args, timeout: 3600)
-        if Task.isCancelled { return }
+        if Task.isCancelled {
+            var reverted = activeConfig
+            reverted.lastMacOSDownloadAttemptAt = previousAttempt
+            activeConfig = reverted
+            onConfigPersist?(reverted)
+            return
+        }
         if result.succeeded {
             if let label {
                 var updated = activeConfig
@@ -888,7 +906,7 @@ final class UpgradeService: ObservableObject {
             current = knownCurrent
         } else {
             guard ProcessRunner.resolveExecutable("npm") != nil else { return (nil, true) }
-            let listRes = await ProcessRunner.run("npm", arguments: ["list", "-g", name, "--depth=0", "--json"], timeout: 20)
+            let listRes = await ProcessRunner.run("npm", arguments: ["list", "-g", "--depth=0", "--json", "--", name], timeout: 20)
             guard let data = listRes.stdout.data(using: .utf8),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let deps = json["dependencies"] as? [String: [String: Any]],
@@ -907,16 +925,17 @@ final class UpgradeService: ObservableObject {
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let distTags = json["dist-tags"] as? [String: String],
                   let latest = distTags["latest"],
-                  let times = json["time"] as? [String: Any] else {
+                  UpgradePolicy.isSafeVersion(latest),
+                  let times = json["time"] as? [String: Any],
+                  let publishedVersions = json["versions"] as? [String: Any] else {
                 return (nil, true)
             }
-            let publishedVersions = json["versions"] as? [String: Any]
             guard UpgradePolicy.compareVersions(latest, current) > 0 else { return (nil, false) }
             let datedVersions: [(version: String, publishedAt: Date)] = times.compactMap { version, rawDate in
-                let isDeprecated = (publishedVersions?[version] as? [String: Any])?["deprecated"] != nil
                 guard version != "created", version != "modified", version != "unpublished",
                       let dateStr = rawDate as? String,
-                      (publishedVersions == nil || (publishedVersions?[version] != nil && !isDeprecated)),
+                      let versionMeta = publishedVersions[version] as? [String: Any],
+                      ((versionMeta["deprecated"] as? String)?.isEmpty ?? true),
                       UpgradePolicy.compareVersions(version, current) > 0,
                       UpgradePolicy.compareVersions(version, latest) <= 0,
                       !UpgradePolicy.isPrerelease(version),
@@ -958,6 +977,7 @@ final class UpgradeService: ObservableObject {
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let info = json["info"] as? [String: Any],
                   let latest = info["version"] as? String,
+                  UpgradePolicy.isSafeVersion(latest),
                   let releases = json["releases"] as? [String: [[String: Any]]] else {
                 return (nil, true)
             }

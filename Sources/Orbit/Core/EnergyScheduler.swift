@@ -86,9 +86,10 @@ final class PowerSourceMonitor {
         let retained = Unmanaged.passRetained(weakBox)
         let callback: IOPowerSourceCallbackType = { context in
             guard let context else { return }
-            let box = Unmanaged<WeakBox>.fromOpaque(context).takeUnretainedValue()
+            let retainedBox = Unmanaged<WeakBox>.fromOpaque(context).retain()
             let isAC = EnergyScheduler.isOnACPower()
             DispatchQueue.main.async {
+                let box = retainedBox.takeRetainedValue()
                 box.monitor?.onChange(isAC)
             }
         }

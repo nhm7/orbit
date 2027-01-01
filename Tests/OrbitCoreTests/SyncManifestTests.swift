@@ -179,4 +179,38 @@ final class SyncManifestTests: XCTestCase {
             .download
         )
     }
+
+    func testAccountMismatchTreatsManifestAsMissing() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-manifest-acct-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("m.json")
+        let manifest = SyncManifest(
+            rootFolderID: "root",
+            localRootPath: "/tmp/sync",
+            accountEmail: "alice@example.com",
+            accountID: "perm-alice",
+            updatedAt: t0
+        )
+        try manifest.save(to: url)
+
+        if case .loaded = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync", expectedAccountID: "perm-alice", expectedAccountEmail: "ALICE@example.com") {
+            // expected
+        } else {
+            XCTFail("Expected loaded manifest for matching account")
+        }
+
+        if case .missing = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync", expectedAccountID: "perm-bob", expectedAccountEmail: "bob@example.com") {
+            // expected
+        } else {
+            XCTFail("Expected missing on mismatched accountID")
+        }
+
+        if case .missing = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync", expectedAccountEmail: "bob@example.com") {
+            // expected
+        } else {
+            XCTFail("Expected missing on mismatched accountEmail")
+        }
+    }
 }

@@ -69,7 +69,9 @@ enum CacheTargetID: String, CaseIterable, Codable, Identifiable, Sendable {
 
     private static func envDirectory(named name: String, fallback: URL) -> URL {
         if let raw = ProcessInfo.processInfo.environment[name]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           raw.hasPrefix("/") {
+           raw.hasPrefix("/"),
+           raw != "/",
+           !raw.split(separator: "/").contains("..") {
             return URL(fileURLWithPath: raw, isDirectory: true)
         }
         return fallback
@@ -426,6 +428,7 @@ final class CleanerService: ObservableObject {
                 continue
             }
             let pinnedRoot = rawRoot.resolvingSymlinksInPath().standardizedFileURL
+            var stopRoot = false
             // walkDirectory consumes and closes rootFD unconditionally (via closedir or close on fdopendir failure).
             walkDirectory(
                 dirFD: rootFD,
@@ -433,6 +436,7 @@ final class CleanerService: ObservableObject {
                 rawRootPath: rawRoot.path,
                 rootDev: rootStat.st_dev,
                 rootIno: rootStat.st_ino,
+                dirChain: [],
                 depth: 0,
                 target: target,
                 minUnusedDays: minUnusedDays,
@@ -440,6 +444,7 @@ final class CleanerService: ObservableObject {
                 dryRun: dryRun,
                 now: now,
                 cancelFlag: cancelFlag,
+                stopRoot: &stopRoot,
                 eligibleBytes: &eligibleBytes,
                 eligibleFiles: &eligibleFiles,
                 cleanedBytes: &cleanedBytes,
@@ -449,13 +454,36 @@ final class CleanerService: ObservableObject {
         return CacheTargetReport(id: target, eligibleBytes: eligibleBytes, eligibleFiles: eligibleFiles, skippedBecauseBusy: false, cleanedBytes: cleanedBytes, errorCount: errorCount)
     }
 
-    private nonisolated static func verifyPinnedRoot(path: String, expectedDev: dev_t, expectedIno: ino_t) -> Bool {
-        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
+    private nonisolated static func verifyPinnedChain(
+        rootPath: String,
+        expectedRootDev: dev_t,
+        expectedRootIno: ino_t,
+        chain: [(name: String, dev: dev_t, ino: ino_t)]
+    ) -> Bool {
+        var curFD = open(rootPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard curFD >= 0 else { return false }
         var st = stat()
-        guard fstat(fd, &st) == 0 else { return false }
-        return st.st_dev == expectedDev && st.st_ino == expectedIno
+        guard fstat(curFD, &st) == 0,
+              st.st_dev == expectedRootDev,
+              st.st_ino == expectedRootIno else {
+            close(curFD)
+            return false
+        }
+        for segment in chain {
+            let nextFD = openat(curFD, segment.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            close(curFD)
+            guard nextFD >= 0 else { return false }
+            var segStat = stat()
+            guard fstat(nextFD, &segStat) == 0,
+                  segStat.st_dev == segment.dev,
+                  segStat.st_ino == segment.ino else {
+                close(nextFD)
+                return false
+            }
+            curFD = nextFD
+        }
+        close(curFD)
+        return true
     }
 
     private nonisolated static func walkDirectory(
@@ -464,6 +492,7 @@ final class CleanerService: ObservableObject {
         rawRootPath: String,
         rootDev: dev_t,
         rootIno: ino_t,
+        dirChain: [(name: String, dev: dev_t, ino: ino_t)],
         depth: Int,
         target: CacheTargetID,
         minUnusedDays: Int,
@@ -471,6 +500,7 @@ final class CleanerService: ObservableObject {
         dryRun: Bool,
         now: Date,
         cancelFlag: OSAllocatedUnfairLock<Bool>,
+        stopRoot: inout Bool,
         eligibleBytes: inout Int64,
         eligibleFiles: inout Int,
         cleanedBytes: inout Int64,
@@ -478,6 +508,8 @@ final class CleanerService: ObservableObject {
     ) {
         guard depth <= 32 else {
             close(dirFD)
+            errorCount += 1
+            OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped nested folder deeper than 32 levels in \(target.title)")
             return
         }
         guard let dir = fdopendir(dirFD) else {
@@ -489,8 +521,17 @@ final class CleanerService: ObservableObject {
         let curFD = dirfd(dir)
         let fm = FileManager.default
 
-        while let entry = readdir(dir) {
-            if cancelFlag.withLock({ $0 }) { break }
+        while true {
+            errno = 0
+            guard let entry = readdir(dir) else {
+                if errno != 0 {
+                    let err = errno
+                    errorCount += 1
+                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not finish reading folder in \(target.title): POSIX error \(err)")
+                }
+                break
+            }
+            if cancelFlag.withLock({ $0 }) || stopRoot { break }
             let dname = entry.pointee.d_name
             let dnameCapacity = MemoryLayout.size(ofValue: dname)
             let name = withUnsafePointer(to: dname) {
@@ -510,12 +551,15 @@ final class CleanerService: ObservableObject {
             if mode == S_IFDIR {
                 let subFD = openat(curFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
                 if subFD >= 0 {
+                    var subChain = dirChain
+                    subChain.append((name: name, dev: st.st_dev, ino: st.st_ino))
                     walkDirectory(
                         dirFD: subFD,
                         dirURL: dirURL?.appendingPathComponent(name, isDirectory: true),
                         rawRootPath: rawRootPath,
                         rootDev: rootDev,
                         rootIno: rootIno,
+                        dirChain: subChain,
                         depth: depth + 1,
                         target: target,
                         minUnusedDays: minUnusedDays,
@@ -523,13 +567,20 @@ final class CleanerService: ObservableObject {
                         dryRun: dryRun,
                         now: now,
                         cancelFlag: cancelFlag,
+                        stopRoot: &stopRoot,
                         eligibleBytes: &eligibleBytes,
                         eligibleFiles: &eligibleFiles,
                         cleanedBytes: &cleanedBytes,
                         errorCount: &errorCount
                     )
-                } else if errno != ELOOP && errno != ENOENT && errno != ENOTDIR {
-                    errorCount += 1
+                    if stopRoot { break }
+                } else {
+                    let err = errno
+                    if err == ELOOP {
+                        OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped symbolic link folder \(name) in \(target.title)")
+                    } else if err != ENOENT && err != ENOTDIR {
+                        errorCount += 1
+                    }
                 }
                 continue
             }
@@ -547,11 +598,12 @@ final class CleanerService: ObservableObject {
 
             guard !dryRun else { continue }
             if moveToTrash {
-                // macOS Trash API is URL-only: verify root inode and leaf fstatat right before moving to Trash.
+                // macOS Trash API is URL-only: verify root, every ancestor directory, and leaf fstatat right before moving to Trash.
                 guard let fileURL = dirURL?.appendingPathComponent(name, isDirectory: false),
-                      verifyPinnedRoot(path: rawRootPath, expectedDev: rootDev, expectedIno: rootIno) else {
+                      verifyPinnedChain(rootPath: rawRootPath, expectedRootDev: rootDev, expectedRootIno: rootIno, chain: dirChain) else {
                     errorCount += 1
-                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(name) because its cache folder changed during cleanup")
+                    stopRoot = true
+                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Stopped cleaning \(target.title) because a cache folder changed during cleanup")
                     break
                 }
                 var freshSt = stat()

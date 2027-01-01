@@ -4,7 +4,7 @@ struct OverviewView: View {
     @EnvironmentObject private var store: OrbitStore
 
     private let columns = [
-        GridItem(.adaptive(minimum: 240), spacing: 14)
+        GridItem(.adaptive(minimum: 320), spacing: 14)
     ]
 
     var body: some View {

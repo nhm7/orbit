@@ -101,6 +101,7 @@ struct UpgradeView: View {
                             .accessibilityHidden(true)
                         Text(statusMessage)
                             .font(.caption)
+                            .textSelection(.enabled)
                         Spacer(minLength: 8)
                         if isWarning {
                             Button("View Log") {
@@ -109,6 +110,15 @@ struct UpgradeView: View {
                             .buttonStyle(.link)
                             .font(.caption)
                         }
+                        Button {
+                            store.upgrade.clearStatusMessage()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Dismiss message")
                     }
                 }
             }
@@ -325,6 +335,7 @@ struct UpgradeView: View {
                         HStack {
                             Text("Remind about macOS updates after")
                                 .font(.subheadline.weight(.medium))
+                                .foregroundStyle(store.config.upgrade.checkMacOSUpdates ? .primary : .secondary)
                             Spacer()
                             Picker("Reminder days", selection: bindingInt(\.macOSReminderDays)) {
                                 Text("2 days").tag(2)
@@ -335,12 +346,14 @@ struct UpgradeView: View {
                             .labelsHidden()
                             .accessibilityLabel("Remind about macOS updates after")
                             .fixedSize()
+                            .disabled(!store.config.upgrade.checkMacOSUpdates)
                         }
 
                         Divider()
 
                         Toggle("Only run scheduled checks and installs when plugged into power", isOn: binding(\.onlyOnACPower))
                         Toggle("Download waiting macOS updates automatically after \(store.config.upgrade.macOSReminderDays) days", isOn: binding(\.autoInitiateMacOSUpdate))
+                            .disabled(!store.config.upgrade.checkMacOSUpdates)
                     }
                     .padding(.top, 12)
                 }

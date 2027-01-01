@@ -40,8 +40,9 @@ private struct MenuBarLabelView: View {
             .accessibilityLabel(accessibilityLabel)
             .onAppear {
                 let open = openWindow
-                let handler: () -> Void = {
-                    store.updateDockIconVisibility(windowOpen: true)
+                let targetStore = store
+                let handler: () -> Void = { [weak targetStore] in
+                    targetStore?.updateDockIconVisibility(windowOpen: true)
                     open(id: "main")
                     NSApp.activate()
                 }
@@ -87,14 +88,6 @@ struct OrbitApp: App {
                 .environmentObject(store)
                 .frame(minWidth: 780, minHeight: 540)
                 .onAppear {
-                    let open = openWindow
-                    let handler: () -> Void = {
-                        store.updateDockIconVisibility(windowOpen: true)
-                        open(id: "main")
-                        NSApp.activate()
-                    }
-                    store.onOpenMainWindow = handler
-                    appDelegate.onOpenMainWindow = handler
                     store.refreshPowerSource()
                     store.updateDockIconVisibility(windowOpen: true)
                 }

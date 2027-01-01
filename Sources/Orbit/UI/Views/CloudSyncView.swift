@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import os
 import OrbitCore
 
 struct CloudSyncView: View {
@@ -9,6 +10,7 @@ struct CloudSyncView: View {
     @State private var authError: String?
     @State private var showOAuthSetup = false
     @State private var showFolderPicker = false
+    @State private var pendingEntireDriveConfirm = false
     @State private var exclusionsDraft = ""
     @State private var exclusionsDirty = false
     @State private var detectFeedback: String?
@@ -101,7 +103,7 @@ struct CloudSyncView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(OrbitTheme.syncButtonTint)
-                            .disabled(clientIDDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                            .disabled(clientIDDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
 
@@ -113,9 +115,15 @@ struct CloudSyncView: View {
                             TextField("123456-abc.apps.googleusercontent.com", text: $clientIDDraft)
                                 .textFieldStyle(.roundedBorder)
                                 .autocorrectionDisabled()
+                                .disabled(store.cloudSync.auth.isSigningIn)
                                 .accessibilityLabel("Google OAuth Client ID")
+                                .onSubmit {
+                                    if !clientIDDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.cloudSync.auth.isSigningIn {
+                                        startGoogleSignIn()
+                                    }
+                                }
 
-                            if clientIDDraft.trimmingCharacters(in: .whitespaces).isEmpty {
+                            if clientIDDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 Text("Enter your Google OAuth Client ID above to enable Sign in.")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
@@ -125,8 +133,17 @@ struct CloudSyncView: View {
                                 VStack(alignment: .leading, spacing: 8) {
                                     SecureField("Client Secret (only if Google gave you one)", text: $clientSecretDraft)
                                         .textFieldStyle(.roundedBorder)
+                                        .disabled(store.cloudSync.auth.isSigningIn)
                                         .accessibilityLabel("Google OAuth Client Secret")
-                                    Text("To create one: enable Google Drive API, configure the OAuth consent screen (add your account as a test user while in Testing mode), then create an OAuth client ID (Desktop app). Stored safely in your macOS Keychain.")
+                                        .onSubmit {
+                                            if !clientIDDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.cloudSync.auth.isSigningIn {
+                                                startGoogleSignIn()
+                                            }
+                                        }
+                                    Text("Orbit connects directly to your Google Drive with no shared server, so you supply your own Google Cloud Desktop app key. Stored safely in your macOS Keychain.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text("1. Enable the Google Drive API in your Google Cloud project.\n2. Configure the OAuth consent screen (add your account as a test user while in Testing mode).\n3. Create an OAuth client ID (Desktop app) and paste it above.")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                     Text("Note: Google OAuth apps left in Testing mode expire refresh tokens after 7 days; publish the app in Google Cloud Console for long-running sync.")
@@ -140,7 +157,6 @@ struct CloudSyncView: View {
                                 .padding(.top, 6)
                             }
                             .font(.caption)
-                            .foregroundStyle(.secondary)
                         }
                     } else {
                         Divider()
@@ -176,6 +192,7 @@ struct CloudSyncView: View {
                         Text(authError)
                             .font(.caption)
                             .foregroundStyle(OrbitTheme.alertCoral)
+                            .textSelection(.enabled)
                     }
                 }
             }
@@ -183,6 +200,25 @@ struct CloudSyncView: View {
             // MARK: iCloud Drive Folder
             OrbitCard {
                 let isAllICloud = iCloudExists && DriveHelpers.isEntireICloudDrive(path: store.config.cloudSync.iCloudDrivePath)
+                let iCloudStatusText: String = {
+                    if iCloudExists {
+                        if store.cloudSync.isWatching {
+                            return "Watching for changes."
+                        } else if !store.isEnabled(.cloudSync) {
+                            return "Not watching for changes. Turn on Automatic sync to watch this folder."
+                        } else if !store.cloudSync.auth.isSignedIn {
+                            return "Sign in to Google Drive to start watching this folder."
+                        } else {
+                            return "Could not watch this folder for changes. Check Activity Log or choose the folder again."
+                        }
+                    } else if !hasCheckedICloud && !store.config.cloudSync.iCloudDrivePath.isEmpty {
+                        return "Checking folder…"
+                    } else if store.config.cloudSync.iCloudDrivePath.isEmpty {
+                        return "Choose a folder, or use all of iCloud Drive."
+                    } else {
+                        return "This folder wasn't found. Choose a folder, or use all of iCloud Drive."
+                    }
+                }()
                 VStack(alignment: .leading, spacing: 10) {
                     Text("iCloud Drive Folder")
                         .font(.headline)
@@ -195,13 +231,7 @@ struct CloudSyncView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle((iCloudExists || !hasCheckedICloud) ? .primary : OrbitTheme.statusAmber)
                                 .help(store.config.cloudSync.iCloudDrivePath)
-                            Text(iCloudExists
-                                 ? (store.cloudSync.isWatching ? "Watching for changes." : "Not watching for changes. Turn on Automatic sync to watch this folder.")
-                                 : (!hasCheckedICloud && !store.config.cloudSync.iCloudDrivePath.isEmpty
-                                    ? "Checking folder…"
-                                    : (store.config.cloudSync.iCloudDrivePath.isEmpty
-                                       ? "Choose a folder, or use all of iCloud Drive."
-                                       : "This folder wasn't found. Choose a folder, or use all of iCloud Drive.")))
+                            Text(iCloudStatusText)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -328,7 +358,7 @@ struct CloudSyncView: View {
                         } else {
                             Text(store.cloudSync.isWatching
                                  ? "Checks Google Drive and watches iCloud Drive for changes."
-                                 : "Turn on automatic sync to watch for changes, or click Sync Now.")
+                                 : "Turn on automatic sync to watch for changes, or click \(store.config.cloudSync.dryRun ? "Run Test" : "Sync Now").")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -449,7 +479,7 @@ struct CloudSyncView: View {
                                     Button("Restore Defaults") {
                                         exclusionsDraft = defaultExcludesText
                                         exclusionsDirty = (exclusionsDraft != normalizedExclusions)
-                                        applyExclusionsIfDirty()
+                                        applyExclusionsIfDirty(skipInitialSync: true)
                                     }
                                     .controlSize(.small)
                                 }
@@ -501,10 +531,15 @@ struct CloudSyncView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshICloudExists()
         }
-        .sheet(isPresented: $showFolderPicker) {
+        .sheet(isPresented: $showFolderPicker, onDismiss: {
+            if pendingEntireDriveConfirm {
+                pendingEntireDriveConfirm = false
+                showUseEntireDriveConfirm = true
+            }
+        }) {
             GoogleDriveFolderPickerSheet(auth: store.cloudSync.auth) { folder in
                 if folder.id == "root" {
-                    showUseEntireDriveConfirm = true
+                    pendingEntireDriveConfirm = true
                 } else {
                     store.config.cloudSync.googleDriveFolderID = folder.id
                     store.config.cloudSync.googleDriveFolderName = folder.name
@@ -556,7 +591,7 @@ struct CloudSyncView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Removes Orbit's saved tokens from Keychain and clears the sync cursor and baseline manifest. To revoke access completely, remove Orbit in your Google Account security settings.")
+            Text("Removes Orbit's saved sign-in from Keychain, clears Orbit's sync history, and resets the selected Google Drive folder to My Drive. To revoke access completely, remove Orbit in your Google Account security settings.")
         }
         .confirmationDialog("Sync Entire Google Drive?", isPresented: $showUseEntireDriveConfirm, titleVisibility: .visible) {
             Button("Use Entire My Drive") {
@@ -762,10 +797,17 @@ private struct GoogleDriveFolderPickerSheet: View {
         do {
             let authRef = auth
             let token = try await authRef.validAccessToken()
+            let tokenBox = OSAllocatedUnfairLock(initialState: token)
             let fetched = try await GoogleDriveClient.listFolders(
                 parentID: currentFolder.id,
-                accessToken: token,
-                tokenRefresher: { try await authRef.validAccessToken(forceRefresh: true) }
+                accessToken: tokenBox.withLock { $0 },
+                tokenProvider: { tokenBox.withLock { $0 } },
+                tokenRefresher: {
+                    let failed = tokenBox.withLock { $0 }
+                    let refreshed = try await authRef.validAccessToken(forceRefresh: true, failedToken: failed)
+                    tokenBox.withLock { $0 = refreshed }
+                    return refreshed
+                }
             )
             guard !Task.isCancelled else { return }
             folders = fetched

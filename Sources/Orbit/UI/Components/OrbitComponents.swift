@@ -183,11 +183,6 @@ enum ToolSummaryFormatter {
         let cleaner = store.cleaner
         let rawHealth = store.serviceHealth(for: .cleaner)
         if rawHealth.isBusy { return rawHealth.label }
-        if cleaner.lastRunWasCancelled {
-            return cleaner.lastActionWasClean
-                ? "Cleanup cancelled; some files may have been removed."
-                : "Scan cancelled."
-        }
         let selected = Set(cleaner.availableTargets.filter { store.config.cleaner.isTargetEnabled($0) })
         let clampedMinDays = max(1, store.config.cleaner.minUnusedDays)
         let matchesLastRun = cleaner.lastScannedMinDays == clampedMinDays && cleaner.lastScannedTargets == selected
@@ -199,18 +194,29 @@ enum ToolSummaryFormatter {
             if cleaner.lastScannedMinDays != nil {
                 return "Selection or age filter changed — scan again."
             }
+            if cleaner.lastRunWasCancelled {
+                return cleaner.lastActionWasClean
+                    ? "Cleanup cancelled; some files may have been removed."
+                    : "Scan cancelled."
+            }
             return store.isEnabled(.cleaner) ? "Scan to check for old files." : fallbackWhenOff
+        }
+
+        if cleaner.lastRunWasCancelled {
+            return cleaner.lastActionWasClean
+                ? "Cleanup cancelled; some files may have been removed."
+                : "Scan cancelled."
         }
 
         if cleaner.lastActionWasClean {
             if cleaner.lastCleanedBytes > 0 {
-                let verb: String
+                let sizeStr = ByteCountFormatter.string(fromByteCount: cleaner.lastCleanedBytes, countStyle: .file)
+                let base: String
                 switch cleaner.lastCleanedMovedToTrash {
-                case true: verb = "Moved to Trash"
-                case false: verb = "Cleaned"
-                case nil: verb = "Removed"
+                case true: base = "Moved \(sizeStr) to Trash"
+                case false: base = "Cleaned \(sizeStr)"
+                case nil: base = "Removed \(sizeStr)"
                 }
-                let base = "\(verb) \(ByteCountFormatter.string(fromByteCount: cleaner.lastCleanedBytes, countStyle: .file))"
                 if errorCount > 0 {
                     return "\(base) · \(errorCount) error\(errorCount == 1 ? "" : "s")"
                 }
@@ -222,7 +228,7 @@ enum ToolSummaryFormatter {
             if skippedBusy {
                 return "Skipped — app appears to be running."
             }
-            return "Scan again to check for old files."
+            return fallbackWhenEmpty
         }
 
         let bytes = selectedReports.reduce(Int64(0)) { $0 + $1.remainingBytes }

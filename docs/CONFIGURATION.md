@@ -55,7 +55,7 @@ Orbit uses an ephemeral `127.0.0.1` loopback callback with OAuth 2.0 + PKCE, shu
 | `Mac & Screen` | Both Mac and screen stay awake | Presentations, dashboards |
 | `Custom` | Choose individually | Fine-grained control |
 
-Under **Keep Mac awake when Orbit is not running**, Orbit inspects plugged-in `pmset -g custom` AC settings (`sleep`, `disksleep`, `displaysleep`, `womp`, `autorestart`). Before applying 24×7 Mode, Orbit reads and validates a snapshot of your previous AC settings (`previousACSnapshot`); if backup capture fails, Orbit aborts without changing system settings, and the backup is only saved if authorization succeeds. **Restore Previous Settings…** displays the saved timestamp and values before restoring them. If no snapshot is saved, **Set Suggested Defaults…** applies fixed values (`sleep 10`, `disksleep 10`, `displaysleep 10`, `womp 0`, `autorestart 0`).
+Under **Keep Mac awake when Orbit is not running**, Orbit inspects plugged-in `pmset -g custom` AC settings (`sleep`, `disksleep`, `displaysleep`, `womp`, `autorestart`). Before applying 24×7 Mode, Orbit reads and validates a snapshot of your previous AC settings (`previousACSnapshot`); if backup capture fails, Orbit aborts without changing system settings, and the backup is only saved if authorization succeeds. **Restore Previous Settings…** displays the saved timestamp and values before restoring them. If no valid snapshot is saved (including if a stored backup cannot be validated), **Set Suggested Defaults…** applies fixed values (`sleep 10`, `disksleep 10`, `displaysleep 10`, `womp 0`, `autorestart 0`) and clears any invalid backup.
 
 ## Upgrades
 

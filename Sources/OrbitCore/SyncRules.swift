@@ -6,14 +6,14 @@ public enum SyncRules {
 
     /// Matches exact filenames (case-insensitive) and simple `*` prefix/suffix globs (e.g. `*.gdoc`, `~$*`, `._*`).
     public static func shouldExclude(name: String, patterns: [String]) -> Bool {
-        let lowerName = name.lowercased()
+        let lowerName = DriveHelpers.canonicalPath(name)
         if lowerName.hasSuffix(".orbit-tmp") {
             return true
         }
         for raw in patterns {
             let pattern = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if pattern.isEmpty { continue }
-            let lowerPattern = pattern.lowercased()
+            let lowerPattern = DriveHelpers.canonicalPath(pattern)
             if lowerPattern == "*" || lowerPattern == "*." {
                 continue
             } else if lowerPattern.hasPrefix("*") && lowerPattern.count > 1 && !lowerPattern.dropFirst().contains("*") {

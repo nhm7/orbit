@@ -218,7 +218,7 @@ public enum DriveHelpers {
     }
 
     private static func iCloudDocsRemainder(for path: String) -> [String]? {
-        let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
+        let components = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.pathComponents
         guard let idx = components.firstIndex(of: "com~apple~CloudDocs") else { return nil }
         return components[(idx + 1)...].filter { !$0.isEmpty && $0 != "/" }
     }

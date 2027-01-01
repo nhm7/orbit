@@ -26,7 +26,7 @@ enum ProcessRunner {
             "\(home)/.bun/bin"
         ]
         let existing = (env["PATH"] ?? "").split(separator: ":").map(String.init)
-        let userExisting = existing.filter { !systemPaths.contains($0) }
+        let userExisting = existing.filter { $0.hasPrefix("/") && !systemPaths.contains($0) }
         var merged: [String] = []
         for path in userExisting + extraPaths + systemPaths where !merged.contains(path) {
             merged.append(path)
@@ -49,8 +49,8 @@ enum ProcessRunner {
     }
 
     static func resolveExecutable(_ name: String) -> String? {
-        if name.hasPrefix("/") && isExecutableRegularFile(atPath: name) {
-            return name
+        if name.hasPrefix("/") {
+            return isExecutableRegularFile(atPath: name) ? name : nil
         }
         let pathValue = standardEnvironment["PATH"] ?? ""
         for dir in pathValue.split(separator: ":") {

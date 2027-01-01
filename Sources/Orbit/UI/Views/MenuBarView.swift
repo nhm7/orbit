@@ -130,15 +130,23 @@ private struct MenuBarToolRow: View {
 
             quickActionButton
 
-            Toggle("", isOn: Binding(
-                get: { store.isEnabled(tool) },
-                set: { store.setEnabled($0, for: tool) }
-            ))
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .labelsHidden()
-            .accessibilityLabel("\(tool.title): \(tool.activationLabel)")
-            .help(store.isEnabled(tool) ? "Turn off \(tool.activationLabel.lowercased())" : "Turn on \(tool.activationLabel.lowercased())")
+            VStack(alignment: .trailing, spacing: 1) {
+                Toggle("", isOn: Binding(
+                    get: { store.isEnabled(tool) },
+                    set: { store.setEnabled($0, for: tool) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+                .accessibilityLabel("\(tool.title): \(tool.activationLabel)")
+                .help(store.isEnabled(tool) ? "Turn off \(tool.activationLabel.lowercased())" : "Turn on \(tool.activationLabel.lowercased())")
+                if tool != .power {
+                    Text(store.isEnabled(tool) ? "Auto" : "Manual")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -164,28 +172,19 @@ private struct MenuBarToolRow: View {
             iCloudReady = false
             return
         }
-        Task.detached(priority: .utility) {
-            var isDir: ObjCBool = false
-            let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
-            await MainActor.run {
-                if store.config.cloudSync.iCloudDrivePath == path {
-                    iCloudReady = exists
-                }
+        Task {
+            let exists = await Task.detached(priority: .utility) {
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+            }.value
+            if store.config.cloudSync.iCloudDrivePath == path {
+                iCloudReady = exists
             }
         }
     }
 
     private var statusColor: Color {
-        let rawHealth = store.serviceHealth(for: tool)
-        if !store.isEnabled(tool) && (tool == .cleaner || tool == .upgrade) {
-            if case .warning = rawHealth {
-                return .secondary
-            }
-            if case .error = rawHealth {
-                return .secondary
-            }
-        }
-        switch rawHealth {
+        switch store.health(for: tool) {
         case .warning: return OrbitTheme.statusAmber
         case .error: return OrbitTheme.alertCoral
         default: return .secondary
@@ -211,6 +210,10 @@ private struct MenuBarToolRow: View {
         case .cloudSync:
             if rawHealth.isBusy { return rawHealth.label }
             guard store.isEnabled(tool) else { return "Off" }
+            if let summary = store.cloudSync.lastSummary,
+               summary.abortedMessage != nil || summary.errors > 0 {
+                return summary.compactDescription
+            }
             if case .warning(let msg) = rawHealth { return msg }
             if case .error(let msg) = rawHealth { return msg }
             if let summary = store.cloudSync.lastSummary {

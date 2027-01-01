@@ -281,5 +281,23 @@ final class UpgradePolicyTests: XCTestCase {
             UpgradePolicy.parseClaudeVersion(from: "Warning: Node 20.11.0 is deprecated\n2.1.12 (Claude Code)"),
             "2.1.12"
         )
+
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("foo@1.0@2.0"))
+        XCTAssertTrue(UpgradePolicy.isSafePackageSpec("@scope/pkg"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("@scope/pkg@1.0"))
+        XCTAssertFalse(UpgradePolicy.canInstallAutomatically(sourceID: "npmGlobal", targetVersion: "-bad"))
+        XCTAssertEqual(
+            UpgradePolicy.classifyClaudeCodeInstall(resolvedExecutablePath: "/opt/homebrew/Caskroom/claude-code@latest/2.1.0/claude"),
+            .homebrewCask
+        )
+        XCTAssertEqual(
+            UpgradePolicy.classifyClaudeCodeInstall(resolvedExecutablePath: "/Users/alice/.local/bin/claude-wrapper"),
+            .unknown
+        )
+        if case .coolingDown(let hours) = UpgradePolicy.evaluateCooldown(publishedAt: Date.distantFuture, cooldownHours: 24, now: baseDate) {
+            XCTAssertGreaterThan(hours, 1_000_000)
+        } else {
+            XCTFail("Expected coolingDown for Date.distantFuture")
+        }
     }
 }

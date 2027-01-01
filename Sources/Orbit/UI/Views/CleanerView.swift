@@ -126,6 +126,7 @@ struct CleanerView: View {
 
                                 if isChecked, let report {
                                     reportLabel(report)
+                                        .opacity(isScanStale ? 0.45 : 1.0)
                                 }
                             }
                             .padding(.vertical, 3)
@@ -259,7 +260,7 @@ struct CleanerView: View {
                 ? ByteCountFormatter.string(fromByteCount: selectedReclaimableBytes, countStyle: .file)
                 : "old unused files"
             let action = store.config.cleaner.moveToTrash ? "moved to Trash" : "permanently deleted"
-            Text("\(sizeText) from \(enabledDetectedCount) selected tool categor\(enabledDetectedCount == 1 ? "y" : "ies") last modified more than \(dayThresholdLabel) ago will be \(action). The amount can change after a scan. Tools detected as running at the start are skipped.")
+            Text("\(sizeText) of files last modified more than \(dayThresholdLabel) ago across \(enabledDetectedCount) selected tool categor\(enabledDetectedCount == 1 ? "y" : "ies") will be \(action). The amount can change after a scan. Tools detected as running at the start are skipped.")
         }
     }
 
@@ -341,9 +342,11 @@ struct CleanerView: View {
             ? "Cleaner is currently running"
             : (enabledDetectedCount == 0
                 ? "Select at least one supported cache target below"
-                : (store.cleaner.lastRunWasCancelled || isScanStale || store.cleaner.lastActionWasClean
-                    ? "Run a fresh scan before cleaning"
-                    : (selectedReclaimableBytes == 0 ? "No eligible old files were found" : nil)))
+                : (store.cleaner.lastScannedMinDays == nil
+                    ? "Scan first to check for eligible files"
+                    : (store.cleaner.lastRunWasCancelled || isScanStale || store.cleaner.lastActionWasClean
+                        ? "Run a fresh scan before cleaning"
+                        : (selectedReclaimableBytes == 0 ? "No eligible old files were found" : nil))))
         return HStack(spacing: 8) {
             if isBusy {
                 ProgressView().controlSize(.small)
@@ -367,10 +370,13 @@ struct CleanerView: View {
             Button {
                 showCleanConfirm = true
             } label: {
-                Label("Clean Old Files…", systemImage: "trash")
+                Label(
+                    store.config.cleaner.moveToTrash ? "Clean Old Files…" : "Delete Old Files…",
+                    systemImage: "trash"
+                )
             }
             .buttonStyle(.borderedProminent)
-            .tint(OrbitTheme.cleanerButtonTint)
+            .tint(store.config.cleaner.moveToTrash ? OrbitTheme.cleanerButtonTint : OrbitTheme.alertCoral)
             .disabled(cleanDisabledReason != nil)
             .help(cleanDisabledReason ?? (store.config.cleaner.moveToTrash ? "Move eligible old files to Trash" : "Permanently delete eligible old files"))
         }

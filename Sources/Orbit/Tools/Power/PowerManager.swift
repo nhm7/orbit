@@ -99,6 +99,7 @@ final class PowerManager: ObservableObject {
     var isApplyingSystemProfile: Bool { applyingSystemAction != nil }
     @Published var systemProfileFeedback: String?
     @Published private(set) var systemProfileIsError = false
+    @Published private(set) var systemProfileWasCancelled = false
     @Published private(set) var snapshotReadFailed = false
 
     var onTimerExpired: (() -> Void)?
@@ -266,15 +267,16 @@ final class PowerManager: ObservableObject {
                 activeSummary = wantDisplay
                     ? "Active — keeping your Mac awake (screen assertion was denied)."
                     : "Active — keeping your Mac awake while the screen sleeps."
-                health = .active("Mac awake")
+                health = wantDisplay ? .warning("Mac awake only") : .active("Mac awake")
             } else {
                 if wantSystem {
-                    OrbitLogger.shared.log(.warning, category: "Keep Awake", "System sleep assertion failed; keeping screen awake only")
+                    let codeText = failedCode.map { " (code \($0))" } ?? ""
+                    OrbitLogger.shared.log(.warning, category: "Keep Awake", "System sleep assertion failed\(codeText); keeping screen awake only")
                 }
                 activeSummary = wantSystem
                     ? "Active — keeping your screen awake (Mac sleep assertion was denied)."
                     : "Active — keeping your screen awake."
-                health = .active("Screen awake")
+                health = wantSystem ? .warning("Screen awake only") : .active("Screen awake")
             }
             if assertionsChanged {
                 OrbitLogger.shared.log(.info, category: "Keep Awake", activeSummary)
@@ -319,6 +321,7 @@ final class PowerManager: ObservableObject {
     }
 
     private func scheduleExpiration(at deadline: Date) {
+        expirationTimer?.invalidate()
         activeUntil = deadline
         let remaining = max(1, deadline.timeIntervalSinceNow)
         let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
@@ -374,10 +377,11 @@ final class PowerManager: ObservableObject {
         applyingSystemAction = alwaysOn ? .turnOn : .restore
         systemProfileFeedback = nil
         systemProfileIsError = false
+        systemProfileWasCancelled = false
         defer { applyingSystemAction = nil }
 
         var pendingBackup: PmsetACSnapshot?
-        if alwaysOn && activeConfig.previousACSnapshot == nil {
+        if alwaysOn && activeConfig.previousACSnapshot?.restoreArguments() == nil {
             let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
             guard current.succeeded, let snapshot = PmsetACSnapshot.parseCustomOutput(current.stdout) else {
                 let msg = "Couldn't back up your current plugged-in power settings, so no changes were made."
@@ -437,15 +441,18 @@ final class PowerManager: ObservableObject {
                 msg = "Suggested plugged-in power defaults applied."
             }
             systemProfileIsError = false
+            systemProfileWasCancelled = false
             systemProfileFeedback = msg
             OrbitLogger.shared.log(.info, category: "Keep Awake", msg)
         } else if result.stderr.contains("(-128)") || result.stderr.localizedCaseInsensitiveContains("user canceled") || result.stderr.localizedCaseInsensitiveContains("user cancelled") {
             systemProfileIsError = false
+            systemProfileWasCancelled = true
             systemProfileFeedback = "Cancelled — no settings were changed."
         } else {
             let detail = result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr
             let msg = "Couldn't update macOS power settings: \(detail)"
             systemProfileIsError = true
+            systemProfileWasCancelled = false
             systemProfileFeedback = msg
             OrbitLogger.shared.log(.warning, category: "Keep Awake", msg)
         }
