@@ -1,7 +1,7 @@
 import Foundation
 
 public enum SyncRules {
-    private static let conflictCopyFullNameRegex = #" \(conflict \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}(?:-\d+)?\)(?:\.[^./]*)?\z"#
+    private static let conflictCopyFullNameRegex = #" \(conflict \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}(?:-\d+)?\)(?:\.[^./\r\n]*)?\z"#
     private static let maxFilenameBytes = 255
     private static let stampFormatter = ConflictStampFormatter()
 

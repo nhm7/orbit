@@ -74,7 +74,7 @@ public enum UpgradePolicy {
     private static let preTagExtractPattern = #"(?:^|[.\-_\d])(dev|nightly|canary|alpha|beta|preview|pre|rc|a|b|c)(?=[.\-\d]|$)[.\-]?(\d*(?:\.\d+)*)"#
     private static let safePackageSpecPattern = #"\A[@A-Za-z0-9._/\[\],+-]+\z"#
     private static let safeExtraPattern = #"\A[A-Za-z0-9._-]+\z"#
-    private static let safeVersionPattern = #"\A[A-Za-z0-9._!+,-]+\z"#
+    private static let safeVersionPattern = #"\A(?:[0-9]+!)?[A-Za-z0-9._+,-]+\z"#
     private static let uvNonDottedVersionPattern = #"\A\d+(?:a|b|c|rc|pre|preview|alpha|beta|dev|post|nightly|canary)\d*\z"#
     private static let postSuffixRegex = try! NSRegularExpression(pattern: postSuffixPattern)
     private static let postWithDevRegex = try! NSRegularExpression(pattern: postWithDevPattern)
