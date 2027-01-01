@@ -6,15 +6,22 @@ import os
 /// Lets macOS coalesce wakeups and honor App Nap for minimal CPU & battery impact.
 @MainActor
 final class EnergyScheduler {
+    private struct ScheduleState: Sendable {
+        let scheduleID: UUID
+        var invalidated = false
+        var currentID: UUID?
+        var currentTask: Task<Void, Never>?
+    }
+
     private var schedulers: [String: NSBackgroundActivityScheduler] = [:]
-    private let activeTasks = OSAllocatedUnfairLock<[String: (id: UUID, task: Task<Void, Never>)]>(initialState: [:])
+    private let activeTasks = OSAllocatedUnfairLock<[String: ScheduleState]>(initialState: [:])
 
     deinit {
         for (_, scheduler) in schedulers {
             scheduler.invalidate()
         }
         let running = activeTasks.withLock { map -> [Task<Void, Never>] in
-            let tasks = map.values.map(\.task)
+            let tasks = map.values.compactMap(\.currentTask)
             map.removeAll()
             return tasks
         }
@@ -33,12 +40,17 @@ final class EnergyScheduler {
         cancel(identifier: identifier)
 
         let clampedInterval = max(60, interval)
+        let safeToleranceRatio = toleranceRatio.isFinite ? min(max(0, toleranceRatio), 1) : 0.25
         let scheduler = NSBackgroundActivityScheduler(identifier: "dev.nhm7.orbit.\(identifier)")
         scheduler.repeats = true
         scheduler.interval = clampedInterval
-        scheduler.tolerance = max(15, clampedInterval * toleranceRatio)
+        scheduler.tolerance = max(15, clampedInterval * safeToleranceRatio)
         scheduler.qualityOfService = qos
+        let scheduleID = UUID()
         let taskStore = activeTasks
+        taskStore.withLock { map in
+            map[identifier] = ScheduleState(scheduleID: scheduleID)
+        }
         scheduler.schedule { [weak scheduler] completion in
             guard let scheduler else {
                 completion(.finished)
@@ -57,23 +69,45 @@ final class EnergyScheduler {
             default: taskPriority = .utility
             }
             let runID = UUID()
+            let reservation = taskStore.withLock { map -> (allowed: Bool, previous: Task<Void, Never>?) in
+                guard var state = map[identifier], state.scheduleID == scheduleID, !state.invalidated else {
+                    return (false, nil)
+                }
+                let previous = state.currentTask
+                state.currentID = runID
+                state.currentTask = nil
+                map[identifier] = state
+                return (true, previous)
+            }
+            reservation.previous?.cancel()
+            guard reservation.allowed else {
+                completion(.finished)
+                return
+            }
             let task = Task(priority: taskPriority) {
                 defer {
                     taskStore.withLock { map in
-                        if map[identifier]?.id == runID {
-                            map.removeValue(forKey: identifier)
+                        if var state = map[identifier], state.scheduleID == scheduleID, state.currentID == runID {
+                            state.currentID = nil
+                            state.currentTask = nil
+                            map[identifier] = state
                         }
                     }
                 }
                 await action()
                 completion(.finished)
             }
-            let replaced = taskStore.withLock { map -> Task<Void, Never>? in
-                let previous = map[identifier]?.task
-                map[identifier] = (runID, task)
-                return previous
+            let shouldCancel = taskStore.withLock { map -> Bool in
+                guard var state = map[identifier], state.scheduleID == scheduleID, !state.invalidated, state.currentID == runID else {
+                    return true
+                }
+                state.currentTask = task
+                map[identifier] = state
+                return false
             }
-            replaced?.cancel()
+            if shouldCancel {
+                task.cancel()
+            }
         }
         schedulers[identifier] = scheduler
     }
@@ -82,7 +116,9 @@ final class EnergyScheduler {
         schedulers[identifier]?.invalidate()
         schedulers.removeValue(forKey: identifier)
         let task = activeTasks.withLock { map -> Task<Void, Never>? in
-            map.removeValue(forKey: identifier)?.task
+            guard var state = map.removeValue(forKey: identifier) else { return nil }
+            state.invalidated = true
+            return state.currentTask
         }
         task?.cancel()
     }

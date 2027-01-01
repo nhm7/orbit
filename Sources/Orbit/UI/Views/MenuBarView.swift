@@ -84,7 +84,7 @@ struct MenuBarView: View {
             .padding(.horizontal, 4)
         }
         .padding(14)
-        .frame(width: 360)
+        .frame(width: 400)
     }
 
     private func openMainWindow(tab: SidebarItem? = nil) {
@@ -110,7 +110,7 @@ private struct MenuBarToolRow: View {
                         Text(statusDetail)
                             .font(.caption2)
                             .foregroundStyle(statusColor)
-                            .lineLimit(2)
+                            .lineLimit(3)
                             .help(statusDetail)
                     }
                 }
@@ -126,19 +126,25 @@ private struct MenuBarToolRow: View {
             VStack(alignment: .trailing, spacing: 1) {
                 Toggle("", isOn: Binding(
                     get: { store.isEnabled(tool) },
-                    set: { store.setEnabled($0, for: tool) }
+                    set: { newValue in
+                        if newValue && tool == .cloudSync && !store.config.cloudSync.dryRun && store.cloudSync.auth.isSignedIn && store.cloudSync.iCloudFolderValid {
+                            store.requestOpenMainWindow(tab: .tool(.cloudSync))
+                        } else if newValue && tool == .cleaner && !store.config.cleaner.moveToTrash {
+                            store.requestOpenMainWindow(tab: .tool(.cleaner))
+                        } else {
+                            store.setEnabled(newValue, for: tool)
+                        }
+                    }
                 ))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .labelsHidden()
                 .accessibilityLabel("\(tool.title): \(tool.activationLabel)")
-                .help(store.isEnabled(tool) ? "Turn off \(tool.activationLabel.lowercased())" : "Turn on \(tool.activationLabel.lowercased())")
-                if tool != .power {
-                    Text(store.isEnabled(tool) ? "Auto" : "Manual")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                }
+                .help(toggleHelp)
+                Text(tool == .power ? (store.isEnabled(.power) ? "On" : "Off") : (store.isEnabled(tool) ? "Auto" : "Manual"))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
         }
         .padding(.horizontal, 8)
@@ -164,6 +170,16 @@ private struct MenuBarToolRow: View {
         }
     }
 
+    private var toggleHelp: String {
+        if !store.isEnabled(tool) && tool == .cloudSync && !store.config.cloudSync.dryRun && store.cloudSync.auth.isSignedIn && store.cloudSync.iCloudFolderValid {
+            return "Opens Cloud Sync so you can confirm starting live sync"
+        }
+        if !store.isEnabled(tool) && tool == .cleaner && !store.config.cleaner.moveToTrash {
+            return "Opens Cleaner so you can confirm automatic permanent deletion"
+        }
+        return store.isEnabled(tool) ? "Turn off \(tool.activationLabel.lowercased())" : "Turn on \(tool.activationLabel.lowercased())"
+    }
+
     private var statusColor: Color {
         switch store.health(for: tool) {
         case .warning: return OrbitTheme.statusAmber
@@ -177,22 +193,26 @@ private struct MenuBarToolRow: View {
         switch tool {
         case .cloudSync:
             if rawHealth.isBusy { return rawHealth.label }
+            if case .warning(let msg) = rawHealth, msg == "Sign in needed" || msg == "Choose iCloud folder" {
+                return msg
+            }
             if let summary = store.cloudSync.lastSummary,
                summary.abortedMessage != nil || summary.errors > 0 {
                 return summary.compactDescription
             }
+            let mode = store.config.cloudSync.dryRun ? "Test mode" : "Live"
             if !store.isEnabled(tool) {
                 switch rawHealth {
                 case .warning(let msg), .error(let msg): return msg
-                default: return "Off"
+                default: return "Off · \(mode)"
                 }
             }
             if case .warning(let msg) = rawHealth { return msg }
             if case .error(let msg) = rawHealth { return msg }
             if let summary = store.cloudSync.lastSummary {
-                return summary.compactDescription
+                return "\(mode) · \(summary.compactDescription)"
             }
-            return rawHealth.label
+            return store.config.cloudSync.dryRun ? rawHealth.label : "Live · \(rawHealth.label)"
         case .power:
             guard store.isEnabled(tool) else {
                 switch rawHealth {
@@ -207,7 +227,11 @@ private struct MenuBarToolRow: View {
         case .upgrade:
             return ToolSummaryFormatter.upgradeSummary(store: store, compact: true, fallback: "Off")
         case .cleaner:
-            return ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: "Off", fallbackWhenEmpty: "No old files found")
+            let base = ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: "Off", fallbackWhenEmpty: "No old files found")
+            if !store.config.cleaner.moveToTrash && !rawHealth.isBusy {
+                return "\(base) · Deletes permanently"
+            }
+            return base
         }
     }
 
@@ -246,10 +270,11 @@ private struct MenuBarToolRow: View {
                 if busy {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Image(systemName: store.config.cloudSync.dryRun ? "eye" : "arrow.clockwise").font(.caption)
+                    Text(store.config.cloudSync.dryRun ? "Test" : "Sync")
+                        .font(.caption2.weight(.medium))
                 }
             }
-            .buttonStyle(.borderless)
+            .controlSize(.small)
             .disabled(disabledReason != nil)
             .help(disabledReason ?? (store.config.cloudSync.dryRun ? "Test Sync Now" : "Sync Now"))
             .accessibilityLabel(busy ? "Syncing cloud folders" : (store.config.cloudSync.dryRun ? "Test cloud sync now" : "Sync cloud folders now"))
@@ -264,10 +289,11 @@ private struct MenuBarToolRow: View {
                 if busy {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Image(systemName: "arrow.clockwise").font(.caption)
+                    Text("Check")
+                        .font(.caption2.weight(.medium))
                 }
             }
-            .buttonStyle(.borderless)
+            .controlSize(.small)
             .disabled(disabledReason != nil)
             .help(disabledReason ?? "Check for Updates")
             .accessibilityLabel(busy ? "Checking for updates" : "Check for updates")
@@ -282,10 +308,11 @@ private struct MenuBarToolRow: View {
                 if busy {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Image(systemName: "magnifyingglass").font(.caption)
+                    Text("Scan")
+                        .font(.caption2.weight(.medium))
                 }
             }
-            .buttonStyle(.borderless)
+            .controlSize(.small)
             .disabled(disabledReason != nil)
             .help(disabledReason ?? "Scan Unused Caches")
             .accessibilityLabel(busy ? "Scanning unused caches" : "Scan unused caches")
@@ -308,11 +335,11 @@ private struct MenuBarToolRow: View {
                     }
                 }
             } label: {
-                Image(systemName: "timer")
-                    .font(.caption)
+                Text("Timer")
+                    .font(.caption2.weight(.medium))
             }
             .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
+            .menuIndicator(.visible)
             .fixedSize()
             .help("Start Keep Awake for a set duration")
             .accessibilityLabel("Keep Awake duration presets")

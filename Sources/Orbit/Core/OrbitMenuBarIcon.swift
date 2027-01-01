@@ -31,7 +31,7 @@ enum OrbitMenuBarIcon {
         return img
     }
 
-    static func draw(in rect: CGRect, color: NSColor, active: Bool, needsAttention: Bool = false, context: CGContext) {
+    nonisolated static func draw(in rect: CGRect, color: NSColor, active: Bool, needsAttention: Bool = false, context: CGContext) {
         context.saveGState()
         defer { context.restoreGState() }
 

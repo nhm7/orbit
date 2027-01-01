@@ -187,12 +187,16 @@ extension ToolID {
 enum ToolSummaryFormatter {
     static func upgradeSummary(store: OrbitStore, compact: Bool, fallback: String) -> String {
         let rawHealth = store.serviceHealth(for: .upgrade)
-        if compact && rawHealth.isBusy { return rawHealth.label }
+        if rawHealth.isBusy { return rawHealth.label }
         let scoped = store.upgrade.enabledItems
         let failedCount = scoped.filter { if case .failed = $0.status { return true }; return false }.count
         let ready = store.upgrade.installableEligibleItems.count
+        let manualReady = scoped.filter {
+            guard case .eligible = $0.status else { return false }
+            return !store.upgrade.isInstallableItem($0)
+        }.count
         let waiting = scoped.filter { if case .coolingDown = $0.status { return true }; return false }.count
-        let hasMacOSUpdate = store.config.upgrade.checkMacOSUpdates && store.upgrade.pendingMacOSUpdateLabel != nil
+        let macLabel = store.config.upgrade.checkMacOSUpdates ? store.upgrade.pendingMacOSUpdateLabel : nil
 
         var parts: [String] = []
         if failedCount > 0 {
@@ -205,24 +209,27 @@ enum ToolSummaryFormatter {
         if ready > 0 {
             parts.append(compact ? "\(ready) ready" : "\(ready) update\(ready == 1 ? "" : "s") ready")
         }
-        if hasMacOSUpdate {
+        if manualReady > 0 {
+            parts.append(compact ? "\(manualReady) manual" : "\(manualReady) manual update\(manualReady == 1 ? "" : "s") ready")
+        }
+        if let macLabel {
+            let isMacOS = UpgradeService.isMacOSUpdateLabel(macLabel)
+            let noun = isMacOS ? "macOS update" : "Software update"
             let downloaded = store.upgrade.isMacOSUpdateDownloaded ? (compact ? " (downloaded)" : " · downloaded") : ""
             if compact {
-                parts.append("macOS update\(downloaded)")
-            } else if let macLabel = store.upgrade.pendingMacOSUpdateLabel {
-                parts.append(parts.isEmpty ? "macOS update: \(macLabel)\(downloaded)" : "macOS update available\(downloaded)")
+                parts.append("\(noun)\(downloaded)")
+            } else {
+                parts.append(parts.isEmpty ? "\(noun): \(macLabel)\(downloaded)" : "\(noun) available\(downloaded)")
             }
         }
         if !parts.isEmpty {
-            if compact && failedCount == 0 && !hasMacOSUpdate && waiting > 0 {
+            if compact && failedCount == 0 && macLabel == nil && waiting > 0 {
                 parts.append("\(waiting) waiting")
             }
             return parts.joined(separator: " · ")
         }
-        if compact {
-            if case .error(let msg) = rawHealth { return msg }
-            if case .warning(let msg) = rawHealth { return msg }
-        }
+        if case .error(let msg) = rawHealth { return msg }
+        if case .warning(let msg) = rawHealth { return msg }
         if waiting > 0 {
             return compact ? "\(waiting) waiting" : "\(waiting) update\(waiting == 1 ? "" : "s") still in wait period."
         }
@@ -246,7 +253,9 @@ enum ToolSummaryFormatter {
 
         guard matchesLastRun else {
             if cleaner.lastScannedMinDays != nil {
-                return "Selection or age filter changed — scan again."
+                return selected.isEmpty
+                    ? "Select at least one cache target to scan."
+                    : "Selection or age filter changed — scan again."
             }
             if cleaner.lastRunWasCancelled {
                 return cleaner.lastActionWasClean

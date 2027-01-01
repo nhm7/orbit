@@ -64,6 +64,7 @@ final class CleanerPolicyTests: XCTestCase {
         XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "a/b", isSymbolicLink: false))
         XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "bad\nname", isSymbolicLink: false))
         XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "bad\u{7F}name", isSymbolicLink: false))
+        XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "bad\u{85}name", isSymbolicLink: false))
         XCTAssertFalse(CleanerPolicy.isContainedPath(root: URL(fileURLWithPath: "/", isDirectory: true), candidate: URL(fileURLWithPath: "/", isDirectory: true)))
     }
 

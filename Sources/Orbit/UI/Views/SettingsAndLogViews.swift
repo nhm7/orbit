@@ -43,35 +43,29 @@ struct ActivityLogView: View {
         let logExists = logger.logFileExists
         let visibleEntries = filteredEntries
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Activity Log")
-                        .font(.largeTitle.weight(.bold))
-                    Text("A history of syncs, updates, cleanups, and status changes.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Activity Log")
+                            .font(.largeTitle.weight(.bold))
+                        Text("A history of syncs, updates, cleanups, and status changes.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    headerButtons(visibleEntries: visibleEntries, logExists: logExists)
+                        .fixedSize()
                 }
-                Spacer()
-                Button(copiedVisible ? "Copied!" : "Copy") {
-                    copyEntries(visibleEntries)
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Activity Log")
+                            .font(.largeTitle.weight(.bold))
+                        Text("A history of syncs, updates, cleanups, and status changes.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    headerButtons(visibleEntries: visibleEntries, logExists: logExists)
                 }
-                .controlSize(.small)
-                .disabled(visibleEntries.isEmpty)
-                .help("Copy visible log entries to the clipboard.")
-                .accessibilityLabel(copiedVisible ? "Copied visible log entries" : "Copy visible log entries")
-
-                Button("Show in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([logger.logFileURL])
-                }
-                .controlSize(.small)
-                .disabled(!logExists)
-                .help(logExists ? "Reveal the saved log file in Finder." : "The log file will be created after the first event.")
-
-                Button("Clear View") {
-                    showClearConfirm = true
-                }
-                .controlSize(.small)
-                .disabled(logger.entries.isEmpty)
             }
 
             if !logger.entries.isEmpty {
@@ -125,28 +119,22 @@ struct ActivityLogView: View {
                 } else {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(visibleEntries) { entry in
-                            HStack(alignment: .top, spacing: 12) {
-                                Text(entry.timestamp.formatted(date: .abbreviated, time: .shortened))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 124, alignment: .leading)
-
-                                HStack(spacing: 4) {
-                                    Text(levelLabel(for: entry.level))
-                                        .font(.caption2.weight(.bold))
-                                    Text(entry.category)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 8) {
+                                    Text(entry.timestamp.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    Text("\(levelLabel(for: entry.level)) · \(entry.category)")
                                         .font(.caption2.weight(.semibold))
-                                        .lineLimit(1)
+                                        .foregroundStyle(color(for: entry.level))
                                 }
-                                .foregroundStyle(color(for: entry.level))
-                                .frame(width: 132, alignment: .leading)
+                                .accessibilityElement(children: .combine)
 
                                 Text(entry.message)
                                     .font(.caption)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .textSelection(.enabled)
                             }
-                            .accessibilityElement(children: .combine)
                             if entry.id != visibleEntries.last?.id {
                                 Divider()
                             }
@@ -172,6 +160,31 @@ struct ActivityLogView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This clears the list shown here. The saved log file stays on your Mac.")
+        }
+    }
+
+    private func headerButtons(visibleEntries: [LogEntry], logExists: Bool) -> some View {
+        HStack(spacing: 8) {
+            Button(copiedVisible ? "Copied!" : "Copy") {
+                copyEntries(visibleEntries)
+            }
+            .controlSize(.small)
+            .disabled(visibleEntries.isEmpty)
+            .help("Copy visible log entries to the clipboard.")
+            .accessibilityLabel(copiedVisible ? "Copied visible log entries" : "Copy visible log entries")
+
+            Button("Show in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([logger.logFileURL])
+            }
+            .controlSize(.small)
+            .disabled(!logExists)
+            .help(logExists ? "Reveal the saved log file in Finder." : "The log file will be created after the first event.")
+
+            Button("Clear View") {
+                showClearConfirm = true
+            }
+            .controlSize(.small)
+            .disabled(logger.entries.isEmpty)
         }
     }
 
@@ -213,9 +226,15 @@ struct SettingsView: View {
     @EnvironmentObject private var store: OrbitStore
     @ObservedObject private var notifications = NotificationService.shared
     @State private var loginStatusMessage: String?
-    @State private var loginEnabled = LaunchAtLogin.isEnabled
-    @State private var loginRequiresApproval = LaunchAtLogin.requiresApproval
+    @State private var loginEnabled: Bool
+    @State private var loginRequiresApproval: Bool
     @State private var configExists = false
+
+    init() {
+        let status = LaunchAtLogin.status
+        _loginEnabled = State(initialValue: status == .enabled)
+        _loginRequiresApproval = State(initialValue: status == .requiresApproval)
+    }
 
     private static let approvalMessage = "Approval needed in System Settings → General → Login Items."
 
@@ -332,7 +351,7 @@ struct SettingsView: View {
                                 .controlSize(.small)
                             }
                         } else if store.config.notificationsEnabled && notifications.authorizationStatus == .notDetermined {
-                            Text("macOS will ask for notification permission when Orbit sends its first update alert.")
+                            Text("Permission hasn't been granted yet. Toggle Notifications off and on to prompt, or check System Settings.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -372,6 +391,7 @@ struct SettingsView: View {
                             .controlSize(.small)
                             .labelsHidden()
                             .accessibilityLabel("Show \(tool.title) in Orbit menu")
+                            .accessibilityHint("Adds a shortcut to the menu bar. Hiding it does not turn the tool off.")
                         }
                         if tool != ToolID.allCases.last {
                             Divider()

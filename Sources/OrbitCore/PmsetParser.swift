@@ -50,17 +50,18 @@ public struct ParsedPmset: Equatable, Sendable {
     }
 
     /// Parses either `pmset -g` or `pmset -g custom` (prefers AC Power section when present).
-    public static func parse(_ rawOutput: String) -> ParsedPmset {
+    /// Pass `requireACSection: true` for `pmset -g custom` so headerless output never displays non-AC values.
+    public static func parse(_ rawOutput: String, requireACSection: Bool = false) -> ParsedPmset {
         let lines = rawOutput.split(whereSeparator: { $0.isNewline }).map(String.init)
         let relevantLines: [String]
 
         if let acLines = extractACSectionLines(from: lines) {
             relevantLines = acLines
-        } else if lines.contains(where: {
+        } else if requireACSection || lines.contains(where: {
             let lower = $0.trimmingCharacters(in: .whitespaces).lowercased()
             return lower == "battery power:" || lower == "ups power:"
         }) {
-            // Do not mislabel Battery/UPS values as AC Power settings.
+            // Do not mislabel Battery/UPS or headerless values as AC Power settings.
             return ParsedPmset()
         } else {
             relevantLines = lines.map { $0.trimmingCharacters(in: .whitespaces) }

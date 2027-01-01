@@ -25,7 +25,7 @@ Orbit brings together four Mac utilities in one window. The menu bar provides qu
 
 - **Cloud Sync** copies files between Google Drive and a folder in iCloud Drive. Setup requires a Google Cloud project and OAuth client; see the [setup guide](docs/CONFIGURATION.md#setting-up-google-drive-sign-in). Sync can overwrite files and is not a backup. Deletions are not synced; in both-way mode a deleted file can return from the other drive.
 - **Keep Awake** temporarily prevents your Mac or screen from sleeping. You can also change the Mac's plugged-in power settings; those changes remain after Orbit quits.
-- **Upgrades** checks supported installed command-line tools, Homebrew apps (casks), and macOS for updates. Automatic installation is optional and limited to `npm` and `uv` tools (native Claude Code is checked read-only). Waiting before an update does not guarantee it is free of problems.
+- **Upgrades** checks supported installed command-line tools, Homebrew apps (casks), and macOS for updates. Automatic installation is optional and limited to global `npm` and `uv` tools (Homebrew and Claude Code remain manual; native Claude Code is checked read-only). Waiting before an update does not guarantee it is free of problems.
 - **Cleaner** scans Claude Code temporary files and Cargo download archives for old files. Turning Cleaner on also schedules automatic cleanup. Review its settings before enabling it.
 
 On a new installation, all tools start off. Open a tool in the sidebar to review its settings before turning it on. Closing the window leaves Orbit running in the menu bar; choose **Quit Orbit** there to stop it.

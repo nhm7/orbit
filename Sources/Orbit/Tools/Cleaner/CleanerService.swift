@@ -48,14 +48,22 @@ enum CacheTargetID: String, CaseIterable, Identifiable, Sendable {
     }
 
     private static func envDirectory(named name: String, fallback: URL) -> URL {
-        if let raw = ProcessInfo.processInfo.environment[name]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           raw.hasPrefix("/"),
-           !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
-           !raw.split(separator: "/").contains(".."),
-           URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL.path != "/" {
-            return URL(fileURLWithPath: raw, isDirectory: true)
+        guard let untrimmed = ProcessInfo.processInfo.environment[name],
+              !untrimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || (0x80...0x9F).contains($0.value) }) else {
+            return fallback
         }
-        return fallback
+        let raw = untrimmed.trimmingCharacters(in: .whitespaces)
+        guard raw.hasPrefix("/"),
+              !raw.split(separator: "/").contains("..") else {
+            return fallback
+        }
+        let standardized = URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL.path
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        let disallowedRoots: Set<String> = ["/", "/tmp", "/var", "/private", "/private/tmp", "/private/var", "/Users", "/opt", "/Applications", homePath]
+        guard !disallowedRoots.contains(standardized) else {
+            return fallback
+        }
+        return URL(fileURLWithPath: standardized, isDirectory: true)
     }
 
     var paths: [URL] {
@@ -269,6 +277,7 @@ final class CleanerService: ObservableObject {
             guard self.activeRunID == runID else { return }
             if Task.isCancelled {
                 self.lastRunWasCancelled = true
+                self.lastActionWasClean = !dryRun
                 self.lastRunAt = Date()
                 OrbitLogger.shared.log(.info, category: "Cleaner", dryRun ? "Scan cancelled" : "Cleanup cancelled")
                 self.health = self.isEnabled ? .active("Scheduled") : .off
@@ -409,13 +418,16 @@ final class CleanerService: ObservableObject {
                     OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(rawRoot.path) because it is a symbolic link")
                 } else if err != ENOENT && err != ENOTDIR {
                     errorCount += 1
+                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not open \(rawRoot.path) for \(target.title): POSIX error \(err)")
                 }
                 continue
             }
             var rootStat = stat()
             guard fstat(rootFD, &rootStat) == 0 else {
+                let err = errno
                 close(rootFD)
                 errorCount += 1
+                OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not stat \(rawRoot.path) for \(target.title): POSIX error \(err)")
                 continue
             }
             var pathBuffer = [CChar](repeating: 0, count: Int(PATH_MAX))
@@ -424,8 +436,10 @@ final class CleanerService: ObservableObject {
                 return String(cString: base)
             }
             guard let resolvedRootPath else {
+                let err = errno
                 close(rootFD)
                 errorCount += 1
+                OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not resolve path for \(rawRoot.path) in \(target.title): POSIX error \(err)")
                 continue
             }
             let pinnedRoot = URL(fileURLWithPath: resolvedRootPath, isDirectory: true).standardizedFileURL
@@ -434,7 +448,7 @@ final class CleanerService: ObservableObject {
             walkDirectory(
                 dirFD: rootFD,
                 dirURL: moveToTrash && !dryRun ? pinnedRoot : nil,
-                rawRootPath: rawRoot.path,
+                pinnedRootPath: pinnedRoot.path,
                 rootDev: rootStat.st_dev,
                 rootIno: rootStat.st_ino,
                 dirChain: [],
@@ -491,7 +505,7 @@ final class CleanerService: ObservableObject {
     private nonisolated static func walkDirectory(
         dirFD: Int32,
         dirURL: URL?,
-        rawRootPath: String,
+        pinnedRootPath: String,
         rootDev: dev_t,
         rootIno: ino_t,
         dirChain: [(name: String, dev: dev_t, ino: ino_t)],
@@ -515,8 +529,10 @@ final class CleanerService: ObservableObject {
             return
         }
         guard let dir = fdopendir(dirFD) else {
+            let err = errno
             close(dirFD)
             errorCount += 1
+            OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not open directory stream in \(target.title): POSIX error \(err)")
             return
         }
         defer { closedir(dir) }
@@ -545,7 +561,11 @@ final class CleanerService: ObservableObject {
 
             var st = stat()
             guard fstatat(curFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
-                if errno != ENOENT { errorCount += 1 }
+                let err = errno
+                if err != ENOENT {
+                    errorCount += 1
+                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not inspect \(name) in \(target.title): POSIX error \(err)")
+                }
                 continue
             }
             let mode = st.st_mode & S_IFMT
@@ -553,12 +573,21 @@ final class CleanerService: ObservableObject {
             if mode == S_IFDIR {
                 let subFD = openat(curFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
                 if subFD >= 0 {
+                    var openedSt = stat()
+                    guard fstat(subFD, &openedSt) == 0,
+                          openedSt.st_dev == st.st_dev,
+                          openedSt.st_ino == st.st_ino else {
+                        close(subFD)
+                        errorCount += 1
+                        OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(name) in \(target.title) because it changed while opening")
+                        continue
+                    }
                     var subChain = dirChain
-                    subChain.append((name: name, dev: st.st_dev, ino: st.st_ino))
+                    subChain.append((name: name, dev: openedSt.st_dev, ino: openedSt.st_ino))
                     walkDirectory(
                         dirFD: subFD,
                         dirURL: dirURL?.appendingPathComponent(name, isDirectory: true),
-                        rawRootPath: rawRootPath,
+                        pinnedRootPath: pinnedRootPath,
                         rootDev: rootDev,
                         rootIno: rootIno,
                         dirChain: subChain,
@@ -582,6 +611,7 @@ final class CleanerService: ObservableObject {
                         OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped symbolic link folder \(name) in \(target.title)")
                     } else if err != ENOENT && err != ENOTDIR {
                         errorCount += 1
+                        OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not enter folder \(name) in \(target.title): POSIX error \(err)")
                     }
                 }
                 continue
@@ -603,7 +633,7 @@ final class CleanerService: ObservableObject {
 
             if moveToTrash {
                 // macOS Trash API is URL-only: verify root, every ancestor directory, and leaf fstatat on the verified fd right before Trash.
-                let verifiedFD = verifyPinnedChain(rootPath: rawRootPath, expectedRootDev: rootDev, expectedRootIno: rootIno, chain: dirChain)
+                let verifiedFD = verifyPinnedChain(rootPath: pinnedRootPath, expectedRootDev: rootDev, expectedRootIno: rootIno, chain: dirChain)
                 guard let fileURL = dirURL?.appendingPathComponent(name, isDirectory: false), verifiedFD >= 0 else {
                     if verifiedFD >= 0 { close(verifiedFD) }
                     errorCount += 1
@@ -640,16 +670,20 @@ final class CleanerService: ObservableObject {
                     try fm.trashItem(at: fileURL, resultingItemURL: nil)
                     cleanedBytes += size
                 } catch {
-                    errorCount += 1
-                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not remove \(name): \(error.localizedDescription)")
+                    if !DriveHelpers.isNotFoundError(error) {
+                        errorCount += 1
+                        OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not remove \(name): \(error.localizedDescription)")
+                    }
                 }
             } else {
                 var freshSt = stat()
                 guard fstatat(curFD, name, &freshSt, AT_SYMLINK_NOFOLLOW) == 0 else {
-                    if errno != ENOENT {
+                    let err = errno
+                    if err != ENOENT {
                         eligibleBytes += size
                         eligibleFiles += 1
                         errorCount += 1
+                        OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not re-check \(name) before removal: POSIX error \(err)")
                     }
                     continue
                 }

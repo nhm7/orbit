@@ -17,9 +17,12 @@ final class OrbitStore: ObservableObject {
     @Published var cloudSyncExclusionsDirty: Bool = false
     @Published var cloudSyncDetectFeedback: String?
     @Published var cloudSyncShowMoreOptions: Bool = false
+    @Published var cloudSyncShowOAuthSetup: Bool = false
     @Published var cloudSyncDraftsLoaded: Bool = false
     @Published var powerShowPermanentSettings: Bool = false
     @Published var powerShowTerminalCommand: Bool = false
+    @Published var cleanerShowMoreOptions: Bool = false
+    @Published var upgradeShowMoreOptions: Bool = false
     @Published var deselectedUpgradeIDs: Set<String> = []
 
     let cloudSync = CloudSyncService()
@@ -69,9 +72,10 @@ final class OrbitStore: ObservableObject {
         }
 
         power.onConfigPersist = { [weak self] updated in
-            guard let self, self.config.power != updated else { return }
+            guard let self else { return false }
+            if self.config.power == updated { return true }
             self.config.power = updated
-            ConfigStore.save(self.config)
+            return ConfigStore.save(self.config)
         }
 
         upgrade.onConfigPersist = { [weak self] updated in
@@ -80,14 +84,19 @@ final class OrbitStore: ObservableObject {
             ConfigStore.save(self.config)
         }
 
+        upgrade.onItemsUpdated = { [weak self] _ in
+            guard let self else { return }
+            let validIDs = Set(self.upgrade.installableEligibleItems.map(\.id))
+            self.deselectedUpgradeIDs.formIntersection(validIDs)
+        }
+
         upgrade.notificationsEnabledProvider = { [weak self] in
             self?.config.notificationsEnabled ?? false
         }
 
         NotificationService.shared.onOpenSoftwareUpdate = { [weak self] in
             guard let self else { return }
-            self.selectedSidebarItem = .tool(.upgrade)
-            self.requestOpenMainWindow()
+            self.requestOpenMainWindow(tab: .tool(.upgrade))
             self.upgrade.openMacOSSoftwareUpdateSettings()
         }
 
@@ -145,9 +154,10 @@ final class OrbitStore: ObservableObject {
         case .tool(.cloudSync):
             guard !isBusy(for: .cloudSync),
                   cloudSync.auth.isSignedIn,
-                  CloudSyncService.isValidDirectory(atPath: config.cloudSync.iCloudDrivePath) else { return }
-            applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
-            Task { await cloudSync.syncNow(overrideConfig: config.cloudSync) }
+                  cloudSync.iCloudFolderValid else { return }
+            var previewConfig = config.cloudSync
+            previewConfig.dryRun = true
+            Task { await cloudSync.syncNow(overrideConfig: previewConfig) }
         case .tool(.power):
             Task { await power.refreshSystemPowerSnapshot() }
         case .tool(.upgrade):
@@ -168,17 +178,24 @@ final class OrbitStore: ObservableObject {
         }
     }
 
-    func applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: Bool = false) {
-        guard cloudSyncExclusionsDirty else { return }
+    @discardableResult
+    private func commitCloudSyncExclusionsDraftIfDirty() -> Bool {
+        guard cloudSyncExclusionsDirty else { return false }
         let parsed = cloudSyncExclusionsDraft
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let changed = (parsed != config.cloudSync.excludePatterns)
         config.cloudSync.excludePatterns = parsed
         cloudSyncExclusionsDirty = false
         cloudSyncExclusionsDraft = parsed
             .filter { !$0.contains("\r") && !$0.contains("\n") }
             .joined(separator: ", ")
+        return changed
+    }
+
+    func applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: Bool = false) {
+        guard commitCloudSyncExclusionsDraftIfDirty() else { return }
         ConfigStore.save(config)
         cloudSync.apply(enabled: isEnabled(.cloudSync), config: config.cloudSync, skipInitialSync: skipInitialSync)
     }
@@ -242,8 +259,8 @@ final class OrbitStore: ObservableObject {
     }
 
     func setEnabled(_ enabled: Bool, for id: ToolID) {
-        if id == .cloudSync && enabled && cloudSyncExclusionsDirty {
-            applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
+        if id == .cloudSync && enabled {
+            _ = commitCloudSyncExclusionsDraftIfDirty()
         }
         var prefs = preferences(for: id)
         prefs.enabled = enabled
@@ -298,6 +315,7 @@ final class OrbitStore: ObservableObject {
 
     var hasAnyActiveTool: Bool {
         ToolID.allCases.contains { id in
+            if isBusy(for: id) { return true }
             switch id {
             case .power: return isEnabled(.power) && power.isAsserting
             case .cloudSync: return isEnabled(.cloudSync) && cloudSync.isWatching

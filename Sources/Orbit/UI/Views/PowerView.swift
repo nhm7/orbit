@@ -1,13 +1,45 @@
 import SwiftUI
 import AppKit
 import Accessibility
+import OrbitCore
 
 struct PowerView: View {
+    private enum PowerDialog {
+        case alwaysOn
+        case restore(canRestore: Bool, hasSaved: Bool, snapshot: PmsetACSnapshot?)
+
+        var title: String {
+            switch self {
+            case .alwaysOn:
+                return "Turn On 24×7 Mode?"
+            case .restore(let canRestore, _, _):
+                return canRestore ? "Restore Previous Power Settings?" : "Set Suggested Power Defaults?"
+            }
+        }
+    }
+
     @EnvironmentObject private var store: OrbitStore
     @State private var copiedCommand = false
     @State private var copyResetTask: Task<Void, Never>?
-    @State private var showAlwaysOnConfirm = false
-    @State private var showRestoreConfirm = false
+    @State private var activeDialog: PowerDialog?
+
+    private var statusIconName: String {
+        switch store.power.health {
+        case .active: return "checkmark.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .error: return "xmark.octagon.fill"
+        default: return "moon.zzz"
+        }
+    }
+
+    private var statusIconColor: Color {
+        switch store.power.health {
+        case .active: return OrbitTheme.statusGreen
+        case .warning: return OrbitTheme.statusAmber
+        case .error: return OrbitTheme.alertCoral
+        default: return .secondary
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
@@ -19,8 +51,8 @@ struct PowerView: View {
             OrbitCard {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 8) {
-                        Image(systemName: store.power.isAsserting ? "checkmark.circle.fill" : "moon.zzz")
-                            .foregroundStyle(store.power.isAsserting ? OrbitTheme.statusGreen : .secondary)
+                        Image(systemName: statusIconName)
+                            .foregroundStyle(statusIconColor)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(store.power.activeSummary)
@@ -155,7 +187,7 @@ struct PowerView: View {
                                 Image(systemName: "exclamationmark.triangle")
                                     .foregroundStyle(OrbitTheme.statusAmber)
                                     .accessibilityHidden(true)
-                                Text("Couldn't read plugged-in power settings from macOS. Click Refresh to try again.")
+                                Text("Couldn't read plugged-in power settings from macOS. Showing the last known values — click Refresh to try again.")
                                     .font(.caption)
                                     .foregroundStyle(OrbitTheme.statusAmber)
                             }
@@ -171,7 +203,7 @@ struct PowerView: View {
 
                         HStack(spacing: 10) {
                             Button {
-                                showAlwaysOnConfirm = true
+                                activeDialog = .alwaysOn
                             } label: {
                                 if store.power.applyingSystemAction == .turnOn {
                                     HStack(spacing: 6) {
@@ -187,7 +219,11 @@ struct PowerView: View {
                             .disabled(store.power.isApplyingSystemProfile)
 
                             Button {
-                                showRestoreConfirm = true
+                                activeDialog = .restore(
+                                    canRestore: store.power.canRestoreSavedACSnapshot,
+                                    hasSaved: store.power.hasSavedACSnapshot,
+                                    snapshot: store.power.savedACSnapshot
+                                )
                             } label: {
                                 if store.power.applyingSystemAction == .restore {
                                     HStack(spacing: 6) {
@@ -262,6 +298,11 @@ struct PowerView: View {
                         store.power.systemProfileFeedback = nil
                     }
                 }
+                .onChange(of: store.power.systemProfileFeedback) { _, message in
+                    if let message, !message.isEmpty {
+                        AccessibilityNotification.Announcement(message).post()
+                    }
+                }
             }
 
             OrbitCard {
@@ -278,34 +319,40 @@ struct PowerView: View {
             }
         }
         .confirmationDialog(
-            "Turn On 24×7 Mode?",
-            isPresented: $showAlwaysOnConfirm,
-            titleVisibility: .visible
-        ) {
+            activeDialog?.title ?? "",
+            isPresented: Binding(
+                get: { activeDialog != nil },
+                set: { if !$0 { activeDialog = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: activeDialog
+        ) { dialog in
             Button("Apply (Requires Password)") {
-                Task { await store.power.applySystemProfile(alwaysOn: true) }
+                switch dialog {
+                case .alwaysOn:
+                    Task { await store.power.applySystemProfile(alwaysOn: true) }
+                case .restore:
+                    Task { await store.power.applySystemProfile(alwaysOn: false) }
+                }
             }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Orbit backs up your current plugged-in settings first (aborting if backup fails), then updates plugged-in power to:\n• Never put the Mac or disks to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut")
-        }
-        .confirmationDialog(
-            store.power.canRestoreSavedACSnapshot ? "Restore Previous Power Settings?" : "Set Suggested Power Defaults?",
-            isPresented: $showRestoreConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Apply (Requires Password)") {
-                Task { await store.power.applySystemProfile(alwaysOn: false) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(restoreConfirmMessage)
+        } message: { dialog in
+            Text(dialogMessage(for: dialog))
         }
     }
 
-    private var restoreConfirmMessage: String {
-        guard store.power.canRestoreSavedACSnapshot, let snapshot = store.power.savedACSnapshot else {
-            let reason = store.power.hasSavedACSnapshot
+    private func dialogMessage(for dialog: PowerDialog) -> String {
+        switch dialog {
+        case .alwaysOn:
+            return "Orbit backs up your current plugged-in settings first (aborting if backup fails), then updates the plugged-in power settings supported on this Mac to:\n• Never put the Mac or disks to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut\n\nSettings not reported by this Mac are left unchanged."
+        case .restore(let canRestore, let hasSaved, let snapshot):
+            return restoreConfirmMessage(canRestore: canRestore, hasSaved: hasSaved, snapshot: snapshot)
+        }
+    }
+
+    private func restoreConfirmMessage(canRestore: Bool, hasSaved: Bool, snapshot: PmsetACSnapshot?) -> String {
+        guard canRestore, let snapshot else {
+            let reason = hasSaved
                 ? "The saved backup could not be validated, so suggested defaults will be applied instead."
                 : "No prior backup was found."
             return "When plugged in, the Mac, disks and screen will sleep after 10 minutes. Wake over network and automatic restart will be turned off. \(reason)"

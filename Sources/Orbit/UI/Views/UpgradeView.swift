@@ -4,12 +4,25 @@ import Accessibility
 import OrbitCore
 
 struct UpgradeView: View {
+    private enum UpgradeDialog {
+        case autoUpgradeNoWait(removingCooldown: Bool)
+        case installUpdates(ids: Set<String>, count: Int, message: String, configSnapshot: UpgradeConfig)
+        case downloadMacOS(isMacOS: Bool)
+
+        var title: String {
+            switch self {
+            case .autoUpgradeNoWait(let removingCooldown):
+                return removingCooldown ? "Remove Wait Period for Automatic Updates?" : "Enable Automatic Updates With No Wait Period?"
+            case .installUpdates(_, let count, _, _):
+                return "Install \(count) Selected Update\(count == 1 ? "" : "s")?"
+            case .downloadMacOS(let isMacOS):
+                return isMacOS ? "Download macOS Update?" : "Download Software Update?"
+            }
+        }
+    }
+
     @EnvironmentObject private var store: OrbitStore
-    @State private var showUpgradeConfirm = false
-    @State private var showMacOSDownloadConfirm = false
-    @State private var showAutoUpgradeNoWaitConfirm = false
-    @State private var pendingNoWaitCooldown = false
-    @State private var showMoreOptions = false
+    @State private var activeDialog: UpgradeDialog?
     @State private var copiedClaudeCommand = false
     @State private var claudeCopyResetTask: Task<Void, Never>?
 
@@ -121,6 +134,7 @@ struct UpgradeView: View {
                             }
                             .buttonStyle(.link)
                             .font(.caption)
+                            .accessibilityLabel("View Upgrades log")
                         }
                         Button {
                             store.upgrade.clearStatusMessage()
@@ -138,6 +152,7 @@ struct UpgradeView: View {
 
             if store.config.upgrade.checkMacOSUpdates, let macLabel = store.upgrade.pendingMacOSUpdateLabel {
                 let alreadyDownloaded = store.upgrade.isMacOSUpdateDownloaded
+                let isMacOS = UpgradeService.isMacOSUpdateLabel(macLabel)
                 OrbitCard {
                     HStack {
                         Image(systemName: "desktopcomputer.and.arrow.down")
@@ -145,7 +160,7 @@ struct UpgradeView: View {
                             .font(.title3)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("macOS Update Available")
+                            Text(isMacOS ? "macOS Update Available" : "Software Update Available")
                                 .font(.headline)
                             Text(store.upgrade.macOSUpdateDaysSeen > 0
                                  ? "\(macLabel) · detected \(store.upgrade.macOSUpdateDaysSeen) day\(store.upgrade.macOSUpdateDaysSeen == 1 ? "" : "s") ago\(alreadyDownloaded ? " · downloaded" : "")"
@@ -156,11 +171,11 @@ struct UpgradeView: View {
                         Spacer()
                         if !alreadyDownloaded {
                             Button("Download…") {
-                                showMacOSDownloadConfirm = true
+                                activeDialog = .downloadMacOS(isMacOS: isMacOS)
                             }
                             .controlSize(.small)
                             .disabled(isBusy)
-                            .help(isBusy ? "Another update task is currently running" : "Download the recommended macOS update in the background")
+                            .help(isBusy ? "Another update task is currently running" : "Download the update in the background")
                         }
 
                         Button("Open System Settings") {
@@ -314,6 +329,7 @@ struct UpgradeView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        .disabled(isBusy)
                         if source != availableSources.last {
                             Divider()
                         }
@@ -325,8 +341,7 @@ struct UpgradeView: View {
                         get: { store.config.upgrade.autoUpgradeEnabled },
                         set: { newValue in
                             if newValue && store.config.upgrade.cooldownHours < 1 {
-                                pendingNoWaitCooldown = false
-                                showAutoUpgradeNoWaitConfirm = true
+                                activeDialog = .autoUpgradeNoWait(removingCooldown: false)
                             } else {
                                 store.config.upgrade.autoUpgradeEnabled = newValue
                                 store.saveAndApply(.upgrade)
@@ -341,6 +356,7 @@ struct UpgradeView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .disabled(isBusy)
                     if store.isEnabled(.upgrade) && store.config.upgrade.onlyOnACPower && !store.isOnACPower {
                         Text("On battery power — scheduled checks and installs will wait until plugged in.")
                             .font(.caption)
@@ -350,7 +366,7 @@ struct UpgradeView: View {
             }
 
             OrbitCard {
-                DisclosureGroup("More options", isExpanded: $showMoreOptions) {
+                DisclosureGroup("More options", isExpanded: $store.upgradeShowMoreOptions) {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
@@ -365,8 +381,7 @@ struct UpgradeView: View {
                                 get: { store.config.upgrade.cooldownHours },
                                 set: { newValue in
                                     if newValue < 1 && store.config.upgrade.autoUpgradeEnabled {
-                                        pendingNoWaitCooldown = true
-                                        showAutoUpgradeNoWaitConfirm = true
+                                        activeDialog = .autoUpgradeNoWait(removingCooldown: true)
                                     } else {
                                         store.config.upgrade.cooldownHours = newValue
                                         store.saveAndApply(.upgrade)
@@ -387,6 +402,7 @@ struct UpgradeView: View {
                             .labelsHidden()
                             .accessibilityLabel("Wait before installing new updates")
                             .fixedSize()
+                            .disabled(isBusy)
                         }
 
                         HStack {
@@ -407,6 +423,7 @@ struct UpgradeView: View {
                             .labelsHidden()
                             .accessibilityLabel("Check automatically")
                             .fixedSize()
+                            .disabled(isBusy)
                         }
 
                         HStack {
@@ -428,15 +445,16 @@ struct UpgradeView: View {
                             .labelsHidden()
                             .accessibilityLabel("Remind about macOS updates after")
                             .fixedSize()
-                            .disabled(!store.config.upgrade.checkMacOSUpdates)
+                            .disabled(isBusy || !store.config.upgrade.checkMacOSUpdates)
                         }
 
                         Divider()
 
                         Toggle("Only run scheduled checks and installs when plugged into power", isOn: binding(\.onlyOnACPower))
-                        let days = store.config.upgrade.macOSReminderDays
-                        Toggle("Download waiting macOS updates automatically after \(days) day\(days == 1 ? "" : "s")", isOn: binding(\.autoInitiateMacOSUpdate))
-                            .disabled(!store.config.upgrade.checkMacOSUpdates)
+                            .disabled(isBusy)
+                        let days = max(1, store.config.upgrade.macOSReminderDays)
+                        Toggle("Download waiting macOS updates automatically after \(days) day\(days == 1 ? "" : "s") during scheduled checks", isOn: binding(\.autoInitiateMacOSUpdate))
+                            .disabled(isBusy || !store.config.upgrade.checkMacOSUpdates)
                     }
                     .padding(.top, 12)
                 }
@@ -455,49 +473,50 @@ struct UpgradeView: View {
             await store.upgrade.detectInstalledSources()
         }
         .confirmationDialog(
-            pendingNoWaitCooldown ? "Remove Wait Period for Automatic Updates?" : "Enable Automatic Updates With No Wait Period?",
-            isPresented: $showAutoUpgradeNoWaitConfirm,
-            titleVisibility: .visible
-        ) {
-            Button(pendingNoWaitCooldown ? "Set No Wait" : "Turn On") {
-                if pendingNoWaitCooldown {
-                    store.config.upgrade.cooldownHours = 0
-                } else {
-                    store.config.upgrade.autoUpgradeEnabled = true
+            activeDialog?.title ?? "",
+            isPresented: Binding(
+                get: { activeDialog != nil },
+                set: { if !$0 { activeDialog = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: activeDialog
+        ) { dialog in
+            switch dialog {
+            case .autoUpgradeNoWait(let removingCooldown):
+                Button(removingCooldown ? "Set No Wait" : "Turn On") {
+                    if removingCooldown {
+                        store.config.upgrade.cooldownHours = 0
+                    } else {
+                        store.config.upgrade.autoUpgradeEnabled = true
+                    }
+                    store.saveAndApply(.upgrade)
                 }
-                pendingNoWaitCooldown = false
-                store.saveAndApply(.upgrade)
+                Button("Cancel", role: .cancel) {}
+            case .installUpdates(let ids, _, _, let configSnapshot):
+                Button("Install Updates") {
+                    Task { await store.upgrade.upgradeEligible(config: configSnapshot, selectedIDs: ids, ignoreBattery: true) }
+                }
+                Button("Cancel", role: .cancel) {}
+            case .downloadMacOS:
+                Button("Download") {
+                    Task { await store.upgrade.initiateMacOSUpdateDownload() }
+                }
+                Button("Cancel", role: .cancel) {}
             }
-            Button("Cancel", role: .cancel) {
-                pendingNoWaitCooldown = false
-            }
-        } message: {
-            Text("Ready npm and uv releases will install immediately during scheduled checks without waiting for new releases to settle.")
+        } message: { dialog in
+            Text(dialogMessage(for: dialog))
         }
-        .confirmationDialog(
-            "Install \(eligibleItems.count) Selected Update\(eligibleItems.count == 1 ? "" : "s")?",
-            isPresented: $showUpgradeConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Install Updates") {
-                let ids = selectedIDs
-                Task { await store.upgrade.upgradeEligible(config: store.config.upgrade, selectedIDs: ids, ignoreBattery: true) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(upgradeConfirmMessage)
-        }
-        .confirmationDialog(
-            "Download macOS Update?",
-            isPresented: $showMacOSDownloadConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Download") {
-                Task { await store.upgrade.initiateMacOSUpdateDownload() }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This runs macOS Software Update in the background to download the recommended update. You will still review and install it in System Settings.")
+    }
+
+    private func dialogMessage(for dialog: UpgradeDialog) -> String {
+        switch dialog {
+        case .autoUpgradeNoWait:
+            return "Ready npm and uv releases will install immediately during scheduled checks without waiting for new releases to settle."
+        case .installUpdates(_, _, let message, _):
+            return message
+        case .downloadMacOS(let isMacOS):
+            let updateName = isMacOS ? "the pending macOS update" : "the pending software update"
+            return "This runs macOS Software Update in the background to download \(updateName). You will still review and install it in System Settings."
         }
     }
 
@@ -548,7 +567,12 @@ struct UpgradeView: View {
             .help(checkDisabledReason ?? "Check selected tools for updates now")
 
             Button {
-                showUpgradeConfirm = true
+                activeDialog = .installUpdates(
+                    ids: selectedIDs,
+                    count: eligibleItems.count,
+                    message: upgradeConfirmMessage,
+                    configSnapshot: store.config.upgrade
+                )
             } label: {
                 Label("Update (\(eligibleItems.count))", systemImage: "arrow.down.circle.fill")
             }

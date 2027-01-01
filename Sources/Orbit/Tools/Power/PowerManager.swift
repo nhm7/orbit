@@ -104,7 +104,7 @@ final class PowerManager: ObservableObject {
 
     var onTimerExpired: (() -> Void)?
     var onActiveUntilChanged: ((Date?) -> Void)?
-    var onConfigPersist: ((PowerConfig) -> Void)?
+    var onConfigPersist: ((PowerConfig) -> Bool)?
 
     nonisolated(unsafe) private var displayAssertionID: IOPMAssertionID = 0
     nonisolated(unsafe) private var systemAssertionID: IOPMAssertionID = 0
@@ -351,8 +351,12 @@ final class PowerManager: ObservableObject {
     }
 
     private func checkExpirationOnWake() {
-        guard let until = activeUntil, until <= Date() else { return }
-        expireTimer()
+        guard let until = activeUntil else { return }
+        if until <= Date() {
+            expireTimer()
+        } else {
+            scheduleExpiration(at: until)
+        }
     }
 
     private func expireTimer(force: Bool = false) {
@@ -381,12 +385,14 @@ final class PowerManager: ObservableObject {
             let result = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
             guard result.succeeded, !result.stdout.isEmpty else {
                 snapshotReadFailed = true
-                let detail = result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr
+                let detail = result.stderr.isEmpty
+                    ? (result.succeeded ? "empty output" : "exit \(result.exitCode)")
+                    : result.stderr
                 OrbitLogger.shared.log(.warning, category: "Keep Awake", "Could not read pmset -g custom: \(detail)")
                 continue
             }
             snapshotReadFailed = false
-            pmsetSnapshot = ParsedPmset.parse(result.stdout)
+            pmsetSnapshot = ParsedPmset.parse(result.stdout, requireACSection: true)
         } while needsSnapshotRefresh
     }
 
@@ -404,12 +410,22 @@ final class PowerManager: ObservableObject {
 
         var pendingBackup: PmsetACSnapshot?
         if alwaysOn && activeConfig.previousACSnapshot?.restoreArguments() == nil {
+            if let readOnlyReason = ConfigStore.readOnlyMessage {
+                let msg = "Can't save a backup of your current plugged-in power settings right now, so no changes were made."
+                systemProfileIsError = true
+                systemProfileFeedback = msg
+                OrbitLogger.shared.log(.warning, category: "Keep Awake", "\(msg) (\(readOnlyReason))")
+                return
+            }
             let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
             guard current.succeeded, let snapshot = PmsetACSnapshot.parseCustomOutput(current.stdout) else {
                 let msg = "Couldn't back up your current plugged-in power settings, so no changes were made."
+                let detail = !current.succeeded
+                    ? (current.stderr.isEmpty ? "exit \(current.exitCode)" : current.stderr)
+                    : "missing or invalid AC Power section"
                 systemProfileIsError = true
                 systemProfileFeedback = msg
-                OrbitLogger.shared.log(.warning, category: "Keep Awake", msg)
+                OrbitLogger.shared.log(.warning, category: "Keep Awake", "\(msg) (\(detail))")
                 return
             }
             pendingBackup = snapshot
@@ -447,28 +463,33 @@ final class PowerManager: ObservableObject {
         let script = "do shell script \"\(command)\" with administrator privileges"
         let result = await ProcessRunner.run("/usr/bin/osascript", arguments: ["-e", script], timeout: 180)
         if result.succeeded {
+            var backupSaveFailed = false
             if let pendingBackup {
                 activeConfig.previousACSnapshot = pendingBackup
                 savedACSnapshot = pendingBackup
-                onConfigPersist?(activeConfig)
+                if onConfigPersist?(activeConfig) == false {
+                    backupSaveFailed = true
+                }
             } else if restoringSnapshot || clearingCorruptSnapshot {
                 activeConfig.previousACSnapshot = nil
                 savedACSnapshot = nil
-                onConfigPersist?(activeConfig)
+                _ = onConfigPersist?(activeConfig)
             }
             await refreshSystemPowerSnapshot()
             let msg: String
             if alwaysOn {
-                msg = "24×7 settings turned on for plugged-in power."
+                msg = backupSaveFailed
+                    ? "24×7 settings turned on, but Orbit couldn't save the backup to config.json."
+                    : "24×7 settings turned on for supported plugged-in power keys."
             } else if restoringSnapshot {
                 msg = "Restored your previous plugged-in power settings."
             } else {
                 msg = "Suggested plugged-in power defaults applied."
             }
-            systemProfileIsError = false
+            systemProfileIsError = backupSaveFailed
             systemProfileWasCancelled = false
             systemProfileFeedback = msg
-            OrbitLogger.shared.log(.info, category: "Keep Awake", msg)
+            OrbitLogger.shared.log(backupSaveFailed ? .warning : .info, category: "Keep Awake", msg)
         } else if result.stderr == "Command cancelled"
                     || result.stderr.contains("(-128)")
                     || result.stderr.localizedCaseInsensitiveContains("user canceled")
@@ -477,6 +498,7 @@ final class PowerManager: ObservableObject {
             systemProfileWasCancelled = true
             systemProfileFeedback = "Cancelled — no settings were changed."
         } else if result.stderr.hasPrefix("Command timed out") {
+            await refreshSystemPowerSnapshot()
             let suffix = alwaysOn
                 ? "macOS settings may have changed without saving a backup."
                 : "macOS settings may have changed while your saved backup remained in Orbit."

@@ -55,7 +55,6 @@ private struct MenuBarLabelView: View {
 @main
 struct OrbitApp: App {
     @NSApplicationDelegateAdaptor(OrbitAppDelegate.self) private var appDelegate
-    @Environment(\.openWindow) private var openWindow
     @StateObject private var store: OrbitStore
 
     init() {
@@ -107,10 +106,7 @@ struct OrbitApp: App {
         .commands {
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") {
-                    store.selectedSidebarItem = .settings
-                    store.updateDockIconVisibility(windowOpen: true)
-                    openWindow(id: "main")
-                    NSApp.activate()
+                    store.requestOpenMainWindow(tab: .settings)
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
@@ -132,7 +128,7 @@ struct OrbitApp: App {
                 Button("Settings") { store.requestOpenMainWindow(tab: .settings) }
                     .keyboardShortcut("7", modifiers: .command)
                 Divider()
-                Button("Refresh Active View") {
+                Button(store.selectedSidebarItem == .tool(.cloudSync) ? "Preview Cloud Sync" : "Refresh Active View") {
                     store.refreshActiveTool()
                 }
                 .keyboardShortcut("r", modifiers: .command)

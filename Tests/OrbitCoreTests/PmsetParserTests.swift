@@ -168,5 +168,8 @@ final class PmsetParserTests: XCTestCase {
 
         XCTAssertEqual(ParsedPmset.parse("AC Power:\n sleep ١٠\n displaysleep ١٥\n"), ParsedPmset())
         XCTAssertNil(PmsetACSnapshot.parseCustomOutput("AC Power:\n sleep ١٠\n"))
+        XCTAssertEqual(ParsedPmset.parse("sleep 5\n", requireACSection: false).sleepMinutes, "5 min")
+        XCTAssertEqual(ParsedPmset.parse("sleep 5\n", requireACSection: true), ParsedPmset())
+        XCTAssertEqual(ParsedPmset.parse(acThenBattery, requireACSection: true).sleepMinutes, "Never")
     }
 }

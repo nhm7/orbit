@@ -3,16 +3,28 @@ import AppKit
 import OrbitCore
 
 struct CloudSyncView: View {
+    private enum CloudSyncDialog {
+        case turnOffTestMode(willSyncNow: Bool)
+        case changeDirection(direction: SyncDirection, willSyncNow: Bool)
+        case signOut
+        case useEntireDrive
+        case useAllICloud(pendingPath: String?)
+
+        var title: String {
+            switch self {
+            case .turnOffTestMode: return "Turn Off Test Mode?"
+            case .changeDirection: return "Change Sync Direction?"
+            case .signOut: return "Sign Out of Google Drive?"
+            case .useEntireDrive: return "Sync Entire Google Drive?"
+            case .useAllICloud: return "Sync All of iCloud Drive?"
+            }
+        }
+    }
+
     @EnvironmentObject private var store: OrbitStore
-    @State private var showOAuthSetup = false
     @State private var showFolderPicker = false
     @State private var pendingEntireDriveConfirm = false
-    @State private var showSignOutConfirm = false
-    @State private var showUseEntireDriveConfirm = false
-    @State private var showUseAllICloudConfirm = false
-    @State private var pendingICloudPath: String?
-    @State private var showTurnOffTestModeConfirm = false
-    @State private var pendingDirectionChange: SyncDirection?
+    @State private var activeDialog: CloudSyncDialog?
 
     private var iCloudExists: Bool {
         store.cloudSync.iCloudFolderValid
@@ -50,13 +62,15 @@ struct CloudSyncView: View {
                         Spacer()
                         Button("Turn Off") {
                             if store.isEnabled(.cloudSync) {
-                                showTurnOffTestModeConfirm = true
+                                let willSyncNow = store.cloudSync.auth.isSignedIn && iCloudExists
+                                activeDialog = .turnOffTestMode(willSyncNow: willSyncNow)
                             } else {
                                 store.config.cloudSync.dryRun = false
                                 saveCloudSyncSettings()
                             }
                         }
                         .controlSize(.small)
+                        .disabled(isBusy)
                     }
                 }
             }
@@ -82,7 +96,7 @@ struct CloudSyncView: View {
 
                         if store.cloudSync.auth.isSignedIn {
                             Button("Sign Out") {
-                                showSignOutConfirm = true
+                                activeDialog = .signOut
                             }
                             .controlSize(.small)
                         } else if store.cloudSync.auth.isSigningIn {
@@ -140,7 +154,7 @@ struct CloudSyncView: View {
                                     .foregroundStyle(.secondary)
                             }
 
-                            DisclosureGroup("Setup help", isExpanded: $showOAuthSetup) {
+                            DisclosureGroup("Setup help", isExpanded: $store.cloudSyncShowOAuthSetup) {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text("Orbit connects directly to your Google Drive with no shared server, so you supply your own Google Cloud Desktop app key. Stored safely in your macOS Keychain.")
                                         .font(.caption2)
@@ -172,16 +186,17 @@ struct CloudSyncView: View {
                             }
                             Spacer()
                             Button("Use Entire My Drive") {
-                                showUseEntireDriveConfirm = true
+                                activeDialog = .useEntireDrive
                             }
                             .controlSize(.small)
-                            .disabled(store.config.cloudSync.googleDriveFolderID == "root")
+                            .disabled(isBusy || store.config.cloudSync.googleDriveFolderID == "root")
                             .help(store.config.cloudSync.googleDriveFolderID == "root" ? "All of My Drive is already selected" : "Sync the root of My Drive")
 
                             Button("Choose Folder…") {
                                 showFolderPicker = true
                             }
                             .controlSize(.small)
+                            .disabled(isBusy)
                         }
                         if store.config.cloudSync.googleDriveFolderID == "root" {
                             Text("All of My Drive is selected. Choose a smaller folder if you don't want to sync the entire drive.")
@@ -249,19 +264,17 @@ struct CloudSyncView: View {
                             .accessibilityLabel("Show iCloud Drive folder in Finder")
                         }
                         Button("Use All of iCloud Drive") {
-                            pendingICloudPath = nil
-                            showUseAllICloudConfirm = true
+                            activeDialog = .useAllICloud(pendingPath: nil)
                         }
                         .controlSize(.small)
-                        .disabled(isAllICloud)
+                        .disabled(isBusy || isAllICloud)
                         .help(isAllICloud ? "All of iCloud Drive is already selected" : "Sync the root iCloud Drive folder")
 
                         Button("Choose…") {
                             store.cloudSyncDetectFeedback = nil
                             pickLocalFolder { path in
                                 if DriveHelpers.isEntireICloudDrive(path: path) {
-                                    pendingICloudPath = path
-                                    showUseAllICloudConfirm = true
+                                    activeDialog = .useAllICloud(pendingPath: path)
                                 } else {
                                     store.config.cloudSync.iCloudDrivePath = path
                                     saveCloudSyncSettings()
@@ -269,6 +282,7 @@ struct CloudSyncView: View {
                             }
                         }
                         .controlSize(.small)
+                        .disabled(isBusy)
                     }
 
                     if isAllICloud {
@@ -302,7 +316,8 @@ struct CloudSyncView: View {
                             set: { newDir in
                                 guard newDir != store.config.cloudSync.direction else { return }
                                 if store.isEnabled(.cloudSync) && !store.config.cloudSync.dryRun {
-                                    pendingDirectionChange = newDir
+                                    let willSyncNow = store.cloudSync.auth.isSignedIn && iCloudExists
+                                    activeDialog = .changeDirection(direction: newDir, willSyncNow: willSyncNow)
                                 } else {
                                     store.config.cloudSync.direction = newDir
                                     saveCloudSyncSettings()
@@ -316,6 +331,7 @@ struct CloudSyncView: View {
                         .labelsHidden()
                         .accessibilityLabel("Sync Direction")
                         .fixedSize()
+                        .disabled(isBusy)
                     }
 
                     Text("Sync can replace files and is not a backup. Deletions are not synced; in both-way sync, a deleted file can return.")
@@ -326,7 +342,8 @@ struct CloudSyncView: View {
                         get: { store.config.cloudSync.dryRun },
                         set: { newValue in
                             if !newValue && store.config.cloudSync.dryRun && store.isEnabled(.cloudSync) {
-                                showTurnOffTestModeConfirm = true
+                                let willSyncNow = store.cloudSync.auth.isSignedIn && iCloudExists
+                                activeDialog = .turnOffTestMode(willSyncNow: willSyncNow)
                             } else {
                                 store.config.cloudSync.dryRun = newValue
                                 saveCloudSyncSettings()
@@ -341,6 +358,7 @@ struct CloudSyncView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .disabled(isBusy)
 
                     if store.config.cloudSync.direction == .bidirectional {
                         Toggle(isOn: syncBinding(\.moveConflictsAside)) {
@@ -352,6 +370,7 @@ struct CloudSyncView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        .disabled(isBusy)
                     }
 
                     Divider()
@@ -505,12 +524,14 @@ struct CloudSyncView: View {
                                         store.applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
                                     }
                                     .controlSize(.small)
+                                    .disabled(isBusy)
                                 }
                                 if store.cloudSyncExclusionsDirty {
                                     Button("Save") {
                                         store.applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
                                     }
                                     .controlSize(.small)
+                                    .disabled(isBusy)
                                     .help("Save ignore patterns for future syncs")
                                 }
                             }
@@ -520,6 +541,7 @@ struct CloudSyncView: View {
                             TextField(".DS_Store, *.tmp, node_modules", text: $store.cloudSyncExclusionsDraft)
                                 .textFieldStyle(.roundedBorder)
                                 .autocorrectionDisabled()
+                                .disabled(isBusy)
                                 .accessibilityLabel("Ignore files patterns")
                                 .onChange(of: store.cloudSyncExclusionsDraft) { _, newValue in
                                     store.cloudSyncExclusionsDirty = (newValue != normalizedExclusions)
@@ -558,7 +580,7 @@ struct CloudSyncView: View {
         .sheet(isPresented: $showFolderPicker, onDismiss: {
             if pendingEntireDriveConfirm {
                 pendingEntireDriveConfirm = false
-                showUseEntireDriveConfirm = true
+                activeDialog = .useEntireDrive
             }
         }) {
             GoogleDriveFolderPickerSheet(auth: store.cloudSync.auth) { folder in
@@ -574,79 +596,81 @@ struct CloudSyncView: View {
                 }
             }
         }
-        .confirmationDialog("Turn Off Test Mode?", isPresented: $showTurnOffTestModeConfirm, titleVisibility: .visible) {
-            Button("Start Live Sync") {
-                store.config.cloudSync.dryRun = false
-                saveCloudSyncSettings()
-            }
-            Button("Stay in Test Mode", role: .cancel) {}
-        } message: {
-            Text("Automatic sync is turned on, so turning off Test mode immediately starts a real sync that can copy or replace files.")
-        }
         .confirmationDialog(
-            "Change Sync Direction?",
+            activeDialog?.title ?? "",
             isPresented: Binding(
-                get: { pendingDirectionChange != nil },
-                set: { if !$0 { pendingDirectionChange = nil } }
+                get: { activeDialog != nil },
+                set: { if !$0 { activeDialog = nil } }
             ),
-            titleVisibility: .visible
-        ) {
-            Button("Change Direction") {
-                if let pending = pendingDirectionChange {
-                    store.config.cloudSync.direction = pending
+            titleVisibility: .visible,
+            presenting: activeDialog
+        ) { dialog in
+            switch dialog {
+            case .turnOffTestMode:
+                Button("Start Live Sync") {
+                    store.config.cloudSync.dryRun = false
                     saveCloudSyncSettings()
-                    pendingDirectionChange = nil
                 }
-            }
-            Button("Cancel", role: .cancel) {
-                pendingDirectionChange = nil
-            }
-        } message: {
-            Text("Automatic sync is turned on. Switching to \(pendingDirectionChange?.label ?? "a new direction") immediately triggers a live sync using that direction.")
-        }
-        .confirmationDialog("Sign Out of Google Drive?", isPresented: $showSignOutConfirm, titleVisibility: .visible) {
-            Button("Sign Out", role: .destructive) {
-                store.cloudSyncAuthError = nil
-                // Clear account-keyed baseline manifests before clearing accountID/accountEmail.
-                store.cloudSync.resetSyncState()
-                store.cloudSync.auth.signOut()
-                store.config.cloudSync.googleDriveFolderID = "root"
-                store.config.cloudSync.googleDriveFolderName = "My Drive"
-                store.config.cloudSync.lastChangePageToken = nil
-                store.saveAndApply(.cloudSync)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Removes Orbit's saved sign-in from Keychain, clears Orbit's sync history, and resets the selected Google Drive folder to My Drive. To revoke access completely, remove Orbit in your Google Account security settings.")
-        }
-        .confirmationDialog("Sync Entire Google Drive?", isPresented: $showUseEntireDriveConfirm, titleVisibility: .visible) {
-            Button("Use Entire My Drive") {
-                store.config.cloudSync.googleDriveFolderID = "root"
-                store.config.cloudSync.googleDriveFolderName = "My Drive"
-                store.config.cloudSync.lastChangePageToken = nil
-                saveCloudSyncSettings()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Every file in My Drive will be included in sync checks. Choose a smaller folder instead if you only want to sync specific files.")
-        }
-        .confirmationDialog("Sync All of iCloud Drive?", isPresented: $showUseAllICloudConfirm, titleVisibility: .visible) {
-            Button("Use All of iCloud Drive") {
-                let target = pendingICloudPath ?? CloudSyncService.detectICloudDrivePath()
-                pendingICloudPath = nil
-                if let path = target {
-                    store.config.cloudSync.iCloudDrivePath = path
-                    store.cloudSyncDetectFeedback = nil
+                Button("Stay in Test Mode", role: .cancel) {}
+            case .changeDirection(let direction, _):
+                Button("Change Direction") {
+                    store.config.cloudSync.direction = direction
                     saveCloudSyncSettings()
-                } else {
-                    store.cloudSyncDetectFeedback = "iCloud Drive folder wasn't found. Make sure you're signed into iCloud, or choose a folder manually."
                 }
+                Button("Cancel", role: .cancel) {}
+            case .signOut:
+                Button("Sign Out", role: .destructive) {
+                    store.cloudSyncAuthError = nil
+                    // Clear account-keyed baseline manifests before clearing accountID/accountEmail.
+                    store.cloudSync.resetSyncState()
+                    store.cloudSync.auth.signOut()
+                    store.config.cloudSync.googleDriveFolderID = "root"
+                    store.config.cloudSync.googleDriveFolderName = "My Drive"
+                    store.config.cloudSync.lastChangePageToken = nil
+                    store.saveAndApply(.cloudSync)
+                }
+                Button("Cancel", role: .cancel) {}
+            case .useEntireDrive:
+                Button("Use Entire My Drive") {
+                    store.config.cloudSync.googleDriveFolderID = "root"
+                    store.config.cloudSync.googleDriveFolderName = "My Drive"
+                    store.config.cloudSync.lastChangePageToken = nil
+                    saveCloudSyncSettings()
+                }
+                Button("Cancel", role: .cancel) {}
+            case .useAllICloud(let pendingPath):
+                Button("Use All of iCloud Drive") {
+                    if let path = pendingPath ?? CloudSyncService.detectICloudDrivePath() {
+                        store.config.cloudSync.iCloudDrivePath = path
+                        store.cloudSyncDetectFeedback = nil
+                        saveCloudSyncSettings()
+                    } else {
+                        store.cloudSyncDetectFeedback = "iCloud Drive folder wasn't found. Make sure you're signed into iCloud, or choose a folder manually."
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
             }
-            Button("Cancel", role: .cancel) {
-                pendingICloudPath = nil
-            }
-        } message: {
-            Text("Every downloaded file in iCloud Drive will be included in sync checks. Choose a smaller folder instead if you only want to sync specific files.")
+        } message: { dialog in
+            Text(dialogMessage(for: dialog))
+        }
+    }
+
+    private func dialogMessage(for dialog: CloudSyncDialog) -> String {
+        switch dialog {
+        case .turnOffTestMode(let willSyncNow):
+            return willSyncNow
+                ? "Automatic sync is turned on, so turning off Test mode immediately starts a real sync that can copy or replace files."
+                : "Test mode will be turned off. Live sync will start once Google Drive is signed in and an iCloud Drive folder is selected."
+        case .changeDirection(let direction, let willSyncNow):
+            return willSyncNow
+                ? "Automatic sync is turned on. Switching to \(direction.label) immediately triggers a live sync using that direction."
+                : "Changes sync direction to \(direction.label) for future live syncs."
+        case .signOut:
+            return "Removes Orbit's saved sign-in from Keychain, clears Orbit's sync history, and resets the selected Google Drive folder to My Drive. To revoke access completely, remove Orbit in your Google Account security settings."
+        case .useEntireDrive:
+            return "Every file in My Drive will be included in sync checks. Choose a smaller folder instead if you only want to sync specific files."
+        case .useAllICloud:
+            return "Every downloaded file in iCloud Drive will be included in sync checks. Choose a smaller folder instead if you only want to sync specific files."
         }
     }
 
@@ -684,8 +708,16 @@ struct CloudSyncView: View {
         if let cloudRoot = CloudSyncService.detectICloudDrivePath() {
             panel.directoryURL = URL(fileURLWithPath: cloudRoot, isDirectory: true)
         }
-        if panel.runModal() == .OK, let url = panel.url {
-            completion(url.path)
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let chosenPath = panel.url?.path else { return }
+            MainActor.assumeIsolated {
+                completion(chosenPath)
+            }
+        }
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            panel.beginSheetModal(for: window, completionHandler: handleResponse)
+        } else {
+            panel.begin(completionHandler: handleResponse)
         }
     }
 }

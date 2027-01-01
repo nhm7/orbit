@@ -16,7 +16,7 @@ Logs are written to a rolling file (1 MB cap, rotates atomically to `orbit.log.1
 
 ## General Settings (top-level `config.json`)
 
-Orbit recovers valid sections independently if a single field in `config.json` is invalid, backing up the original file as `config.json.bak` (logging a warning if that backup fails; only full-read failures, non-object JSON roots, or a newer `version` enter read-only mode).
+Orbit recovers valid sections independently if a field in `config.json` is invalid (an invalid field inside `cloudSync`, `power`, `upgrade`, or `cleaner` resets that enclosing section to defaults; invalid `enabled`/`showInMenuBar` flags inside `toolPreferences` default silently). The original file is backed up to `config.json.bak` (or a timestamped `config.json.<timestamp>-<id>.bak` if `config.json.bak` already exists). Read-only mode activates only when `version` is newer than Orbit supports or when a read/parse failure also fails to write a backup.
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
@@ -50,10 +50,10 @@ Orbit uses an ephemeral `127.0.0.1` loopback callback with OAuth 2.0 + PKCE, shu
 | `iCloudDrivePath` | Not selected | The local folder to sync; choose it before starting |
 | `direction` | `bidirectional` | `Both ways`, `Google Drive → iCloud Drive`, or `iCloud Drive → Google Drive` |
 | `moveConflictsAside` | `true` | Keeps a timestamped copy (never synced back, including dotfiles and extensionless files) when both sides changed since the last synced baseline (`~/Library/Application Support/Orbit/manifests/`), or on first sync when content differs (or MD5 is unavailable and size differs or timestamps are at least 2 seconds apart) within 2 minutes; this is not a backup |
-| `sweepIntervalMinutes` | `30` | How often to check Google Drive's Changes API (minimum `5`; UI offers `5 min`–`2 hours`) |
-| `debounceSeconds` | `8` | Wait time after saving a local file before running a sync (minimum `2`; UI offers `2 sec`–`30 sec`) |
+| `sweepIntervalMinutes` | `30` | How often to check Google Drive's Changes API (clamped `5`–`10080`; UI offers `5 min`–`2 hours`) |
+| `debounceSeconds` | `8` | Wait time after saving a local file before running a sync (clamped `2`–`300`; UI offers `2 sec`–`30 sec`) |
 | `dryRun` | `true` | Test mode — reports actions without modifying files |
-| `excludePatterns` | `.DS_Store`, `*.tmp`, `*.partial`, `*.icloud`, `*.gdoc`, `*.gsheet`, `*.gslides`, `*.gform`, `.git`, `node_modules` | Case-insensitive exact names or simple `*` prefix/suffix globs (bare `*` / `*.` are ignored and middle wildcards match literally; `*.orbit-tmp`, conflict copies, Google-native docs, and sizeless Drive items are always skipped) |
+| `excludePatterns` | `.DS_Store`, `*.tmp`, `*.partial`, `*.icloud`, `*.gdoc`, `*.gsheet`, `*.gslides`, `*.gform`, `.git`, `node_modules` | Case-insensitive exact names or simple `*` prefix/suffix globs (bare `*` / `*.` are ignored and middle wildcards match literally; `*.orbit-tmp`, conflict copies, Google-native docs, Drive shortcuts, sizeless Drive items, evicted/conflicted iCloud items, macOS package bundles, and symlinks are always skipped) |
 | `lastChangePageToken` | `null` | Persisted Google Drive Changes API cursor (captured before listing and saved after a clean live sync) |
 
 > Legacy `propagateDeletions` keys in older `config.json` files are ignored and dropped on save. Deletions are not synced.
@@ -67,15 +67,15 @@ Orbit uses an ephemeral `127.0.0.1` loopback callback with OAuth 2.0 + PKCE, shu
 | `preset` | `macOnly` | `Mac Only`, `Mac & Screen`, or `Custom` (legacy aliases `server24x7`, `off`, and `displayAwake` remain decodable) |
 | `preventSystemSleep` | `true` | Prevent Mac sleep in `Custom` mode |
 | `preventDisplaySleep` | `false` | Prevent screen sleep in `Custom` mode |
-| `durationMinutes` | `0` | Timer duration in minutes (`0` = until turned off) |
+| `durationMinutes` | `0` | Timer duration in minutes (`0` = until turned off; clamped `0`–`525600`) |
 | `activeUntil` | `null` | Persisted timer deadline (RFC 3339) checked across relaunches and after wake |
 | `previousACSnapshot` | `null` | Validated AC Power backup captured before 24×7 Mode runs |
 
-Under **Keep Mac awake when Orbit is not running**, Orbit inspects plugged-in `pmset -g custom` AC settings (`sleep`, `disksleep`, `displaysleep`, `womp`, `autorestart`). Before applying 24×7 Mode, Orbit reads and validates a snapshot of your previous AC settings (`previousACSnapshot`); if backup capture fails, Orbit aborts without changing system settings, and the backup is only saved if authorization succeeds. **Restore Previous Settings…** displays the saved timestamp and values before restoring them. If no valid snapshot is saved (including if a stored backup cannot be validated), **Set Suggested Defaults…** applies fixed values (`sleep 10`, `disksleep 10`, `displaysleep 10`, `womp 0`, `autorestart 0`) and clears any invalid backup.
+Under **Keep Mac awake when Orbit is not running**, Orbit inspects plugged-in `pmset -g custom` AC settings (`sleep`, `disksleep`, `displaysleep`, `womp`, `autorestart`). Before applying 24×7 Mode, Orbit verifies `config.json` is writable and reads/validates a snapshot of your previous AC settings (`previousACSnapshot`); if backup capture fails or config is read-only, Orbit aborts without changing system settings. Only the keys reported by `pmset -g custom` for `AC Power:` on your Mac are modified, and the backup is only saved if authorization succeeds. **Restore Previous Settings…** displays the saved timestamp and values before restoring them. If no valid snapshot is saved (including if a stored backup cannot be validated), **Set Suggested Defaults…** applies fixed values (`sleep 10`, `disksleep 10`, `displaysleep 10`, `womp 0`, `autorestart 0`) and clears any invalid backup.
 
 ## Upgrades
 
-Only tools detected on this Mac are shown. A manual Homebrew update can install a newer version than the one Orbit checked; npm, uv, and npm-installed Claude Code install the checked version (deprecated npm versions are skipped). Native and unrecognized Claude Code installs are checked read-only (update with `claude update`), and Homebrew cask Claude Code installs are tracked under Homebrew Apps to avoid duplicates.
+Only tools detected on this Mac are shown. A manual Homebrew update can install a newer version than the one Orbit checked; npm, uv, and npm-installed Claude Code install the checked version (deprecated npm versions are skipped). Native and unrecognized Claude Code installs (including bun/pnpm/yarn global installs) are checked read-only (update with `claude update`), and Homebrew cask Claude Code installs are tracked under Homebrew Apps to avoid duplicates.
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
@@ -86,10 +86,10 @@ Only tools detected on this Mac are shown. A manual Homebrew update can install 
 | `manageClaudeCode` / `manageNpmGlobal` / `manageUvTools` | `true` | Check Claude Code CLI (`npm`, native/unknown read-only, or via Homebrew Apps), global npm packages, and `uv` tools |
 | `checkMacOSUpdates` | `true` | Check waiting macOS system updates |
 | `onlyOnACPower` | `true` | Defer scheduled checks and installs on battery |
-| `macOSReminderDays` | `5` | Days before warning/notifying about a waiting macOS update (not clamped, so `0` or less notifies immediately; UI offers `1 day`–`2 weeks`; notification throttle only advances when macOS permits delivery) |
+| `macOSReminderDays` | `5` | Days before warning/notifying about a waiting macOS update (clamped to minimum `1`; UI offers `1 day`–`2 weeks`; notification throttle only advances when macOS permits delivery) |
 | `autoInitiateMacOSUpdate` | `false` | Auto-download waiting macOS updates during scheduled checks after reminder threshold (throttles follow-up attempts for 24 hours after any download attempt starts; cancelled attempts revert `lastMacOSDownloadAttemptAt`) |
 
-Note: `uv` tools installed with `--with` dependencies are skipped during automated checks and updates so Orbit does not strip injected packages.
+Note: `uv` tools require a `uv` version supporting `--show-extras` and `--show-with`, and tools installed with `--with` dependencies are skipped so Orbit never strips extras or injected packages.
 
 Persisted macOS update tracking fields in `upgrade`: `firstSeenMacOSUpdate`, `firstSeenMacOSUpdateLabel`, `lastNotifiedMacOSUpdateLabel`, `lastNotifiedMacOSUpdateAt`, `lastDownloadedMacOSUpdateLabel`, and `lastMacOSDownloadAttemptAt`.
 

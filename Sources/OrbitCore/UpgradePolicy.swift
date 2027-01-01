@@ -101,6 +101,10 @@ public enum UpgradePolicy {
     /// Homebrew cask installs or running `npm list -g` against native installs.
     public static func classifyClaudeCodeInstall(resolvedExecutablePath: String) -> ClaudeCodeInstallMethod {
         let lower = resolvedExecutablePath.lowercased()
+        if lower.contains("/.bun/") || lower.contains("/pnpm/") || lower.contains("/.pnpm/")
+            || lower.contains("/yarn/") || lower.contains("/.yarn/") {
+            return .unknown
+        }
         if lower.contains("/node_modules/@anthropic-ai/claude-code/") {
             return .npm
         }
@@ -259,7 +263,7 @@ public enum UpgradePolicy {
             return false
         }
         let basePart = spec.split(separator: "[", maxSplits: 1).first.map(String.init) ?? spec
-        guard !basePart.isEmpty else { return false }
+        guard !basePart.isEmpty, !basePart.contains(",") else { return false }
         let atCheck = basePart.hasPrefix("@") ? basePart.dropFirst() : basePart[...]
         let atParts = atCheck.split(separator: "@", omittingEmptySubsequences: false)
         guard atParts.count <= 2, atParts.allSatisfy({ !$0.isEmpty }) else { return false }
@@ -272,7 +276,7 @@ public enum UpgradePolicy {
 
     /// Validates a version string before passing it to a CLI tool.
     public static func isSafeVersion(_ version: String) -> Bool {
-        guard !version.isEmpty, !version.hasPrefix("-") else { return false }
+        guard !version.isEmpty, !version.hasPrefix("-"), !version.hasPrefix("+") else { return false }
         return matches(safeVersionRegex, version)
     }
 
@@ -347,7 +351,7 @@ public enum UpgradePolicy {
     // MARK: - Version Parsing Helpers
 
     private static func normalizeVersionBody(_ version: String) -> String {
-        let withoutBuild = version.split(separator: "+", maxSplits: 1).first.map(String.init) ?? version
+        let withoutBuild = version.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? version
         var trimmed = withoutBuild.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if trimmed.hasPrefix("v") { trimmed.removeFirst() }
         return trimmed

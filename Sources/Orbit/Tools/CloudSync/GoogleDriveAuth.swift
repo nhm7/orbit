@@ -68,6 +68,7 @@ final class GoogleDriveAuth: ObservableObject {
     private var activeRefreshWaiterIDs = Set<UUID>()
     private var refreshGeneration: UInt64 = 0
     private(set) var sessionGeneration: UInt64 = 0
+    private(set) var loginGeneration: UInt64 = 0
     private var activeTokenOwnerGeneration: UInt64 = 0
     private var cachedAccessToken: String?
     private var cachedExpiresEpoch: TimeInterval?
@@ -231,6 +232,7 @@ final class GoogleDriveAuth: ObservableObject {
             throw GoogleAuthError.keychainWriteFailed
         }
 
+        isSignedIn = false
         accountEmail = nil
         accountID = nil
         KeychainStore.delete(account: Keys.email)
@@ -253,6 +255,7 @@ final class GoogleDriveAuth: ObservableObject {
             if activeTokenOwnerGeneration == generation { clearTokensOnly() }
             throw GoogleAuthError.cancelled
         }
+        loginGeneration &+= 1
         isSignedIn = true
         OrbitLogger.shared.log(.info, category: "Cloud Sync", "Signed in to Google Drive")
     }
@@ -450,8 +453,10 @@ final class GoogleDriveAuth: ObservableObject {
             }
         } else if clearRefreshIfOmitted {
             // Never keep a prior account's refresh token if a new authorization exchange omitted one.
-            if !KeychainStore.delete(account: Keys.refreshToken) {
+            guard KeychainStore.delete(account: Keys.refreshToken) else {
                 OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not clear previous refresh token from Keychain")
+                clearTokensOnly()
+                throw GoogleAuthError.keychainWriteFailed
             }
         }
         let parsedExpires: Double = {

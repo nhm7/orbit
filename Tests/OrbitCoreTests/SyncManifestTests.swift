@@ -156,10 +156,16 @@ final class SyncManifestTests: XCTestCase {
 
         let unsupported = SyncManifest(version: 2, rootFolderID: "root", localRootPath: "/tmp/sync", updatedAt: t0)
         try unsupported.save(to: url)
-        guard case .corrupt(_, let versionBackup) = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync") else {
-            return XCTFail("Expected corrupt result for unsupported manifest version")
+        guard case .unsupportedVersion(2) = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync") else {
+            return XCTFail("Expected unsupportedVersion(2) for newer manifest version")
         }
-        XCTAssertNotNil(versionBackup)
+
+        let older = SyncManifest(version: 0, rootFolderID: "root", localRootPath: "/tmp/sync", updatedAt: t0)
+        try older.save(to: url)
+        guard case .corrupt(_, let olderBackup) = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync") else {
+            return XCTFail("Expected corrupt result for obsolete manifest version")
+        }
+        XCTAssertNotNil(olderBackup)
 
         try Data("{corrupt".utf8).write(to: url)
         guard case .corrupt(_, let backupURL) = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync") else {
@@ -167,6 +173,11 @@ final class SyncManifestTests: XCTestCase {
         }
         XCTAssertNotNil(backupURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: backupURL!.path))
+
+        guard case .corrupt(_, let secondBackupURL) = SyncManifest.load(from: url, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync") else {
+            return XCTFail("Expected corrupt result on repeated load")
+        }
+        XCTAssertEqual(secondBackupURL, backupURL)
     }
 
     func testClassifySingleSidedBaselineChangeWithoutMD5DoesNotSuppressEdit() {

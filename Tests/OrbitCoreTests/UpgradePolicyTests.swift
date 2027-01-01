@@ -342,5 +342,20 @@ final class UpgradePolicyTests: XCTestCase {
         XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 167), "167 hours")
         XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 335), "335 hours")
         XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 47), "47 hours")
+        XCTAssertEqual(
+            UpgradePolicy.classifyClaudeCodeInstall(resolvedExecutablePath: "/Users/alice/.bun/install/global/node_modules/@anthropic-ai/claude-code/cli.js"),
+            .unknown
+        )
+        XCTAssertEqual(
+            UpgradePolicy.classifyClaudeCodeInstall(resolvedExecutablePath: "/Users/alice/Library/pnpm/global/5/node_modules/@anthropic-ai/claude-code/cli.js"),
+            .unknown
+        )
+        XCTAssertEqual(
+            UpgradePolicy.classifyClaudeCodeInstall(resolvedExecutablePath: "/Users/alice/.yarn/global/node_modules/@anthropic-ai/claude-code/cli.js"),
+            .unknown
+        )
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg,other"))
+        XCTAssertFalse(UpgradePolicy.isSafeVersion("+1.2.3"))
+        XCTAssertEqual(UpgradePolicy.compareVersions("+1.2.3", "1.2.3"), -1)
     }
 }

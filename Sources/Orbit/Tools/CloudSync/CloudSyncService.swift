@@ -153,12 +153,14 @@ private final class WeakCloudSyncBox: @unchecked Sendable {
     let rootNoSlash: String
     let rootPrefix: String
     let excludes: [String]
-    init(_ service: CloudSyncService, rootPath: String, excludes: [String]) {
+    let watcherGeneration: UInt64
+    init(_ service: CloudSyncService, rootPath: String, excludes: [String], watcherGeneration: UInt64) {
         self.service = service
         let resolved = URL(fileURLWithPath: rootPath, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
         self.rootPrefix = resolved.hasSuffix("/") ? resolved : resolved + "/"
         self.rootNoSlash = resolved.count > 1 && resolved.hasSuffix("/") ? String(resolved.dropLast()) : resolved
         self.excludes = excludes
+        self.watcherGeneration = watcherGeneration
     }
 
     func shouldIgnore(fullPath: String) -> Bool {
@@ -215,7 +217,9 @@ final class CloudSyncService: ObservableObject {
     private var pendingLocalChanges = false
     private var retryPending = false
     private var configurationGeneration: UInt64 = 0
-    private var suppressLocalEventsUntil: Date = .distantPast
+    private var watcherGeneration: UInt64 = 0
+    private var lastKnownLoginGeneration: UInt64?
+    private var suppressLocalEventsUntil: ContinuousClock.Instant?
     private var watchedPath: String?
     private var watchedExcludes: [String] = []
     private var scheduledIntervalSeconds: TimeInterval?
@@ -278,8 +282,26 @@ final class CloudSyncService: ObservableObject {
     }
 
     func apply(enabled: Bool, config: CloudSyncConfig, skipInitialSync: Bool = false) {
+        var nextConfig = config
+        let authSessionChanged: Bool
+        if let previousLogin = lastKnownLoginGeneration {
+            authSessionChanged = previousLogin != auth.loginGeneration
+        } else {
+            authSessionChanged = false
+        }
+        lastKnownLoginGeneration = auth.loginGeneration
+        if authSessionChanged {
+            lastKnownRootFolderID = nil
+            lastKnownFolderIDs = []
+            lastKnownFileIDs = []
+            if nextConfig.lastChangePageToken != nil {
+                nextConfig.lastChangePageToken = nil
+                onChangePageTokenUpdate?(nil)
+            }
+        }
+
         var previousSyncRules = activeConfig
-        var nextSyncRules = config
+        var nextSyncRules = nextConfig
         // The cursor and timing intervals are not part of the folder pair or its copy rules.
         previousSyncRules.lastChangePageToken = nil
         previousSyncRules.sweepIntervalMinutes = 0
@@ -287,7 +309,7 @@ final class CloudSyncService: ObservableObject {
         nextSyncRules.lastChangePageToken = nil
         nextSyncRules.sweepIntervalMinutes = 0
         nextSyncRules.debounceSeconds = 0
-        let configurationChanged = previousSyncRules != nextSyncRules
+        let configurationChanged = previousSyncRules != nextSyncRules || authSessionChanged
         let starting = enabled && !isEnabled
         let wasWatching = isWatching
         let invalidateRun = configurationChanged || !enabled || !auth.isSignedIn
@@ -295,7 +317,7 @@ final class CloudSyncService: ObservableObject {
             configurationGeneration &+= 1
             syncTask?.cancel()
         }
-        if configurationChanged && activeConfig.googleDriveFolderID != config.googleDriveFolderID {
+        if configurationChanged && activeConfig.googleDriveFolderID != nextConfig.googleDriveFolderID {
             lastKnownRootFolderID = nil
             lastKnownFolderIDs = []
             lastKnownFileIDs = []
@@ -304,8 +326,8 @@ final class CloudSyncService: ObservableObject {
             // FSEvents cannot report edits made before this watcher started.
             retryPending = true
         }
-        let pathChanged = activeConfig.iCloudDrivePath != config.iCloudDrivePath
-        activeConfig = config
+        let pathChanged = activeConfig.iCloudDrivePath != nextConfig.iCloudDrivePath
+        activeConfig = nextConfig
         isEnabled = enabled
         if pathChanged || !iCloudFolderChecked {
             lastCheckedICloudPath = config.iCloudDrivePath
@@ -388,6 +410,7 @@ final class CloudSyncService: ObservableObject {
     }
 
     private func stopEventStreamOnly() {
+        watcherGeneration &+= 1
         if let stream = eventStream {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
@@ -417,7 +440,7 @@ final class CloudSyncService: ObservableObject {
         cancelSync()
         retryPending = false
         pendingLocalChanges = false
-        suppressLocalEventsUntil = .distantPast
+        suppressLocalEventsUntil = nil
         lastKnownRootFolderID = nil
         lastKnownFolderIDs = []
         lastKnownFileIDs = []
@@ -599,12 +622,12 @@ final class CloudSyncService: ObservableObject {
                 tokenRefresher: tokenCtx.refresher
             )
 
-            // Suppress iCloud daemon (`bird`) follow-up metadata writes briefly after real writes or mtime alignments.
+            // Suppress iCloud daemon (`bird`) follow-up metadata writes briefly after real writes, mtime alignments, or rolled-back conflict copies.
             if !cfg.dryRun,
                generation == self.configurationGeneration,
                authGeneration == self.auth.sessionGeneration,
-               (summary.copiedToICloud > 0 || summary.copiedToGoogle > 0 || summary.conflictsPreserved > 0) {
-                self.suppressLocalEventsUntil = Date().addingTimeInterval(6)
+               (summary.copiedToICloud > 0 || summary.copiedToGoogle > 0 || summary.conflictsPreserved > 0 || summary.errors > 0) {
+                self.suppressLocalEventsUntil = ContinuousClock.now.advanced(by: .seconds(6))
             }
 
             for line in failureLogs {
@@ -712,7 +735,7 @@ final class CloudSyncService: ObservableObject {
         } else if !wasCancelled && (summary.abortedMessage != nil || summary.errors > 0) {
             health = .warning(summary.abortedMessage != nil ? "Paused" : "Sync errors")
         } else if isEnabled {
-            health = isWatching ? .active(cfg.dryRun ? "Test mode" : "Watching") : .idle
+            health = isWatching ? .active(activeConfig.dryRun ? "Test mode" : "Watching") : .idle
         } else {
             health = .off
         }
@@ -726,7 +749,8 @@ final class CloudSyncService: ObservableObject {
 
     private func startWatching(path: String, excludes: [String]) {
         let resolvedPath = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
-        let box = WeakCloudSyncBox(self, rootPath: resolvedPath, excludes: excludes)
+        let currentWatcherGen = watcherGeneration
+        let box = WeakCloudSyncBox(self, rootPath: resolvedPath, excludes: excludes, watcherGeneration: currentWatcherGen)
         let retainedPointer = Unmanaged.passRetained(box).toOpaque()
         var context = FSEventStreamContext(
             version: 0,
@@ -763,8 +787,9 @@ final class CloudSyncService: ObservableObject {
                 }
             }
             guard shouldSync else { return }
+            let eventWatcherGen = box.watcherGeneration
             Task { @MainActor in
-                guard let service = box.service else { return }
+                guard let service = box.service, service.watcherGeneration == eventWatcherGen else { return }
                 if rootChanged {
                     OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Watched iCloud Drive folder moved or changed; reconnecting watcher")
                     service.stopEventStreamOnly()
@@ -820,11 +845,18 @@ final class CloudSyncService: ObservableObject {
             pendingLocalChanges = true
             return
         }
-        let baseDelay = Double(max(2, activeConfig.debounceSeconds))
+        let baseDelay = Double(min(max(2, activeConfig.debounceSeconds), 300))
         let delay: Double
-        if !bypassSuppression && Date() < suppressLocalEventsUntil {
-            // Defer instead of dropping so genuine user edits arriving right after a sync are never lost.
-            delay = max(baseDelay, suppressLocalEventsUntil.timeIntervalSinceNow + 0.5)
+        if !bypassSuppression, let until = suppressLocalEventsUntil {
+            let now = ContinuousClock.now
+            if now < until {
+                // Defer instead of dropping so genuine user edits arriving right after a sync are never lost.
+                let components = now.duration(to: until).components
+                let remaining = Double(components.seconds) + Double(components.attoseconds) / 1e18
+                delay = max(baseDelay, remaining + 0.5)
+            } else {
+                delay = baseDelay
+            }
         } else {
             delay = baseDelay
         }
@@ -858,7 +890,7 @@ final class CloudSyncService: ObservableObject {
     }
 
     private nonisolated static func cloneOrCopyItem(from source: URL, to destination: URL) throws {
-        if Darwin.clonefile(source.path, destination.path, 0) == 0 {
+        if Darwin.clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0 {
             return
         }
         try FileManager.default.copyItem(at: source, to: destination)
@@ -910,6 +942,9 @@ final class CloudSyncService: ObservableObject {
             baselineManifest = existing
         case .missing:
             baselineManifest = SyncManifest(rootFolderID: remoteRootID, localRootPath: resolvedLocalPath, accountEmail: accountEmail, accountID: accountID)
+        case .unsupportedVersion(let ver):
+            summary.abortedMessage = "Sync baseline manifest uses a newer format (version \(ver)); update Orbit before syncing."
+            return (summary, logs, nil, nil)
         case .corrupt(let error, let backupURL):
             let backupNote = backupURL.map { " (backed up to \($0.lastPathComponent))" } ?? ""
             logs.append("Sync baseline manifest could not be read\(backupNote); rebuilding safely: \(error.localizedDescription)")
@@ -1337,6 +1372,7 @@ final class CloudSyncService: ObservableObject {
                                 local: l,
                                 parentID: r.parentID,
                                 existingFileID: r.id,
+                                existingRemoteName: r.name,
                                 expectedRemoteModified: r.modifiedTime,
                                 tokenProvider: tokenProvider,
                                 tokenRefresher: tokenRefresher,
@@ -1415,6 +1451,7 @@ final class CloudSyncService: ObservableObject {
                             local: l,
                             parentID: r.parentID,
                             existingFileID: r.id,
+                            existingRemoteName: r.name,
                             expectedRemoteModified: r.modifiedTime,
                             tokenProvider: tokenProvider,
                             tokenRefresher: tokenRefresher,
@@ -1479,6 +1516,7 @@ final class CloudSyncService: ObservableObject {
         local: LocalFileMeta,
         parentID: String,
         existingFileID: String?,
+        existingRemoteName: String? = nil,
         expectedRemoteModified: Date?,
         tokenProvider: @escaping GoogleDriveClient.TokenProvider,
         tokenRefresher: @escaping GoogleDriveClient.TokenRefresher,
@@ -1504,6 +1542,7 @@ final class CloudSyncService: ObservableObject {
             name: local.url.lastPathComponent,
             parentID: parentID,
             existingFileID: existingFileID,
+            expectedRemoteName: existingRemoteName,
             expectedRemoteModified: expectedRemoteModified,
             modifiedTime: local.modificationDate,
             accessToken: tokenProvider(),

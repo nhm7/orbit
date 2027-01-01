@@ -46,6 +46,7 @@ public enum SyncManifestAction: Equatable, Sendable {
 public enum SyncManifestLoadResult: Sendable {
     case loaded(SyncManifest)
     case missing
+    case unsupportedVersion(Int)
     case corrupt(Error, backupURL: URL?)
 }
 
@@ -191,6 +192,9 @@ public struct SyncManifest: Codable, Equatable, Sendable {
                 return parsed
             }
             let manifest = try decoder.decode(SyncManifest.self, from: data)
+            if manifest.version > currentVersion {
+                return .unsupportedVersion(manifest.version)
+            }
             guard manifest.version == currentVersion else {
                 let err = NSError(
                     domain: "SyncManifest",
@@ -279,13 +283,21 @@ public struct SyncManifest: Codable, Equatable, Sendable {
     private static func backupCorruptFile(at url: URL) -> URL? {
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
-        var backupURL = dir.appendingPathComponent(url.lastPathComponent + ".bak")
-        if fm.fileExists(atPath: backupURL.path) {
-            let stamp = DriveHelpers.formatRFC3339(Date()).replacingOccurrences(of: ":", with: "-")
-            backupURL = dir.appendingPathComponent("\(url.lastPathComponent).\(stamp)-\(UUID().uuidString.prefix(8)).bak")
-        }
         do {
             let data = try Data(contentsOf: url)
+            let prefix = url.lastPathComponent + "."
+            if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for candidate in existing where candidate.lastPathComponent.hasPrefix(prefix) && candidate.pathExtension == "bak" {
+                    if let existingData = try? Data(contentsOf: candidate), existingData == data {
+                        return candidate
+                    }
+                }
+            }
+            var backupURL = dir.appendingPathComponent(url.lastPathComponent + ".bak")
+            if fm.fileExists(atPath: backupURL.path) {
+                let stamp = DriveHelpers.formatRFC3339(Date()).replacingOccurrences(of: ":", with: "-")
+                backupURL = dir.appendingPathComponent("\(url.lastPathComponent).\(stamp)-\(UUID().uuidString.prefix(8)).bak")
+            }
             guard fm.createFile(atPath: backupURL.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
                 return nil
             }

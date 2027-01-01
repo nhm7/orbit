@@ -15,7 +15,7 @@ public enum CleanerPolicy {
               name != "..",
               !name.contains("/"),
               !name.contains("\0"),
-              !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else { return false }
+              !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || (0x80...0x9F).contains($0.value) }) else { return false }
         return targetID != "cargo" || isCargoCrateArchive(name: name)
     }
 
