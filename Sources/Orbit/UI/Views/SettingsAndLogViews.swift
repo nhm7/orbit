@@ -156,7 +156,7 @@ struct ActivityLogView: View {
         .confirmationDialog("Clear Activity Log View?", isPresented: $showClearConfirm, titleVisibility: .visible) {
             Button("Clear View") {
                 searchText = ""
-                levelFilter = nil
+                levelFilter = .all
                 logger.clear()
             }
             Button("Cancel", role: .cancel) {}
