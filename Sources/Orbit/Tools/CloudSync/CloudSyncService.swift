@@ -669,7 +669,7 @@ final class CloudSyncService: ObservableObject {
                 if rootChanged {
                     OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Watched iCloud Drive folder moved or changed; reconnecting watcher")
                     service.stopEventStreamOnly()
-                    if service.isEnabled && service.auth.isSignedIn && Self.isValidDirectory(atPath: service.activeConfig.iCloudDrivePath) {
+                    if service.isEnabled && service.auth.isSignedIn && CloudSyncService.isValidDirectory(atPath: service.activeConfig.iCloudDrivePath) {
                         service.startWatching(path: service.activeConfig.iCloudDrivePath, excludes: service.activeConfig.excludePatterns)
                         if !service.isWatching {
                             service.health = .warning("Watch failed")
