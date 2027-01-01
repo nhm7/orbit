@@ -15,6 +15,7 @@ enum ProcessRunner {
     static var standardEnvironment: [String: String] {
         var env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let systemPaths = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
         let extraPaths = [
             "/opt/homebrew/bin",
             "/opt/homebrew/sbin",
@@ -22,15 +23,12 @@ enum ProcessRunner {
             "\(home)/.local/bin",
             "\(home)/.npm-global/bin",
             "\(home)/.cargo/bin",
-            "\(home)/.bun/bin",
-            "/usr/bin",
-            "/bin",
-            "/usr/sbin",
-            "/sbin"
+            "\(home)/.bun/bin"
         ]
         let existing = (env["PATH"] ?? "").split(separator: ":").map(String.init)
+        let userExisting = existing.filter { !systemPaths.contains($0) }
         var merged: [String] = []
-        for path in extraPaths + existing where !merged.contains(path) {
+        for path in userExisting + extraPaths + systemPaths where !merged.contains(path) {
             merged.append(path)
         }
         env["PATH"] = merged.joined(separator: ":")
@@ -123,6 +121,7 @@ enum ProcessRunner {
         var buffer = [UInt8](repeating: 0, count: 65_536)
 
         while true {
+            if stopFlag.withLock({ $0 }) { break }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let pr = Darwin.poll(&pfd, 1, 150)
             if pr < 0 {
@@ -130,7 +129,6 @@ enum ProcessRunner {
                 break
             }
             if pr == 0 {
-                if stopFlag.withLock({ $0 }) { break }
                 continue
             }
             let n = buffer.withUnsafeMutableBytes { raw -> Int in
@@ -145,7 +143,6 @@ enum ProcessRunner {
             } else if n == 0 {
                 break
             } else if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
-                if stopFlag.withLock({ $0 }) { break }
                 continue
             } else {
                 break
@@ -209,8 +206,9 @@ enum ProcessRunner {
                         return
                     }
                     guard Darwin.pipe(&errFDs) == 0 else {
+                        let pipeErrno = errno
                         Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
-                        continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not create stderr pipe (errno \(errno))"))
+                        continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not create stderr pipe (errno \(pipeErrno))"))
                         return
                     }
                     setCloseOnExec(outFDs[0]); setCloseOnExec(outFDs[1])
@@ -225,13 +223,18 @@ enum ProcessRunner {
                     }
                     defer { posix_spawn_file_actions_destroy(&fileActions) }
 
-                    posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
-                    posix_spawn_file_actions_adddup2(&fileActions, outFDs[1], STDOUT_FILENO)
-                    posix_spawn_file_actions_adddup2(&fileActions, errFDs[1], STDERR_FILENO)
-                    posix_spawn_file_actions_addclose(&fileActions, outFDs[0])
-                    posix_spawn_file_actions_addclose(&fileActions, errFDs[0])
-                    posix_spawn_file_actions_addclose(&fileActions, outFDs[1])
-                    posix_spawn_file_actions_addclose(&fileActions, errFDs[1])
+                    var faStatus = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+                    if faStatus == 0 { faStatus = posix_spawn_file_actions_adddup2(&fileActions, outFDs[1], STDOUT_FILENO) }
+                    if faStatus == 0 { faStatus = posix_spawn_file_actions_adddup2(&fileActions, errFDs[1], STDERR_FILENO) }
+                    for fd in [outFDs[0], errFDs[0], outFDs[1], errFDs[1]] where fd > STDERR_FILENO && faStatus == 0 {
+                        faStatus = posix_spawn_file_actions_addclose(&fileActions, fd)
+                    }
+                    guard faStatus == 0 else {
+                        Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
+                        Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                        continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not configure spawn file actions (\(String(cString: strerror(faStatus))))"))
+                        return
+                    }
 
                     var attrs: posix_spawnattr_t?
                     guard posix_spawnattr_init(&attrs) == 0 else {
@@ -242,17 +245,47 @@ enum ProcessRunner {
                     }
                     defer { posix_spawnattr_destroy(&attrs) }
 
-                    posix_spawnattr_setflags(&attrs, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
-                    posix_spawnattr_setpgroup(&attrs, 0)
-                    posix_spawnattr_set_qos_class_np(&attrs, QOS_CLASS_UTILITY)
+                    var attrStatus = posix_spawnattr_setflags(&attrs, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
+                    if attrStatus == 0 { attrStatus = posix_spawnattr_setpgroup(&attrs, 0) }
+                    if attrStatus == 0 { attrStatus = posix_spawnattr_set_qos_class_np(&attrs, QOS_CLASS_UTILITY) }
+                    guard attrStatus == 0 else {
+                        Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
+                        Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                        continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not configure spawn attributes (\(String(cString: strerror(attrStatus))))"))
+                        return
+                    }
 
                     let envMap = environment ?? standardEnvironment
-                    let argv: [UnsafeMutablePointer<CChar>?] = ([resolvedPath] + arguments).map { strdup($0) } + [nil]
-                    let envp: [UnsafeMutablePointer<CChar>?] = envMap.map { strdup("\($0.key)=\($0.value)") } + [nil]
+                    let argStrings = [resolvedPath] + arguments
+                    let envStrings = envMap.map { "\($0.key)=\($0.value)" }
+                    var argv: [UnsafeMutablePointer<CChar>?] = []
+                    argv.reserveCapacity(argStrings.count + 1)
+                    var envp: [UnsafeMutablePointer<CChar>?] = []
+                    envp.reserveCapacity(envStrings.count + 1)
                     defer {
                         for ptr in argv { free(ptr) }
                         for ptr in envp { free(ptr) }
                     }
+                    for s in argStrings {
+                        guard let dup = strdup(s) else {
+                            Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
+                            Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                            continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Out of memory building process arguments"))
+                            return
+                        }
+                        argv.append(dup)
+                    }
+                    argv.append(nil)
+                    for s in envStrings {
+                        guard let dup = strdup(s) else {
+                            Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
+                            Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                            continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Out of memory building process environment"))
+                            return
+                        }
+                        envp.append(dup)
+                    }
+                    envp.append(nil)
 
                     var pid: pid_t = 0
                     let spawnStatus = posix_spawn(&pid, resolvedPath, &fileActions, &attrs, argv, envp)

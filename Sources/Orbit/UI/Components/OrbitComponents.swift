@@ -115,12 +115,13 @@ struct ToolHeaderView: View {
 }
 
 struct OrbitCard<Content: View>: View {
+    var fillHeight: Bool = false
     @ViewBuilder let content: Content
 
     var body: some View {
         content
             .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: fillHeight ? .topLeading : .leading)
             .background(
                 RoundedRectangle(cornerRadius: OrbitTheme.cardRadius, style: .continuous)
                     .fill(Color(nsColor: .controlBackgroundColor))
@@ -183,9 +184,19 @@ enum ToolSummaryFormatter {
                 ? "Cleanup cancelled; some files may have been removed."
                 : "Scan cancelled."
         }
+        let selected = Set(cleaner.availableTargets.filter { store.config.cleaner.isTargetEnabled($0) })
+        let clampedMinDays = max(1, store.config.cleaner.minUnusedDays)
+        let matchesLastRun = cleaner.lastScannedMinDays == clampedMinDays && cleaner.lastScannedTargets == selected
         let selectedReports = cleaner.reports.filter { store.config.cleaner.isTargetEnabled($0.id) }
         let errorCount = selectedReports.reduce(0) { $0 + $1.errorCount }
         let skippedBusy = selectedReports.contains { $0.skippedBecauseBusy }
+
+        guard matchesLastRun else {
+            if cleaner.lastScannedMinDays != nil {
+                return "Selection or age filter changed — scan again."
+            }
+            return store.isEnabled(.cleaner) ? "Scan to check for old files." : fallbackWhenOff
+        }
 
         if cleaner.lastActionWasClean {
             if cleaner.lastCleanedBytes > 0 {
@@ -205,12 +216,6 @@ enum ToolSummaryFormatter {
             return "Scan again to check for old files."
         }
 
-        let selected = Set(cleaner.availableTargets.filter { store.config.cleaner.isTargetEnabled($0) })
-        let clampedMinDays = max(1, store.config.cleaner.minUnusedDays)
-        guard cleaner.lastScannedMinDays == clampedMinDays,
-              cleaner.lastScannedTargets == selected else {
-            return store.isEnabled(.cleaner) ? "Scan to check for old files." : fallbackWhenOff
-        }
         let bytes = selectedReports.reduce(Int64(0)) { $0 + $1.remainingBytes }
         if bytes > 0 {
             let formatted = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)

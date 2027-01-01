@@ -159,7 +159,7 @@ struct CleanerView: View {
                                 .foregroundStyle(store.config.cleaner.moveToTrash ? Color.secondary : OrbitTheme.statusAmber)
                         }
                     }
-                    if store.config.cleaner.onlyOnACPower && !store.isOnACPower {
+                    if store.isEnabled(.cleaner) && store.config.cleaner.onlyOnACPower && !store.isOnACPower {
                         Text("On battery power — scheduled automatic cleanup will wait until plugged in.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -190,6 +190,7 @@ struct CleanerView: View {
                                 Text("90 days").tag(90)
                             }
                             .labelsHidden()
+                            .accessibilityLabel("Only clean files older than")
                             .fixedSize()
                         }
 
@@ -207,6 +208,7 @@ struct CleanerView: View {
                                 Text("Once a month").tag(720)
                             }
                             .labelsHidden()
+                            .accessibilityLabel("Automatic cleanup interval")
                             .fixedSize()
                         }
 
@@ -308,7 +310,17 @@ struct CleanerView: View {
     }
 
     private var actionButtons: some View {
-        HStack(spacing: 8) {
+        let scanDisabledReason: String? = isBusy
+            ? "Cleaner is currently running"
+            : (enabledDetectedCount == 0 ? "Select at least one supported cache target below" : nil)
+        let cleanDisabledReason: String? = isBusy
+            ? "Cleaner is currently running"
+            : (enabledDetectedCount == 0
+                ? "Select at least one supported cache target below"
+                : (store.cleaner.lastRunWasCancelled || isScanStale || store.cleaner.lastActionWasClean
+                    ? "Run a fresh scan before cleaning"
+                    : (selectedReclaimableBytes == 0 ? "No eligible old files were found" : nil)))
+        return HStack(spacing: 8) {
             if isBusy {
                 ProgressView().controlSize(.small)
                 Text(store.serviceHealth(for: .cleaner).label)
@@ -325,7 +337,8 @@ struct CleanerView: View {
             } label: {
                 Label("Scan", systemImage: "magnifyingglass")
             }
-            .disabled(isBusy || enabledDetectedCount == 0)
+            .disabled(scanDisabledReason != nil)
+            .help(scanDisabledReason ?? "Scan selected caches without removing anything")
 
             Button {
                 showCleanConfirm = true
@@ -334,7 +347,8 @@ struct CleanerView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(OrbitTheme.cleanerButtonTint)
-            .disabled(isBusy || enabledDetectedCount == 0 || selectedReclaimableBytes == 0 || isScanStale || store.cleaner.lastActionWasClean || store.cleaner.lastRunWasCancelled)
+            .disabled(cleanDisabledReason != nil)
+            .help(cleanDisabledReason ?? (store.config.cleaner.moveToTrash ? "Move eligible old files to Trash" : "Permanently delete eligible old files"))
         }
     }
 
@@ -379,34 +393,7 @@ struct CleanerView: View {
     }
 
     private var headlineText: String {
-        if store.cleaner.lastRunWasCancelled {
-            return store.cleaner.lastActionWasClean ? "Cleanup cancelled" : "Scan cancelled"
-        }
-        let selectedReports = store.cleaner.reports.filter { store.config.cleaner.isTargetEnabled($0.id) }
-        if selectedReclaimableBytes == 0 && selectedReports.contains(where: { $0.errorCount > 0 }) {
-            return store.cleaner.lastActionWasClean ? "Some items couldn't be removed" : "Some items couldn't be scanned"
-        }
-        if selectedReclaimableBytes == 0 && selectedReports.contains(where: { $0.skippedBecauseBusy }) {
-            return "Some items were skipped"
-        }
-        if store.cleaner.lastActionWasClean && selectedReclaimableBytes == 0 {
-            if store.cleaner.lastCleanedBytes > 0 {
-                let formatted = ByteCountFormatter.string(fromByteCount: store.cleaner.lastCleanedBytes, countStyle: .file)
-                let verb = store.cleaner.lastCleanedMovedToTrash == true ? "Moved to Trash" : "Cleaned"
-                return "\(verb) \(formatted)"
-            }
-            return "Everything is already clean"
-        }
-        if store.cleaner.lastActionWasClean && selectedReclaimableBytes > 0 {
-            return "Some files were not removed — scan again"
-        }
-        if selectedReclaimableBytes > 0 {
-            let formatted = ByteCountFormatter.string(fromByteCount: selectedReclaimableBytes, countStyle: .file)
-            return "\(formatted) ready to remove"
-        }
-        if store.cleaner.lastRunAt != nil {
-            return "Nothing old to remove"
-        }
-        return "Ready to scan"
+        let fallback = (store.cleaner.lastRunAt != nil && !isScanStale) ? "Nothing old to remove" : "Ready to scan"
+        return ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: fallback)
     }
 }

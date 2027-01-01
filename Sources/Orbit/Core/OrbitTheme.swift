@@ -4,7 +4,6 @@ import AppKit
 /// Minimalistic color tokens aligned with Apple Human Interface Guidelines.
 /// Tool brand colors stay distinct from semantic status colors.
 enum OrbitTheme {
-    static let orbitAccent = Color.accentColor
     static let syncBlue = Color.blue
     static let powerOrange = Color.orange
     static let upgradeIndigo = Color.indigo
@@ -19,7 +18,7 @@ enum OrbitTheme {
     })
     static let powerButtonTint = Color(nsColor: NSColor(name: nil) { appearance in
         if isDark(appearance) {
-            return NSColor(srgbRed: 0.78, green: 0.33, blue: 0.04, alpha: 1.0)
+            return NSColor(srgbRed: 0.72, green: 0.30, blue: 0.02, alpha: 1.0)
         }
         return NSColor(srgbRed: 0.68, green: 0.28, blue: 0.0, alpha: 1.0)
     })

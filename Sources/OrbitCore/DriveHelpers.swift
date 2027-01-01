@@ -25,7 +25,7 @@ public enum DriveHelpers {
                let tIdx = raw.firstIndex(of: "T") ?? raw.firstIndex(of: "t"),
                dotIdx > tIdx {
                 let afterDot = raw[raw.index(after: dotIdx)...]
-                let digits = afterDot.prefix { $0.isNumber }
+                let digits = afterDot.prefix { $0.isASCII && $0.isNumber }
                 let tz = afterDot.dropFirst(digits.count)
                 if !digits.isEmpty && (tz == "Z" || tz == "z" || tz.hasPrefix("+") || tz.hasPrefix("-")) {
                     let whole = String(raw[..<dotIdx]) + String(tz)
@@ -63,6 +63,16 @@ public enum DriveHelpers {
         }
     }
 
+    /// Returns true for Cocoa/POSIX file-not-found (`ENOENT`) errors, including wrapped underlying errors.
+    public static func isNotFoundError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        let enoent = Int(POSIXError.ENOENT.rawValue)
+        return (nsError.domain == NSCocoaErrorDomain && (nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError))
+            || (nsError.domain == NSPOSIXErrorDomain && nsError.code == enoent)
+            || (underlying?.domain == NSPOSIXErrorDomain && underlying?.code == enoent)
+    }
+
     /// Canonical NFC-lowercased relative path key for APFS case-insensitive & Unicode-safe collision checks.
     public static func canonicalPath(_ path: String) -> String {
         path.precomposedStringWithCanonicalMapping.lowercased()
@@ -80,7 +90,7 @@ public enum DriveHelpers {
     public static func isSafeDriveEntryName(_ name: String) -> Bool {
         guard !name.isEmpty, name != ".", name != ".." else { return false }
         if name.contains("/") || name.contains("\0") { return false }
-        if name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) { return false }
+        if name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || (0x80...0x9F).contains($0.value) }) { return false }
         let maxBytes = max(name.utf8.count, name.decomposedStringWithCanonicalMapping.utf8.count)
         return maxBytes <= 255
     }
@@ -206,24 +216,25 @@ public enum DriveHelpers {
         }
     }
 
+    private static func iCloudDocsRemainder(for path: String) -> [String]? {
+        let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
+        guard let idx = components.firstIndex(of: "com~apple~CloudDocs") else { return nil }
+        return components[(idx + 1)...].filter { !$0.isEmpty && $0 != "/" }
+    }
+
     /// Formats a local iCloud Drive path into a readable label while keeping nested folder names.
     public static func friendlyICloudDisplayName(for path: String) -> String {
         guard !path.isEmpty else { return "Not chosen yet" }
-        let components = URL(fileURLWithPath: path).pathComponents
-        if let idx = components.firstIndex(of: "com~apple~CloudDocs") {
-            let remainder = components[(idx + 1)...].filter { !$0.isEmpty && $0 != "/" }
+        if let remainder = iCloudDocsRemainder(for: path) {
             return remainder.isEmpty ? "iCloud Drive" : "iCloud Drive / \(remainder.joined(separator: "/"))"
         }
-        return URL(fileURLWithPath: path).lastPathComponent
+        return URL(fileURLWithPath: path).standardizedFileURL.lastPathComponent
     }
 
     /// Returns true only when `path` points to the root `com~apple~CloudDocs` directory itself
     /// (avoiding false positives on unrelated local folders named "iCloud Drive").
     public static func isEntireICloudDrive(path: String) -> Bool {
-        guard !path.isEmpty else { return false }
-        let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
-        guard let idx = components.firstIndex(of: "com~apple~CloudDocs") else { return false }
-        let remainder = components[(idx + 1)...].filter { !$0.isEmpty && $0 != "/" }
+        guard !path.isEmpty, let remainder = iCloudDocsRemainder(for: path) else { return false }
         return remainder.isEmpty
     }
 }

@@ -71,9 +71,7 @@ struct MenuBarView: View {
                     .frame(height: 14)
 
                 Button {
-                    if store.hasAnyBusyTool || store.power.isAsserting {
-                        confirmQuit()
-                    } else {
+                    DispatchQueue.main.async {
                         NSApp.terminate(nil)
                     }
                 } label: {
@@ -90,28 +88,11 @@ struct MenuBarView: View {
         .frame(width: 344)
     }
 
-    private func confirmQuit() {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = store.hasAnyBusyTool
-            ? "Quit Orbit while a tool is running?"
-            : "Quit Orbit while Keep Awake is active?"
-        alert.informativeText = store.power.isAsserting
-            ? "Quitting stops Keep Awake immediately (permanent 24×7 power settings stay active)\(store.hasAnyBusyTool ? " and interrupts the task currently in progress" : "")."
-            : "Quitting now will interrupt the sync, update check, or cleanup currently in progress."
-        alert.addButton(withTitle: "Quit Anyway")
-        alert.addButton(withTitle: "Cancel")
-        alert.buttons.first?.hasDestructiveAction = true
-        NSApp.activate()
-        if alert.runModal() == .alertFirstButtonReturn {
-            NSApp.terminate(nil)
-        }
-    }
-
     private func openMainWindow(tab: SidebarItem? = nil) {
         if let tab {
             store.selectedSidebarItem = tab
         }
+        store.updateDockIconVisibility(windowOpen: true)
         openWindow(id: "main")
         NSApp.activate()
     }
@@ -137,6 +118,7 @@ private struct MenuBarToolRow: View {
                             .font(.caption2)
                             .foregroundStyle(statusColor)
                             .lineLimit(3)
+                            .help(statusDetail)
                     }
                 }
                 .contentShape(Rectangle())
@@ -156,7 +138,7 @@ private struct MenuBarToolRow: View {
             .controlSize(.mini)
             .labelsHidden()
             .accessibilityLabel("\(tool.title): \(tool.activationLabel)")
-            .help(tool.activationLabel)
+            .help(store.isEnabled(tool) ? "Turn off \(tool.activationLabel.lowercased())" : "Turn on \(tool.activationLabel.lowercased())")
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -170,12 +152,27 @@ private struct MenuBarToolRow: View {
         .onChange(of: store.config.cloudSync.iCloudDrivePath) { _, _ in
             refreshICloudReady()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshICloudReady()
+        }
     }
 
     private func refreshICloudReady() {
         guard tool == .cloudSync else { return }
         let path = store.config.cloudSync.iCloudDrivePath
-        iCloudReady = !path.isEmpty && FileManager.default.fileExists(atPath: path)
+        guard !path.isEmpty else {
+            iCloudReady = false
+            return
+        }
+        Task.detached(priority: .utility) {
+            var isDir: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+            await MainActor.run {
+                if store.config.cloudSync.iCloudDrivePath == path {
+                    iCloudReady = exists
+                }
+            }
+        }
     }
 
     private var statusColor: Color {
@@ -215,15 +212,25 @@ private struct MenuBarToolRow: View {
             return store.isEnabled(tool) ? rawHealth.label : "Off"
         case .upgrade:
             if rawHealth.isBusy { return rawHealth.label }
-            let count = store.upgrade.enabledItems.filter { if case .eligible = $0.status { return true }; return false }.count
-            if case .warning(let msg) = rawHealth {
-                return count > 0 ? "\(count) ready · \(msg)" : msg
+            let scoped = store.upgrade.enabledItems
+            let failedCount = scoped.filter { if case .failed = $0.status { return true }; return false }.count
+            let readyCount = store.upgrade.installableEligibleItems.count
+            let waitingCount = scoped.filter { if case .coolingDown = $0.status { return true }; return false }.count
+            if failedCount > 0 {
+                let failPart = failedCount == 1 ? "1 failed" : "\(failedCount) failed"
+                return readyCount > 0 ? "\(readyCount) ready · \(failPart)" : failPart
+            }
+            if readyCount > 0 {
+                return waitingCount > 0 ? "\(readyCount) ready · \(waitingCount) waiting" : "\(readyCount) ready to update"
             }
             if case .error(let msg) = rawHealth { return msg }
-            if count > 0 { return "\(count) ready to update" }
-            if store.config.upgrade.checkMacOSUpdates, let macLabel = store.upgrade.pendingMacOSUpdateLabel {
-                let downloaded = store.config.upgrade.lastDownloadedMacOSUpdateLabel == macLabel ? " · downloaded" : ""
+            if store.config.upgrade.checkMacOSUpdates, store.upgrade.pendingMacOSUpdateLabel != nil {
+                let downloaded = store.upgrade.isMacOSUpdateDownloaded ? " · downloaded" : ""
                 return "macOS update available\(downloaded)"
+            }
+            if case .warning(let msg) = rawHealth { return msg }
+            if waitingCount > 0 {
+                return "\(waitingCount) waiting"
             }
             return store.isEnabled(tool) ? rawHealth.label : "Off"
         case .cleaner:
@@ -262,7 +269,7 @@ private struct MenuBarToolRow: View {
             .buttonStyle(.borderless)
             .disabled(disabledReason != nil)
             .help(disabledReason ?? (store.config.cloudSync.dryRun ? "Test Sync Now" : "Sync Now"))
-            .accessibilityLabel(busy ? "Syncing cloud folders" : (store.config.cloudSync.dryRun ? "Test cloud sync now" : "Sync Cloud folders now"))
+            .accessibilityLabel(busy ? "Syncing cloud folders" : (store.config.cloudSync.dryRun ? "Test cloud sync now" : "Sync cloud folders now"))
         case .upgrade:
             let disabledReason: String? = busy
                 ? "Update check is already running"

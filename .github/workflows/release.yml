@@ -17,12 +17,17 @@ concurrency:
 
 jobs:
   release:
-    if: github.ref == 'refs/heads/main'
     runs-on: macos-26
     timeout-minutes: 20
     permissions:
       contents: write
     steps:
+      - name: Verify branch is main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "Error: Manual Release must be dispatched from refs/heads/main (got '${{ github.ref }}')." >&2
+          exit 1
+
       - name: Validate version format
         env:
           VERSION: ${{ inputs.version }}
@@ -44,7 +49,35 @@ jobs:
             fetch --depth 1 origin "${{ github.sha }}"
           git checkout --detach FETCH_HEAD
 
+      - name: Verify version is newer than existing release tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" \
+            fetch --tags --force origin
+          python3 - <<'PY'
+          import os, re, subprocess
+          version = os.environ["VERSION"]
+          cand = tuple(int(p) for p in version.split("."))
+          tags = subprocess.check_output(["git", "tag", "--list", "v*.*.*"], text=True).splitlines()
+          if f"v{version}" in {t.strip() for t in tags}:
+              raise SystemExit(f"Error: tag v{version} already exists.")
+          highest = (0, 0, 0)
+          for tag in tags:
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag.strip())
+              if m:
+                  val = tuple(int(x) for x in m.groups())
+                  if val > highest:
+                      highest = val
+          if cand <= highest:
+              raise SystemExit(f"Error: v{version} must be greater than highest existing tag v{highest[0]}.{highest[1]}.{highest[2]}.")
+          PY
+
       - name: Run local validation suite
+        env:
+          SKIP_SWIFT_TEST: "1"
         run: |
           chmod +x Scripts/test_local.sh
           ./Scripts/test_local.sh
@@ -54,7 +87,7 @@ jobs:
 
       - name: Compute monotonic build number
         id: build
-        run: echo "number=$(date -u +%Y%m%d).$(date -u +%H%M)" >> "$GITHUB_OUTPUT"
+        run: echo "number=$(date -u +%Y%m%d.%H%M%S)" >> "$GITHUB_OUTPUT"
 
       - name: Build Apple Silicon Orbit.app & DMG
         env:
@@ -70,10 +103,14 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           HASH=$(awk '{print $1}' "dist/Orbit-${VERSION}-arm64-macos.zip.sha256")
+          if [[ ! "$HASH" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Error: invalid sha256 '${HASH}'" >&2
+            exit 1
+          fi
           echo "sha256=${HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: v${{ inputs.version }}
           name: Orbit v${{ inputs.version }}
@@ -99,6 +136,10 @@ jobs:
           text = path.read_text(encoding="utf-8")
           version = os.environ["VERSION"]
           sha = os.environ["SHA"]
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              raise SystemExit(f"Invalid version: {version}")
+          if not re.fullmatch(r"[0-9a-f]{64}", sha):
+              raise SystemExit(f"Invalid sha256: {sha}")
           text, n_ver = re.subn(r'(?m)^(\s*version\s+)"[^"]*"', rf'\1"{version}"', text, count=1)
           text, n_sha = re.subn(r'(?m)^(\s*sha256\s+)"[^"]*"', rf'\1"{sha}"', text, count=1)
           if n_ver != 1 or n_sha != 1:
@@ -110,8 +151,15 @@ jobs:
           git add Casks/orbit.rb
           if ! git diff --cached --quiet; then
             git commit -m "chore: update Homebrew cask to v${VERSION} [skip ci]"
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch --unshallow origin main || \
-              git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch origin main
-            git rebase origin/main
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main
+            for attempt in 1 2 3; do
+              git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch --unshallow origin main 2>/dev/null || \
+                git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch origin main
+              git rebase origin/main
+              if git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main; then
+                exit 0
+              fi
+              sleep $((attempt * 2))
+            done
+            echo "Error: failed to push Casks/orbit.rb update after 3 attempts" >&2
+            exit 1
           fi

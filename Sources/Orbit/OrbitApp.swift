@@ -2,7 +2,13 @@ import SwiftUI
 import AppKit
 
 final class OrbitAppDelegate: NSObject, NSApplicationDelegate {
+    var confirmTerminate: (() -> Bool)?
     var onTerminate: (() -> Void)?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let confirmTerminate else { return .terminateNow }
+        return confirmTerminate() ? .terminateNow : .terminateCancel
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         onTerminate?()
@@ -18,6 +24,20 @@ struct OrbitApp: App {
     init() {
         let createdStore = OrbitStore()
         _store = StateObject(wrappedValue: createdStore)
+        appDelegate.confirmTerminate = {
+            MainActor.assumeIsolated {
+                guard let message = createdStore.quitConfirmationMessage() else { return true }
+                NSApp.activate()
+                let alert = NSAlert()
+                alert.messageText = "Quit Orbit?"
+                alert.informativeText = message
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "Cancel")
+                let quitButton = alert.addButton(withTitle: "Quit Anyway")
+                quitButton.hasDestructiveAction = true
+                return alert.runModal() == .alertSecondButtonReturn
+            }
+        }
         appDelegate.onTerminate = {
             MainActor.assumeIsolated {
                 createdStore.shutdown()
@@ -38,6 +58,8 @@ struct OrbitApp: App {
                 .environmentObject(store)
                 .frame(minWidth: 780, minHeight: 540)
                 .onAppear {
+                    let open = openWindow
+                    store.onOpenMainWindow = { open(id: "main") }
                     store.refreshPowerSource()
                     store.updateDockIconVisibility(windowOpen: true)
                 }

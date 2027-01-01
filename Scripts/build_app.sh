@@ -11,7 +11,7 @@ APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
 DMG_STAGING="${DIST_DIR}/dmg-root"
 ICONSET_DIR=".build/AppIcon.iconset"
 SRC_ICON_DIR="Sources/Orbit/Resources/Assets.xcassets/AppIcon.appiconset"
-trap 'rm -rf "${ICONSET_DIR}"' EXIT
+trap 'rm -rf "${ICONSET_DIR}" "${DMG_STAGING}"' EXIT
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "Error: Orbit must be built on macOS." >&2
@@ -43,6 +43,10 @@ fi
 if [[ ! -f "${BINARY_PATH}" ]]; then
   BINARY_PATH=".build/release/${APP_NAME}"
 fi
+if [[ ! -f "${BINARY_PATH}" ]]; then
+  echo "Error: built binary not found for ${APP_NAME}" >&2
+  exit 1
+fi
 
 rm -rf "${DIST_DIR}" "${ICONSET_DIR}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources" "${ICONSET_DIR}"
@@ -52,17 +56,17 @@ cp Resources/Info.plist "${APP_BUNDLE}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_BUNDLE}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "${APP_BUNDLE}/Contents/Info.plist"
 
-# Build .icns from macOS iconset PNGs
-shopt -s nullglob
-icon_pngs=("${SRC_ICON_DIR}"/icon_*.png)
-shopt -u nullglob
-if [[ ${#icon_pngs[@]} -eq 0 ]]; then
+# Build .icns from macOS iconset PNGs (bash 3.2 safe with set -u)
+icon_count=0
+for png in "${SRC_ICON_DIR}"/icon_*.png; do
+  [[ -f "${png}" ]] || continue
+  cp "${png}" "${ICONSET_DIR}/$(basename "${png}")"
+  icon_count=$((icon_count + 1))
+done
+if [[ "${icon_count}" -eq 0 ]]; then
   echo "Error: No icon_*.png files found in ${SRC_ICON_DIR}" >&2
   exit 1
 fi
-for png in "${icon_pngs[@]}"; do
-  cp "${png}" "${ICONSET_DIR}/$(basename "${png}")"
-done
 iconutil --convert icns "${ICONSET_DIR}" --output "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 
 # Sign (Developer ID if supplied, otherwise ad-hoc)

@@ -68,8 +68,12 @@ final class OrbitStore: ObservableObject {
         }
 
         NotificationService.shared.onOpenSoftwareUpdate = { [weak self] in
-            self?.selectedSidebarItem = .tool(.upgrade)
-            self?.upgrade.openMacOSSoftwareUpdateSettings()
+            guard let self else { return }
+            self.selectedSidebarItem = .tool(.upgrade)
+            self.updateDockIconVisibility(windowOpen: true)
+            self.onOpenMainWindow?()
+            NSApp.activate()
+            self.upgrade.openMacOSSoftwareUpdateSettings()
         }
 
         powerSourceMonitor = PowerSourceMonitor { [weak self] isAC in
@@ -98,6 +102,8 @@ final class OrbitStore: ObservableObject {
             await cleaner.detectAvailableTargets()
         }
     }
+
+    var onOpenMainWindow: (() -> Void)?
 
     deinit {
         if let wakeObserver {
@@ -210,7 +216,9 @@ final class OrbitStore: ObservableObject {
     }
 
     var hasAnyActiveTool: Bool {
-        ToolID.allCases.contains { isEnabled($0) }
+        ToolID.allCases.contains { id in
+            id == .power ? (isEnabled(.power) && power.isAsserting) : isEnabled(id)
+        }
     }
 
     var hasAnyBusyTool: Bool {
@@ -221,7 +229,20 @@ final class OrbitStore: ObservableObject {
         ToolID.allCases.filter { isShownInMenuBar($0) }
     }
 
+    /// Shared warning text for quitting via menu bar, Cmd-Q, or the Dock.
+    func quitConfirmationMessage() -> String? {
+        guard hasAnyBusyTool || power.isAsserting else { return nil }
+        var reasons: [String] = []
+        if hasAnyBusyTool { reasons.append("A background task is currently running") }
+        if power.isAsserting { reasons.append("Keep Awake is active") }
+        return reasons.joined(separator: " and ") + ". Quitting stops it."
+    }
+
     func shutdown() {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         powerSourceMonitor?.stop()
         powerSourceMonitor = nil
         cloudSync.stop()

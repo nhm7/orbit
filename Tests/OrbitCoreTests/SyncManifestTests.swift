@@ -152,4 +152,31 @@ final class SyncManifestTests: XCTestCase {
         XCTAssertNotNil(backupURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: backupURL!.path))
     }
+
+    func testClassifySingleSidedBaselineChangeWithoutMD5DoesNotSuppressEdit() {
+        XCTAssertEqual(
+            SyncManifest.classify(
+                localChangedFromBaseline: true,
+                remoteChangedFromBaseline: false,
+                sameSize: true,
+                timeDelta: -0.5,
+                md5Matches: nil,
+                direction: .bidirectional,
+                moveConflictsAside: true
+            ),
+            .upload
+        )
+        XCTAssertEqual(
+            SyncManifest.classify(
+                localChangedFromBaseline: false,
+                remoteChangedFromBaseline: true,
+                sameSize: true,
+                timeDelta: 0.5,
+                md5Matches: nil,
+                direction: .bidirectional,
+                moveConflictsAside: true
+            ),
+            .download
+        )
+    }
 }

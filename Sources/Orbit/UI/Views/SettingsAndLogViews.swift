@@ -56,7 +56,7 @@ struct ActivityLogView: View {
                                     .frame(minWidth: 118, alignment: .leading)
 
                                 HStack(spacing: 4) {
-                                    Text(entry.level.rawValue)
+                                    Text(levelLabel(for: entry.level))
                                         .font(.caption2.weight(.bold))
                                     Text(entry.category)
                                         .font(.caption2.weight(.semibold))
@@ -85,6 +85,14 @@ struct ActivityLogView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This clears the list shown here. The saved log file stays on your Mac.")
+        }
+    }
+
+    private func levelLabel(for level: LogEntry.Level) -> String {
+        switch level {
+        case .info: return "Info"
+        case .warning: return "Warning"
+        case .error: return "Error"
         }
     }
 
@@ -200,7 +208,11 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        if store.config.notificationsEnabled && notifications.authorizationStatus == .denied {
+                        if store.config.notificationsEnabled && !notifications.isAppBundle {
+                            Text("Notifications require running Orbit.app instead of an unbundled developer build.")
+                                .font(.caption)
+                                .foregroundStyle(OrbitTheme.statusAmber)
+                        } else if store.config.notificationsEnabled && notifications.authorizationStatus == .denied {
                             HStack(spacing: 8) {
                                 Image(systemName: "bell.slash")
                                     .foregroundStyle(OrbitTheme.statusAmber)
@@ -256,27 +268,39 @@ struct SettingsView: View {
             }
 
             OrbitCard {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Settings File")
-                            .font(.subheadline.weight(.medium))
-                        Text("Saved locally on your Mac · \(appVersionLine)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(ConfigStore.configURL.path)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(ConfigStore.configURL.path)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Settings File")
+                                .font(.subheadline.weight(.medium))
+                            Text("Saved locally on your Mac · \(appVersionLine)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(ConfigStore.configURL.path)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(ConfigStore.configURL.path)
+                        }
+                        Spacer()
+                        Button("Show in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([ConfigStore.configURL])
+                        }
+                        .controlSize(.small)
+                        .disabled(!configExists)
+                        .help(configExists ? "Reveal config.json in Finder." : "config.json will be created when you change a setting.")
                     }
-                    Spacer()
-                    Button("Show in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([ConfigStore.configURL])
+                    if ConfigStore.readOnlyDueToFailedBackup {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .foregroundStyle(OrbitTheme.statusAmber)
+                                .accessibilityHidden(true)
+                            Text("Orbit couldn't read or back up config.json, so new changes aren't being saved yet. Move or fix the file in Finder, then relaunch Orbit.")
+                                .font(.caption)
+                                .foregroundStyle(OrbitTheme.statusAmber)
+                        }
                     }
-                    .controlSize(.small)
-                    .disabled(!configExists)
-                    .help(configExists ? "Reveal config.json in Finder." : "config.json will be created when you change a setting.")
                 }
             }
         }

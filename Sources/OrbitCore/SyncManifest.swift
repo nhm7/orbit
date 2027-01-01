@@ -46,7 +46,7 @@ public enum SyncManifestAction: Equatable, Sendable {
     case conflict(remoteWins: Bool)
 }
 
-public enum SyncManifestLoadResult {
+public enum SyncManifestLoadResult: Sendable {
     case loaded(SyncManifest)
     case missing
     case corrupt(Error, backupURL: URL?)
@@ -124,7 +124,7 @@ public struct SyncManifest: Codable, Equatable, Sendable {
             if !localChanged && !remoteChanged {
                 return .noChange
             }
-            if md5Matches == true || (md5Matches == nil && sameSize && abs(timeDelta) < 2.0) {
+            if md5Matches == true {
                 return .noChange
             }
             switch direction {
@@ -158,8 +158,7 @@ public struct SyncManifest: Codable, Equatable, Sendable {
             return .upload
         case .bidirectional:
             let remoteWins = timeDelta >= 0
-            let contentDiffers = !sameSize || md5Matches != true
-            if moveConflictsAside && abs(timeDelta) < 120 && contentDiffers {
+            if moveConflictsAside && abs(timeDelta) < 120 {
                 return .conflict(remoteWins: remoteWins)
             }
             return remoteWins ? .download : .upload
@@ -205,7 +204,7 @@ public struct SyncManifest: Codable, Equatable, Sendable {
             }
             return .loaded(manifest)
         } catch {
-            if isNotFoundError(error) {
+            if DriveHelpers.isNotFoundError(error) {
                 return .missing
             }
             let backup = backupCorruptFile(at: url)
@@ -228,15 +227,6 @@ public struct SyncManifest: Codable, Equatable, Sendable {
         let data = try encoder.encode(self)
         try data.write(to: url, options: [.atomic])
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-    }
-
-    private static func isNotFoundError(_ error: Error) -> Bool {
-        let nsError = error as NSError
-        let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
-        let enoent = Int(POSIXError.ENOENT.rawValue)
-        return (nsError.domain == NSCocoaErrorDomain && (nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError))
-            || (nsError.domain == NSPOSIXErrorDomain && nsError.code == enoent)
-            || (underlying?.domain == NSPOSIXErrorDomain && underlying?.code == enoent)
     }
 
     private static func backupCorruptFile(at url: URL) -> URL? {

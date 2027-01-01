@@ -1,4 +1,5 @@
 import Foundation
+import os
 import OrbitCore
 
 enum CacheTargetID: String, CaseIterable, Codable, Identifiable, Sendable {
@@ -65,6 +66,14 @@ enum CacheTargetID: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
 
+    private static func envDirectory(named name: String, fallback: URL) -> URL {
+        if let raw = ProcessInfo.processInfo.environment[name]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           raw.hasPrefix("/") {
+            return URL(fileURLWithPath: raw, isDirectory: true)
+        }
+        return fallback
+    }
+
     var paths: [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         switch self {
@@ -72,13 +81,16 @@ enum CacheTargetID: String, CaseIterable, Codable, Identifiable, Sendable {
         case .npm: return [home.appendingPathComponent(".npm/_cacache")]
         case .homebrew: return [home.appendingPathComponent("Library/Caches/Homebrew")]
         case .claudeCode:
+            let claudeDir = Self.envDirectory(named: "CLAUDE_CONFIG_DIR", fallback: home.appendingPathComponent(".claude"))
             return [
-                home.appendingPathComponent(".claude/debug"),
-                home.appendingPathComponent(".claude/shell-snapshots")
+                claudeDir.appendingPathComponent("debug"),
+                claudeDir.appendingPathComponent("shell-snapshots")
             ]
         case .pip: return [home.appendingPathComponent("Library/Caches/pip")]
         case .pnpm: return [home.appendingPathComponent("Library/Caches/pnpm")]
-        case .cargo: return [home.appendingPathComponent(".cargo/registry/cache")]
+        case .cargo:
+            let cargoHome = Self.envDirectory(named: "CARGO_HOME", fallback: home.appendingPathComponent(".cargo"))
+            return [cargoHome.appendingPathComponent("registry/cache")]
         case .xcodeDerivedData: return [home.appendingPathComponent("Library/Developer/Xcode/DerivedData")]
         }
     }
@@ -181,10 +193,6 @@ final class CleanerService: ObservableObject {
     @Published private(set) var lastScannedTargets: Set<CacheTargetID>?
     @Published private(set) var lastCleanedBytes: Int64 = 0
 
-    var reclaimableBytes: Int64 {
-        reports.reduce(0) { $0 + $1.remainingBytes }
-    }
-
     private let scheduler = EnergyScheduler()
     private var activeTask: Task<Void, Never>?
     private var activeRunID: UUID?
@@ -271,6 +279,10 @@ final class CleanerService: ObservableObject {
             if Task.isCancelled {
                 self.reports = []
                 self.lastActionWasClean = !dryRun
+                if !dryRun {
+                    self.lastCleanedBytes = 0
+                    self.lastCleanedMovedToTrash = nil
+                }
                 self.lastRunWasCancelled = true
                 self.lastRunAt = Date()
                 OrbitLogger.shared.log(.info, category: "Cleaner", dryRun ? "Scan cancelled" : "Cleanup cancelled")
@@ -364,9 +376,14 @@ final class CleanerService: ObservableObject {
             }
 
             guard CleanerPolicy.supportsDirectCleanup(targetID: target.rawValue) else { continue }
-            let report = await Task.detached(priority: .utility) {
-                cleanFlatFiles(target: target, minUnusedDays: config.minUnusedDays, moveToTrash: config.moveToTrash, dryRun: dryRun, now: now)
-            }.value
+            let cancelFlag = OSAllocatedUnfairLock(initialState: false)
+            let report = await withTaskCancellationHandler {
+                await Task.detached(priority: .utility) {
+                    cleanFlatFiles(target: target, minUnusedDays: config.minUnusedDays, moveToTrash: config.moveToTrash, dryRun: dryRun, now: now, cancelFlag: cancelFlag)
+                }.value
+            } onCancel: {
+                cancelFlag.withLock { $0 = true }
+            }
             reports.append(report)
         }
         return reports
@@ -384,7 +401,8 @@ final class CleanerService: ObservableObject {
         minUnusedDays: Int,
         moveToTrash: Bool,
         dryRun: Bool,
-        now: Date
+        now: Date,
+        cancelFlag: OSAllocatedUnfairLock<Bool>
     ) -> CacheTargetReport {
         let fm = FileManager.default
         var eligibleBytes: Int64 = 0
@@ -400,8 +418,14 @@ final class CleanerService: ObservableObject {
             .fileSizeKey,
             .fileResourceIdentifierKey
         ]
-        for rawRoot in target.paths where isRealDirectory(rawRoot) {
-            if Task.isCancelled { break }
+        for rawRoot in target.paths {
+            if cancelFlag.withLock({ $0 }) { break }
+            if let rootMeta = try? rawRoot.resourceValues(forKeys: [.isSymbolicLinkKey]),
+               rootMeta.isSymbolicLink == true {
+                OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(rawRoot.path) because it is a symbolic link")
+                continue
+            }
+            guard isRealDirectory(rawRoot) else { continue }
             // Pin resolved root directory and its resource identifier so a swapped symlink cannot redirect cleanup.
             let pinnedRoot = rawRoot.resolvingSymlinksInPath().standardizedFileURL
             guard let rootVals = try? URL(fileURLWithPath: rawRoot.path).resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileResourceIdentifierKey]),
@@ -419,7 +443,7 @@ final class CleanerService: ObservableObject {
                 continue
             }
             for case let url as URL in enumerator {
-                if Task.isCancelled { break }
+                if cancelFlag.withLock({ $0 }) { break }
                 guard let vals = try? url.resourceValues(forKeys: Set(keys)) else {
                     errorCount += 1
                     continue

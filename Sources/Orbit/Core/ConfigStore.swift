@@ -2,7 +2,7 @@ import Foundation
 import OrbitCore
 
 enum ConfigStore {
-    private static var readOnlyDueToFailedBackup = false
+    private(set) static var readOnlyDueToFailedBackup = false
 
     static var supportDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first

@@ -6,6 +6,7 @@ struct UpgradeView: View {
     @State private var showUpgradeConfirm = false
     @State private var showMacOSDownloadConfirm = false
     @State private var showAutoUpgradeNoWaitConfirm = false
+    @State private var pendingNoWaitCooldown = false
     @State private var showMoreOptions = false
 
     private var toolItems: [UpgradeItem] {
@@ -17,13 +18,7 @@ struct UpgradeView: View {
     }
 
     private var eligibleItems: [UpgradeItem] {
-        toolItems.filter { item in
-            guard case .eligible = item.status else { return false }
-            if item.source == .claudeCode && isNativeClaudeCode {
-                return false
-            }
-            return true
-        }
+        store.upgrade.installableEligibleItems
     }
 
     private var availableSources: [UpgradeSource] {
@@ -63,6 +58,17 @@ struct UpgradeView: View {
         }
         notes.append("Review the results after updating.")
         return notes.joined(separator: " ")
+    }
+
+    private var emptyUpdatesMessage: String {
+        if isBusy { return "Checking for updates…" }
+        if !hasAnyEnabledSource { return "Select at least one tool below to check for updates." }
+        if store.upgrade.lastCheckedAt == nil { return "Haven't checked yet. Click Check Now to see available updates." }
+        if store.upgrade.statusIsWarning { return "Some checks may not have finished. See the message above." }
+        if store.config.upgrade.checkMacOSUpdates && store.upgrade.pendingMacOSUpdateLabel != nil {
+            return "No app or command-line tool updates found."
+        }
+        return "No updates found."
     }
 
     var body: some View {
@@ -108,7 +114,7 @@ struct UpgradeView: View {
             }
 
             if store.config.upgrade.checkMacOSUpdates, let macLabel = store.upgrade.pendingMacOSUpdateLabel {
-                let alreadyDownloaded = store.config.upgrade.lastDownloadedMacOSUpdateLabel == macLabel
+                let alreadyDownloaded = store.upgrade.isMacOSUpdateDownloaded
                 OrbitCard {
                     HStack {
                         Image(systemName: "desktopcomputer.and.arrow.down")
@@ -131,6 +137,7 @@ struct UpgradeView: View {
                             }
                             .controlSize(.small)
                             .disabled(isBusy)
+                            .help(isBusy ? "Another update task is currently running" : "Download the recommended macOS update in the background")
                         }
 
                         Button("Open System Settings") {
@@ -157,17 +164,7 @@ struct UpgradeView: View {
                     }
 
                     if toolItems.isEmpty {
-                        Text(isBusy && store.upgrade.lastCheckedAt == nil
-                             ? "Checking for updates…"
-                             : (!hasAnyEnabledSource
-                                ? "Select at least one tool below to check for updates."
-                                : (store.upgrade.lastCheckedAt == nil
-                                   ? "Haven't checked yet. Click Check Now to see available updates."
-                                   : (store.upgrade.statusIsWarning
-                                      ? "Some checks may not have finished. See the message above."
-                                      : (store.config.upgrade.checkMacOSUpdates && store.upgrade.pendingMacOSUpdateLabel != nil
-                                         ? "No app or command-line tool updates found."
-                                         : "No updates found.")))))
+                        Text(emptyUpdatesMessage)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 8)
@@ -188,15 +185,23 @@ struct UpgradeView: View {
                                         }
                                     }
                                     Spacer(minLength: 10)
-                                    statusBadge(item.status)
+                                    statusBadge(for: item)
                                 }
 
                                 if let err = item.status.errorDetail {
-                                    Text(err)
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Text(err)
+                                            .font(.caption2)
+                                            .foregroundStyle(OrbitTheme.alertCoral)
+                                            .lineLimit(3)
+                                            .textSelection(.enabled)
+                                        Spacer(minLength: 4)
+                                        Button("View Log") {
+                                            store.selectedSidebarItem = .activity
+                                        }
+                                        .buttonStyle(.link)
                                         .font(.caption2)
-                                        .foregroundStyle(OrbitTheme.alertCoral)
-                                        .lineLimit(3)
-                                        .textSelection(.enabled)
+                                    }
                                 }
                             }
                             .padding(.vertical, 4)
@@ -242,6 +247,7 @@ struct UpgradeView: View {
                         get: { store.config.upgrade.autoUpgradeEnabled },
                         set: { newValue in
                             if newValue && store.config.upgrade.cooldownHours < 1 {
+                                pendingNoWaitCooldown = false
                                 showAutoUpgradeNoWaitConfirm = true
                             } else {
                                 store.config.upgrade.autoUpgradeEnabled = newValue
@@ -257,7 +263,7 @@ struct UpgradeView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    if store.config.upgrade.onlyOnACPower && !store.isOnACPower {
+                    if store.isEnabled(.upgrade) && store.config.upgrade.onlyOnACPower && !store.isOnACPower {
                         Text("On battery power — scheduled checks and installs will wait until plugged in.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -277,7 +283,18 @@ struct UpgradeView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Picker("Wait period", selection: bindingInt(\.cooldownHours)) {
+                            Picker("Wait period", selection: Binding(
+                                get: { store.config.upgrade.cooldownHours },
+                                set: { newValue in
+                                    if newValue < 1 && store.config.upgrade.autoUpgradeEnabled {
+                                        pendingNoWaitCooldown = true
+                                        showAutoUpgradeNoWaitConfirm = true
+                                    } else {
+                                        store.config.upgrade.cooldownHours = newValue
+                                        store.saveAndApply(.upgrade)
+                                    }
+                                }
+                            )) {
                                 Text("No wait").tag(0)
                                 Text("12 hours").tag(12)
                                 Text("24 hours").tag(24)
@@ -286,6 +303,7 @@ struct UpgradeView: View {
                                 Text("1 week").tag(168)
                             }
                             .labelsHidden()
+                            .accessibilityLabel("Wait before installing new updates")
                             .fixedSize()
                         }
 
@@ -300,6 +318,7 @@ struct UpgradeView: View {
                                 Text("Once a week").tag(168)
                             }
                             .labelsHidden()
+                            .accessibilityLabel("Check automatically")
                             .fixedSize()
                         }
 
@@ -314,13 +333,14 @@ struct UpgradeView: View {
                                 Text("2 weeks").tag(14)
                             }
                             .labelsHidden()
+                            .accessibilityLabel("Remind about macOS updates after")
                             .fixedSize()
                         }
 
                         Divider()
 
                         Toggle("Only run scheduled checks and installs when plugged into power", isOn: binding(\.onlyOnACPower))
-                        Toggle("Download waiting macOS updates automatically during scheduled checks", isOn: binding(\.autoInitiateMacOSUpdate))
+                        Toggle("Download waiting macOS updates automatically after \(store.config.upgrade.macOSReminderDays) days", isOn: binding(\.autoInitiateMacOSUpdate))
                     }
                     .padding(.top, 12)
                 }
@@ -335,15 +355,22 @@ struct UpgradeView: View {
             await store.upgrade.detectInstalledSources()
         }
         .confirmationDialog(
-            "Enable Automatic Updates With No Wait Period?",
+            pendingNoWaitCooldown ? "Remove Wait Period for Automatic Updates?" : "Enable Automatic Updates With No Wait Period?",
             isPresented: $showAutoUpgradeNoWaitConfirm,
             titleVisibility: .visible
         ) {
-            Button("Turn On") {
-                store.config.upgrade.autoUpgradeEnabled = true
+            Button(pendingNoWaitCooldown ? "Set No Wait" : "Turn On") {
+                if pendingNoWaitCooldown {
+                    store.config.upgrade.cooldownHours = 0
+                } else {
+                    store.config.upgrade.autoUpgradeEnabled = true
+                }
+                pendingNoWaitCooldown = false
                 store.saveAndApply(.upgrade)
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                pendingNoWaitCooldown = false
+            }
         } message: {
             Text("Ready npm and uv releases will install immediately during scheduled checks without waiting for new releases to settle.")
         }
@@ -391,7 +418,13 @@ struct UpgradeView: View {
     }
 
     private var actionButtons: some View {
-        HStack(spacing: 8) {
+        let checkDisabledReason: String? = isBusy
+            ? "Update check or install is currently running"
+            : (!hasAnyEnabledSource ? "Select at least one tool below to check" : nil)
+        let updateDisabledReason: String? = isBusy
+            ? "Another update task is currently running"
+            : (eligibleItems.isEmpty ? "No installable updates are ready yet" : nil)
+        return HStack(spacing: 8) {
             if isBusy {
                 ProgressView().controlSize(.small)
                 Text(store.serviceHealth(for: .upgrade).label)
@@ -408,7 +441,8 @@ struct UpgradeView: View {
             } label: {
                 Label("Check Now", systemImage: "arrow.clockwise")
             }
-            .disabled(isBusy || !hasAnyEnabledSource)
+            .disabled(checkDisabledReason != nil)
+            .help(checkDisabledReason ?? "Check selected tools for updates now")
 
             Button {
                 showUpgradeConfirm = true
@@ -417,7 +451,8 @@ struct UpgradeView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(OrbitTheme.upgradeButtonTint)
-            .disabled(eligibleItems.isEmpty || isBusy)
+            .disabled(updateDisabledReason != nil)
+            .help(updateDisabledReason ?? "Review and install ready updates")
         }
     }
 
@@ -430,16 +465,24 @@ struct UpgradeView: View {
     }
 
     @ViewBuilder
-    private func statusBadge(_ status: UpgradeItemStatus) -> some View {
+    private func statusBadge(for item: UpgradeItem) -> some View {
+        let isManualClaude: Bool = {
+            if case .eligible = item.status, !store.upgrade.isInstallableItem(item) {
+                return true
+            }
+            return false
+        }()
+        let text = isManualClaude ? "Manual" : item.status.badgeText
         let color: Color = {
-            switch status {
+            if isManualClaude { return .secondary }
+            switch item.status {
             case .eligible: return OrbitTheme.upgradeIndigoText
             case .coolingDown: return OrbitTheme.statusAmber
             case .upgraded: return OrbitTheme.statusGreen
             case .failed: return OrbitTheme.alertCoral
             }
         }()
-        Text(status.badgeText)
+        Text(text)
             .font(.caption.weight(.medium))
             .foregroundStyle(color)
             .lineLimit(1)

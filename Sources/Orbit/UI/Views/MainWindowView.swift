@@ -26,13 +26,13 @@ struct MainWindowView: View {
                                     .controlSize(.mini)
                                     .scaleEffect(0.75)
                                     .help(health.label)
-                                    .accessibilityLabel(health.label)
+                                    .accessibilityHidden(true)
                             } else if health != .off {
                                 Circle()
                                     .fill(health.color)
                                     .frame(width: 6, height: 6)
                                     .help(health.label)
-                                    .accessibilityLabel(health.label)
+                                    .accessibilityHidden(true)
                             }
                         }
                         .accessibilityElement(children: .combine)
@@ -57,6 +57,7 @@ struct MainWindowView: View {
                     .frame(maxWidth: 880, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .top)
             }
+            .id(store.selectedSidebarItem)
             .background(Color(nsColor: .windowBackgroundColor))
             .navigationTitle(store.selectedSidebarItem.navigationTitle)
         }

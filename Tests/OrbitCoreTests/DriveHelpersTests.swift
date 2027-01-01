@@ -143,7 +143,18 @@ final class DriveHelpersTests: XCTestCase {
         XCTAssertTrue(DriveHelpers.isEntireICloudDrive(path: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs"))
         XCTAssertTrue(DriveHelpers.isEntireICloudDrive(path: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/"))
         XCTAssertFalse(DriveHelpers.isEntireICloudDrive(path: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/Work"))
+        XCTAssertTrue(DriveHelpers.isEntireICloudDrive(path: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/Work/.."))
         XCTAssertFalse(DriveHelpers.isEntireICloudDrive(path: "/Users/me/Desktop/iCloud Drive"))
         XCTAssertFalse(DriveHelpers.isEntireICloudDrive(path: ""))
+
+        XCTAssertEqual(
+            DriveHelpers.friendlyICloudDisplayName(for: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/Work/.."),
+            "iCloud Drive"
+        )
+        XCTAssertFalse(DriveHelpers.isSafeDriveEntryName("bad\u{0085}name"))
+        XCTAssertNil(DriveHelpers.parseRFC3339("2026-12-31T12:00:00.\u{0661}Z"))
+        XCTAssertTrue(DriveHelpers.isNotFoundError(NSError(domain: NSPOSIXErrorDomain, code: Int(POSIXError.ENOENT.rawValue))))
+        XCTAssertTrue(DriveHelpers.isNotFoundError(NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError)))
+        XCTAssertFalse(DriveHelpers.isNotFoundError(NSError(domain: NSPOSIXErrorDomain, code: Int(POSIXError.EACCES.rawValue))))
     }
 }

@@ -230,6 +230,37 @@ final class UpgradePolicyTests: XCTestCase {
             .unknown
         )
         XCTAssertEqual(UpgradePolicy.parseClaudeVersion(from: "2.1.12 (Claude Code)"), "2.1.12")
+        XCTAssertEqual(UpgradePolicy.parseClaudeVersion(from: "v2.1.12-beta.1"), "2.1.12-beta.1")
         XCTAssertNil(UpgradePolicy.parseClaudeVersion(from: "Claude Code"))
+        XCTAssertEqual(
+            UpgradePolicy.classifyClaudeCodeInstall(resolvedExecutablePath: "/Users/alice/.local/bin/claude"),
+            .native
+        )
+
+        // Non-dotted PEP 440 dev prereleases must be classified as prereleases and sort before final releases.
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.2.3dev1"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.2.3dev"))
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.2.3dev1.post1"))
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3dev1", "1.2.3"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3dev1", "1.2.3dev2"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3dev1", "1.2.3a1"), -1)
+        let safeWithDev = UpgradePolicy.selectSafeVersion(
+            datedVersions: [
+                ("1.2.3dev1", baseDate.addingTimeInterval(-72 * 3600)),
+                ("1.2.0", baseDate.addingTimeInterval(-72 * 3600))
+            ],
+            currentVersion: "1.0.0",
+            cooldownHours: 24,
+            now: baseDate
+        )
+        XCTAssertEqual(safeWithDev, "1.2.0")
+
+        // Future publish timestamps stay in cooldown conservatively.
+        XCTAssertEqual(
+            UpgradePolicy.evaluateCooldown(publishedAt: baseDate.addingTimeInterval(3600), cooldownHours: 24, now: baseDate),
+            .coolingDown(hoursRemaining: 25)
+        )
+        // Very large numeric segments do not crash.
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.99999999999999999999999.0", "1.0.0"), 0)
     }
 }

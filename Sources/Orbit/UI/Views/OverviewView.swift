@@ -21,6 +21,7 @@ struct OverviewView: View {
                 HStack(spacing: 6) {
                     Image(systemName: store.isOnACPower ? "powerplug.fill" : "battery.50")
                         .foregroundStyle(store.isOnACPower ? OrbitTheme.statusGreen : OrbitTheme.statusAmber)
+                        .accessibilityHidden(true)
                     Text(store.isOnACPower ? "Plugged In" : "On Battery")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -67,9 +68,9 @@ private struct OverviewToolCard: View {
             }
             return tool.subtitle
         case .upgrade:
-            let ready = store.upgrade.enabledItems.filter { if case .eligible = $0.status { return true }; return false }.count
+            let ready = store.upgrade.installableEligibleItems.count
             if let macLabel = store.upgrade.pendingMacOSUpdateLabel, store.config.upgrade.checkMacOSUpdates {
-                let downloaded = store.config.upgrade.lastDownloadedMacOSUpdateLabel == macLabel ? " · downloaded" : ""
+                let downloaded = store.upgrade.isMacOSUpdateDownloaded ? " · downloaded" : ""
                 return ready > 0
                     ? "\(ready) update\(ready == 1 ? "" : "s") ready · macOS update available\(downloaded)"
                     : "macOS update: \(macLabel)\(downloaded)"
@@ -88,7 +89,7 @@ private struct OverviewToolCard: View {
     }
 
     var body: some View {
-        OrbitCard {
+        OrbitCard(fillHeight: true) {
             VStack(alignment: .leading, spacing: 12) {
                 ToolIconBadge(symbolName: tool.symbolName, color: tool.accentColor, size: 36)
 
@@ -115,6 +116,5 @@ private struct OverviewToolCard: View {
                 }
             }
         }
-        .frame(maxHeight: .infinity)
     }
 }

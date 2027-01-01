@@ -64,6 +64,7 @@ struct PowerView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
+                        .accessibilityLabel("What stays awake")
 
                         Text(store.config.power.preset.description)
                             .font(.caption)
@@ -116,6 +117,7 @@ struct PowerView: View {
                                 Text("8 hours").tag(480)
                             }
                             .labelsHidden()
+                            .accessibilityLabel("Keep awake for")
                             .fixedSize()
                         }
                     }
@@ -166,8 +168,11 @@ struct PowerView: View {
                             Button {
                                 showAlwaysOnConfirm = true
                             } label: {
-                                if store.power.isApplyingSystemProfile {
-                                    ProgressView().controlSize(.small)
+                                if store.power.applyingSystemAction == .turnOn {
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Applying…")
+                                    }
                                 } else {
                                     Text("Turn On 24×7 Mode…")
                                 }
@@ -176,8 +181,17 @@ struct PowerView: View {
                             .tint(OrbitTheme.powerButtonTint)
                             .disabled(store.power.isApplyingSystemProfile)
 
-                            Button(store.power.hasSavedACSnapshot ? "Restore Previous Settings…" : "Set Suggested Defaults…") {
+                            Button {
                                 showRestoreConfirm = true
+                            } label: {
+                                if store.power.applyingSystemAction == .restore {
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Restoring…")
+                                    }
+                                } else {
+                                    Text(store.power.hasSavedACSnapshot ? "Restore Previous Settings…" : "Set Suggested Defaults…")
+                                }
                             }
                             .disabled(store.power.isApplyingSystemProfile)
                         }
@@ -185,11 +199,12 @@ struct PowerView: View {
                         if let feedback = store.power.systemProfileFeedback {
                             HStack(spacing: 6) {
                                 Image(systemName: store.power.systemProfileIsError ? "exclamationmark.circle.fill" : "checkmark.circle")
-                                    .foregroundStyle(store.power.systemProfileIsError ? OrbitTheme.alertCoral : .secondary)
+                                    .foregroundStyle(store.power.systemProfileIsError ? OrbitTheme.alertCoral : OrbitTheme.statusGreen)
                                     .accessibilityHidden(true)
                                 Text(feedback)
                                     .font(.caption)
-                                    .foregroundStyle(store.power.systemProfileIsError ? OrbitTheme.alertCoral : .secondary)
+                                    .foregroundStyle(store.power.systemProfileIsError ? OrbitTheme.alertCoral : OrbitTheme.statusGreen)
+                                    .textSelection(.enabled)
                             }
                         }
 

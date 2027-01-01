@@ -38,7 +38,7 @@ Orbit uses an ephemeral `127.0.0.1` loopback callback with OAuth 2.0 + PKCE, shu
 | `googleDriveFolderName` | `My Drive` | Display name for the chosen Google Drive folder |
 | `iCloudDrivePath` | Not selected | The local folder to sync; choose it before starting |
 | `direction` | `bidirectional` | `Both ways`, `Google Drive → iCloud Drive`, or `iCloud Drive → Google Drive` |
-| `moveConflictsAside` | `true` | Keeps a timestamped copy (never synced back, including dotfiles and extensionless files) when both sides changed since the last synced baseline (`~/Library/Application Support/Orbit/manifests/`), or on first sync when content differs (or MD5 is unavailable) within 2 minutes; this is not a backup |
+| `moveConflictsAside` | `true` | Keeps a timestamped copy (never synced back, including dotfiles and extensionless files) when both sides changed since the last synced baseline (`~/Library/Application Support/Orbit/manifests/`), or on first sync when content differs (or MD5 is unavailable and size differs or timestamps are at least 2 seconds apart) within 2 minutes; this is not a backup |
 | `propagateDeletions` | `false` | Retained for compatibility with older settings; ignored. Deletions are not synced. |
 | `sweepIntervalMinutes` | `30` | How often to check Google Drive's Changes API (minimum `5`) |
 | `debounceSeconds` | `8` | Wait time after saving a local file before running a sync (minimum `2`) |
@@ -65,7 +65,7 @@ Only tools detected on this Mac are shown. A manual Homebrew update can install 
 | :--- | :--- | :--- |
 | `cooldownHours` | `24` | Waits this long before installing new releases (`0` = no wait). For Homebrew, the timer starts when Orbit first sees each update (`firstSeenHomebrewVersions`). |
 | `checkIntervalHours` | `12` | Background check frequency (clamped between `1` and `8760`) |
-| `autoUpgradeEnabled` | `false` | Automatically install eligible npm and uv updates when no check source reported a warning. Homebrew and Claude Code remain manual. |
+| `autoUpgradeEnabled` | `false` | Automatically install eligible npm and uv updates after non-cancelled checks. Homebrew and Claude Code remain manual. |
 | `manageHomebrew` / `manageHomebrewCasks` | `true` | Check Homebrew formulae / desktop apps (casks) |
 | `manageClaudeCode` / `manageNpmGlobal` / `manageUvTools` | `true` | Check Claude Code CLI (`npm`, native read-only, or via Homebrew Apps), global npm packages, and `uv` tools |
 | `checkMacOSUpdates` | `true` | Check waiting macOS system updates |
@@ -75,7 +75,7 @@ Only tools detected on this Mac are shown. A manual Homebrew update can install 
 
 ## Cleaner
 
-Cleaner supports only Claude Code temporary files (`~/.claude/debug`, `~/.claude/shell-snapshots`) and Cargo `.crate` archives (`~/.cargo/registry/cache`, case-insensitive). Other cache targets and Xcode DerivedData from older versions are no longer cleaned, even if they remain selected in an older settings file. Their own tools may offer separate cleanup commands.
+Cleaner supports only Claude Code temporary files (`$CLAUDE_CONFIG_DIR/debug` and `shell-snapshots`, defaulting to `~/.claude/debug` and `~/.claude/shell-snapshots`) and Cargo `.crate` archives (`$CARGO_HOME/registry/cache`, defaulting to `~/.cargo/registry/cache`, case-insensitive). Other cache targets and Xcode DerivedData from older versions are no longer cleaned, even if they remain selected in an older settings file. Their own tools may offer separate cleanup commands.
 
 Turning **Automatic cleanup** on schedules recurring cleanup. Orbit filters supported files by modification date and skips detected running tools for the current user (failing closed if process detection fails). Scan results are estimates: files and cache folders are re-checked before removal. Trash is the default; switching to permanent deletion prompts for confirmation.
 

@@ -81,6 +81,11 @@ struct PowerConfig: Codable, Equatable, Sendable {
 /// and saves a validated `pmset -g custom` AC snapshot only when 24×7 Mode succeeds.
 @MainActor
 final class PowerManager: ObservableObject {
+    enum SystemProfileAction: Equatable {
+        case turnOn
+        case restore
+    }
+
     @Published private(set) var health: ToolHealth = .off
     @Published private(set) var isAsserting = false
     @Published private(set) var activeSummary: String = "Keep Awake is off."
@@ -89,7 +94,8 @@ final class PowerManager: ObservableObject {
     @Published private(set) var hasSavedACSnapshot = false
     @Published private(set) var savedACSnapshot: PmsetACSnapshot?
     @Published private(set) var isRefreshingSnapshot = false
-    @Published private(set) var isApplyingSystemProfile = false
+    @Published private(set) var applyingSystemAction: SystemProfileAction?
+    var isApplyingSystemProfile: Bool { applyingSystemAction != nil }
     @Published var systemProfileFeedback: String?
     @Published private(set) var systemProfileIsError = false
     @Published private(set) var snapshotReadFailed = false
@@ -174,7 +180,8 @@ final class PowerManager: ObservableObject {
         // Respect persisted timer end time on relaunch or option change when requested.
         var targetDeadline: Date?
         var shouldPersistDeadline = false
-        if config.durationMinutes > 0 {
+        let clampedMinutes = min(max(0, config.durationMinutes), 525_600)
+        if clampedMinutes > 0 {
             if preserveExistingDeadline, let existing = config.activeUntil {
                 if existing <= Date() {
                     expireTimer()
@@ -182,7 +189,7 @@ final class PowerManager: ObservableObject {
                 }
                 targetDeadline = existing
             } else {
-                targetDeadline = Date().addingTimeInterval(TimeInterval(config.durationMinutes) * 60.0)
+                targetDeadline = Date().addingTimeInterval(TimeInterval(clampedMinutes) * 60.0)
                 shouldPersistDeadline = true
             }
         } else if config.activeUntil != nil {
@@ -253,6 +260,10 @@ final class PowerManager: ObservableObject {
             }
             OrbitLogger.shared.log(.info, category: "Keep Awake", activeSummary)
         } else {
+            if activeConfig.activeUntil != nil {
+                activeConfig.activeUntil = nil
+                onActiveUntilChanged?(nil)
+            }
             let detail = failedCode.map { "code \($0)" } ?? "unknown error"
             activeSummary = "macOS did not allow sleep prevention (\(detail))."
             health = .error("Failed")
@@ -320,7 +331,7 @@ final class PowerManager: ObservableObject {
         guard !isRefreshingSnapshot else { return }
         isRefreshingSnapshot = true
         defer { isRefreshingSnapshot = false }
-        let result = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"])
+        let result = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
         guard result.succeeded, !result.stdout.isEmpty else {
             pmsetSnapshot = ParsedPmset()
             snapshotReadFailed = true
@@ -338,14 +349,14 @@ final class PowerManager: ObservableObject {
 
     func applySystemProfile(alwaysOn: Bool) async {
         guard !isApplyingSystemProfile else { return }
-        isApplyingSystemProfile = true
+        applyingSystemAction = alwaysOn ? .turnOn : .restore
         systemProfileFeedback = nil
         systemProfileIsError = false
-        defer { isApplyingSystemProfile = false }
+        defer { applyingSystemAction = nil }
 
         var pendingBackup: PmsetACSnapshot?
         if alwaysOn && activeConfig.previousACSnapshot == nil {
-            let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"])
+            let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
             guard current.succeeded, let snapshot = PmsetACSnapshot.parseCustomOutput(current.stdout) else {
                 let msg = "Couldn't back up your current plugged-in power settings, so no changes were made."
                 systemProfileIsError = true
@@ -357,15 +368,25 @@ final class PowerManager: ObservableObject {
         }
 
         let restoringSnapshot: Bool
+        let clearingCorruptSnapshot: Bool
         let argList: [String]
         if alwaysOn {
             restoringSnapshot = false
+            clearingCorruptSnapshot = false
             argList = Self.alwaysOnArgs
-        } else if let saved = activeConfig.previousACSnapshot, let restore = saved.restoreArguments() {
-            restoringSnapshot = true
-            argList = ["pmset"] + restore
+        } else if let saved = activeConfig.previousACSnapshot {
+            if let restore = saved.restoreArguments() {
+                restoringSnapshot = true
+                clearingCorruptSnapshot = false
+                argList = ["pmset"] + restore
+            } else {
+                restoringSnapshot = false
+                clearingCorruptSnapshot = true
+                argList = Self.normalArgs
+            }
         } else {
             restoringSnapshot = false
+            clearingCorruptSnapshot = false
             argList = Self.normalArgs
         }
 
@@ -378,7 +399,7 @@ final class PowerManager: ObservableObject {
                 savedACSnapshot = pendingBackup
                 hasSavedACSnapshot = true
                 onConfigPersist?(activeConfig)
-            } else if restoringSnapshot {
+            } else if restoringSnapshot || clearingCorruptSnapshot {
                 activeConfig.previousACSnapshot = nil
                 savedACSnapshot = nil
                 hasSavedACSnapshot = false

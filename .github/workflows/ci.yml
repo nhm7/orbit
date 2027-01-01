@@ -5,6 +5,10 @@ on:
     branches: [ main ]
     paths-ignore:
       - "Casks/orbit.rb"
+      - "README.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".github/CODEOWNERS"
   pull_request:
     branches: [ main ]
 
@@ -38,7 +42,7 @@ jobs:
           chmod +x Scripts/test_local.sh
           set -o pipefail
           if ! ./Scripts/test_local.sh 2>&1 | tee /tmp/test_local.log; then
-            SUMMARY="$(grep -iE 'error:|XCTAssert|failed|fatal|SyntaxError|Traceback|AssertionError|Missing|must ' /tmp/test_local.log | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            SUMMARY="$({ grep -iE 'error:|XCTAssert|failed|fatal|SyntaxError|Traceback|AssertionError|Missing|must ' /tmp/test_local.log || true; } | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
             if [[ -z "$SUMMARY" ]]; then
               SUMMARY="$(tail -n 15 /tmp/test_local.log | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
             fi
@@ -104,7 +108,7 @@ jobs:
           CANDIDATE="0.1.${{ github.run_number }}"
           AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" \
-            fetch --tags --force origin || true
+            fetch --tags --force origin
           python3 - <<'PY'
           import os, re, subprocess
           candidate = os.environ.get("CANDIDATE", "0.1.0")
@@ -121,6 +125,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"version={candidate}\n")
               out.write(f"should_release={'true' if should_release else 'false'}\n")
+              out.write(f"build_number={subprocess.check_output(['date', '-u', '+%Y%m%d.%H%M%S'], text=True).strip()}\n")
           if not should_release:
               print(f"::warning::Skipping auto-release v{candidate} because higher tag v{highest[0]}.{highest[1]}.{highest[2]} already exists. Use Manual Release or update ci.yml base version.")
           PY
@@ -130,7 +135,7 @@ jobs:
         if: steps.ver.outputs.should_release == 'true'
         env:
           VERSION: ${{ steps.ver.outputs.version }}
-          BUILD_NUMBER: ${{ github.run_number }}
+          BUILD_NUMBER: ${{ steps.ver.outputs.build_number }}
         run: |
           chmod +x Scripts/build_app.sh
           ./Scripts/build_app.sh
@@ -142,11 +147,15 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           HASH=$(awk '{print $1}' "dist/Orbit-${VERSION}-arm64-macos.zip.sha256")
+          if [[ ! "$HASH" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Error: invalid sha256 '${HASH}'" >&2
+            exit 1
+          fi
           echo "sha256=${HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
         if: steps.ver.outputs.should_release == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}
           name: Orbit v${{ steps.ver.outputs.version }}
@@ -173,6 +182,10 @@ jobs:
           text = path.read_text(encoding="utf-8")
           version = os.environ["VERSION"]
           sha = os.environ["SHA"]
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              raise SystemExit(f"Invalid version: {version}")
+          if not re.fullmatch(r"[0-9a-f]{64}", sha):
+              raise SystemExit(f"Invalid sha256: {sha}")
           text, n_ver = re.subn(r'(?m)^(\s*version\s+)"[^"]*"', rf'\1"{version}"', text, count=1)
           text, n_sha = re.subn(r'(?m)^(\s*sha256\s+)"[^"]*"', rf'\1"{sha}"', text, count=1)
           if n_ver != 1 or n_sha != 1:
@@ -184,8 +197,15 @@ jobs:
           git add Casks/orbit.rb
           if ! git diff --cached --quiet; then
             git commit -m "chore: update Homebrew cask to v${VERSION} [skip ci]"
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch --unshallow origin main || \
-              git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch origin main
-            git rebase origin/main
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main
+            for attempt in 1 2 3; do
+              git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch --unshallow origin main 2>/dev/null || \
+                git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch origin main
+              git rebase origin/main
+              if git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main; then
+                exit 0
+              fi
+              sleep $((attempt * 2))
+            done
+            echo "Error: failed to push Casks/orbit.rb update after 3 attempts" >&2
+            exit 1
           fi

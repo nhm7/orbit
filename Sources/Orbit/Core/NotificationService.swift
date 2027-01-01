@@ -102,8 +102,10 @@ final class NotificationService: NSObject, ObservableObject, UNUserNotificationC
                 } else if let url = URL(string: "x-apple.systempreferences:com.apple.Software-Update-Settings.extension") {
                     NSWorkspace.shared.open(url)
                 }
+                completionHandler()
             }
+        } else {
+            completionHandler()
         }
-        completionHandler()
     }
 }

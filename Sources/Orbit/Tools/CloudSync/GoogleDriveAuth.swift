@@ -5,7 +5,7 @@ import AppKit
 import os
 import OrbitCore
 
-enum GoogleAuthError: LocalizedError {
+enum GoogleAuthError: LocalizedError, Sendable {
     case missingClientID
     case listenerFailed(String)
     case browserOpenFailed
@@ -62,6 +62,8 @@ final class GoogleDriveAuth: ObservableObject {
     private var activeListener: NWListener?
     private var activeTimeoutWork: DispatchWorkItem?
     private var refreshTask: Task<String, Error>?
+    private var activeRefreshWaiterIDs = Set<UUID>()
+    private var refreshGeneration: UInt64 = 0
     private var sessionGeneration: UInt64 = 0
 
     private static let session: URLSession = {
@@ -101,19 +103,22 @@ final class GoogleDriveAuth: ObservableObject {
         KeychainStore.load(account: Keys.clientSecret) ?? ""
     }
 
-    func saveClientCredentials(clientID: String, clientSecret: String) {
+    @discardableResult
+    func saveClientCredentials(clientID: String, clientSecret: String) -> Bool {
         let trimmedID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        var ok = true
         if trimmedID.isEmpty {
             KeychainStore.delete(account: Keys.clientID)
         } else {
-            KeychainStore.save(trimmedID, account: Keys.clientID)
+            ok = KeychainStore.save(trimmedID, account: Keys.clientID) && ok
         }
         if trimmedSecret.isEmpty {
             KeychainStore.delete(account: Keys.clientSecret)
         } else {
-            KeychainStore.save(trimmedSecret, account: Keys.clientSecret)
+            ok = KeychainStore.save(trimmedSecret, account: Keys.clientSecret) && ok
         }
+        return ok
     }
 
     func cancelSignIn() {
@@ -166,6 +171,10 @@ final class GoogleDriveAuth: ObservableObject {
 
         guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
 
+        guard saveClientCredentials(clientID: trimmedID, clientSecret: trimmedSecret) else {
+            throw GoogleAuthError.keychainWriteFailed
+        }
+
         let token = try await requestToken(params: {
             var p: [String: String] = [
                 "code": code.code,
@@ -179,21 +188,28 @@ final class GoogleDriveAuth: ObservableObject {
         }(), generation: generation, clearOnInvalidGrant: false, clearRefreshIfOmitted: true)
 
         guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
-        saveClientCredentials(clientID: trimmedID, clientSecret: trimmedSecret)
         accountEmail = nil
         KeychainStore.delete(account: Keys.email)
         isSignedIn = true
         isSigningIn = false
+        OrbitLogger.shared.log(.info, category: "Cloud Sync", "Signed in to Google Drive")
 
-        if let email = await Self.fetchUserEmail(accessToken: token), generation == sessionGeneration {
-            accountEmail = email
-            KeychainStore.save(email, account: Keys.email)
+        Task { @MainActor [weak self] in
+            if let email = await Self.fetchUserEmail(accessToken: token),
+               let self,
+               self.sessionGeneration == generation,
+               self.isSignedIn {
+                self.accountEmail = email
+                KeychainStore.save(email, account: Keys.email)
+                OrbitLogger.shared.log(.info, category: "Cloud Sync", "Identified Google Drive account (\(email))")
+            }
         }
-        OrbitLogger.shared.log(.info, category: "Cloud Sync", "Signed in to Google Drive\(accountEmail.map { " (\($0))" } ?? "")")
     }
 
     func signOut() {
         sessionGeneration &+= 1
+        refreshGeneration &+= 1
+        activeRefreshWaiterIDs.removeAll()
         refreshTask?.cancel()
         refreshTask = nil
         stopListener()
@@ -202,65 +218,91 @@ final class GoogleDriveAuth: ObservableObject {
         OrbitLogger.shared.log(.info, category: "Cloud Sync", "Signed out of Google Drive")
     }
 
-    func validAccessToken(forceRefresh: Bool = false) async throws -> String {
+    func validAccessToken(forceRefresh: Bool = false, failedToken: String? = nil) async throws -> String {
         try Task.checkCancellation()
-        if !forceRefresh,
-           case .found(let token) = KeychainStore.loadResult(account: Keys.accessToken),
+        if case .found(let token) = KeychainStore.loadResult(account: Keys.accessToken),
            !token.isEmpty,
            case .found(let expiresStr) = KeychainStore.loadResult(account: Keys.expiresAt),
            let expiresEpoch = TimeInterval(expiresStr),
            Date().timeIntervalSince1970 < expiresEpoch - 60 {
-            return token
+            // Reuse a freshly refreshed token if a concurrent caller already rotated past `failedToken`.
+            if !forceRefresh || (failedToken != nil && token != failedToken) {
+                return token
+            }
         }
 
+        let task: Task<String, Error>
+        let myRefreshGen: UInt64
         if let existing = refreshTask {
-            let value = try await existing.value
-            try Task.checkCancellation()
-            return value
+            task = existing
+            myRefreshGen = refreshGeneration
+        } else {
+            let refreshToken: String
+            switch KeychainStore.loadResult(account: Keys.refreshToken) {
+            case .found(let token) where !token.isEmpty:
+                refreshToken = token
+            case .found, .notFound:
+                clearTokensOnly()
+                throw GoogleAuthError.notSignedIn
+            case .failure(let status):
+                throw GoogleAuthError.keychainReadFailed(status)
+            }
+
+            let clientID: String
+            switch KeychainStore.loadResult(account: Keys.clientID) {
+            case .found(let value) where !value.isEmpty:
+                clientID = value
+            case .found, .notFound:
+                throw GoogleAuthError.missingClientID
+            case .failure(let status):
+                throw GoogleAuthError.keychainReadFailed(status)
+            }
+            let clientSecret = savedClientSecret
+            let generation = sessionGeneration
+            refreshGeneration &+= 1
+            let capturedRefreshGen = refreshGeneration
+
+            let created = Task<String, Error> { @MainActor [weak self] in
+                defer {
+                    if let self, self.refreshGeneration == capturedRefreshGen {
+                        self.refreshTask = nil
+                        self.activeRefreshWaiterIDs.removeAll()
+                    }
+                }
+                guard let self else { throw GoogleAuthError.cancelled }
+                var params: [String: String] = [
+                    "client_id": clientID,
+                    "refresh_token": refreshToken,
+                    "grant_type": "refresh_token"
+                ]
+                if !clientSecret.isEmpty {
+                    params["client_secret"] = clientSecret
+                }
+                return try await self.requestToken(params: params, generation: generation, clearOnInvalidGrant: true, clearRefreshIfOmitted: false)
+            }
+            refreshTask = created
+            task = created
+            myRefreshGen = capturedRefreshGen
         }
 
-        let refreshToken: String
-        switch KeychainStore.loadResult(account: Keys.refreshToken) {
-        case .found(let token) where !token.isEmpty:
-            refreshToken = token
-        case .found, .notFound:
-            clearTokensOnly()
-            throw GoogleAuthError.notSignedIn
-        case .failure(let status):
-            throw GoogleAuthError.keychainReadFailed(status)
+        let waiterID = UUID()
+        activeRefreshWaiterIDs.insert(waiterID)
+        defer {
+            if refreshGeneration == myRefreshGen {
+                activeRefreshWaiterIDs.remove(waiterID)
+            }
         }
-
-        let clientID: String
-        switch KeychainStore.loadResult(account: Keys.clientID) {
-        case .found(let value) where !value.isEmpty:
-            clientID = value
-        case .found, .notFound:
-            throw GoogleAuthError.missingClientID
-        case .failure(let status):
-            throw GoogleAuthError.keychainReadFailed(status)
-        }
-        let clientSecret = savedClientSecret
-        let generation = sessionGeneration
-
-        let task = Task<String, Error> { @MainActor [weak self] in
-            defer {
-                if self?.sessionGeneration == generation {
-                    self?.refreshTask = nil
+        let value = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.refreshGeneration == myRefreshGen else { return }
+                self.activeRefreshWaiterIDs.remove(waiterID)
+                if self.activeRefreshWaiterIDs.isEmpty {
+                    self.refreshTask?.cancel()
                 }
             }
-            guard let self else { throw GoogleAuthError.cancelled }
-            var params: [String: String] = [
-                "client_id": clientID,
-                "refresh_token": refreshToken,
-                "grant_type": "refresh_token"
-            ]
-            if !clientSecret.isEmpty {
-                params["client_secret"] = clientSecret
-            }
-            return try await self.requestToken(params: params, generation: generation, clearOnInvalidGrant: true, clearRefreshIfOmitted: false)
         }
-        refreshTask = task
-        let value = try await task.value
         try Task.checkCancellation()
         return value
     }
@@ -369,7 +411,9 @@ final class GoogleDriveAuth: ObservableObject {
         let portBox = OSAllocatedUnfairLock<UInt16>(initialState: 0)
         let finishedBox = OSAllocatedUnfairLock<Bool>(initialState: false)
         let timeoutWork = OSAllocatedUnfairLock<DispatchWorkItem?>(initialState: nil)
-        let finishHolder = OSAllocatedUnfairLock<(@Sendable (Result<(code: String, port: UInt16), Error>) -> Void)?>(initialState: nil)
+        let finishState = OSAllocatedUnfairLock<(cancelled: Bool, finish: (@Sendable (Result<(code: String, port: UInt16), Error>) -> Void)?)>(
+            initialState: (cancelled: false, finish: nil)
+        )
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -386,12 +430,20 @@ final class GoogleDriveAuth: ObservableObject {
                     }
                     continuation.resume(with: result)
                 }
-                finishHolder.withLock { $0 = finish }
+                let alreadyCancelled = finishState.withLock { state -> Bool in
+                    state.finish = finish
+                    return state.cancelled
+                }
+                if alreadyCancelled {
+                    listener.cancel()
+                    finish(.failure(GoogleAuthError.cancelled))
+                    return
+                }
 
-                listener.stateUpdateHandler = { [weak self] state in
+                listener.stateUpdateHandler = { [weak self, weak listener] state in
                     switch state {
                     case .ready:
-                        guard let port = listener.port?.rawValue else {
+                        guard let port = listener?.port?.rawValue else {
                             finish(.failure(GoogleAuthError.listenerFailed("No local port assigned.")))
                             return
                         }
@@ -456,21 +508,25 @@ final class GoogleDriveAuth: ObservableObject {
                             return
                         }
 
+                        let status: String
                         let html: String
                         let result: Result<(code: String, port: UInt16), Error>
                         if let returnedError {
+                            status = "400 Bad Request"
                             html = Self.callbackHTML(title: "Sign-in cancelled", message: "Google returned: \(returnedError). You can close this tab.")
                             result = .failure(GoogleAuthError.tokenExchangeFailed(returnedError))
                         } else if let code, !code.isEmpty {
+                            status = "200 OK"
                             html = Self.callbackHTML(title: "Signed in to Orbit", message: "You can close this tab and return to Orbit.")
                             result = .success((code: code, port: port))
                         } else {
+                            status = "400 Bad Request"
                             html = Self.callbackHTML(title: "Sign-in failed", message: "No sign-in code was received.")
                             result = .failure(GoogleAuthError.missingCode)
                         }
 
                         // Enqueue the browser confirmation page before resuming signIn (which immediately stops the listener).
-                        Self.sendHTTPResponse(connection: connection, status: "200 OK", html: html)
+                        Self.sendHTTPResponse(connection: connection, status: status, html: html)
                         finish(result)
                     }
                 }
@@ -486,7 +542,11 @@ final class GoogleDriveAuth: ObservableObject {
             }
         } onCancel: {
             listener.cancel()
-            finishHolder.withLock { $0 }?(.failure(GoogleAuthError.cancelled))
+            let pendingFinish = finishState.withLock { state -> (@Sendable (Result<(code: String, port: UInt16), Error>) -> Void)? in
+                state.cancelled = true
+                return state.finish
+            }
+            pendingFinish?(.failure(GoogleAuthError.cancelled))
         }
     }
 
