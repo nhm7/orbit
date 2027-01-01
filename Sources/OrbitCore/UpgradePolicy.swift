@@ -247,7 +247,8 @@ public enum UpgradePolicy {
         let basePart = spec.split(separator: "[", maxSplits: 1).first.map(String.init) ?? spec
         guard !basePart.isEmpty else { return false }
         let atCheck = basePart.hasPrefix("@") ? basePart.dropFirst() : basePart[...]
-        guard !atCheck.contains("@") else { return false }
+        let atParts = atCheck.split(separator: "@", omittingEmptySubsequences: false)
+        guard atParts.count <= 2, atParts.allSatisfy({ !$0.isEmpty }) else { return false }
         let segments = basePart.split(separator: "/", omittingEmptySubsequences: false)
         for segment in segments {
             guard !segment.isEmpty, segment != ".", segment != ".." else { return false }

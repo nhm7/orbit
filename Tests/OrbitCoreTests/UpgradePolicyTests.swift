@@ -283,8 +283,10 @@ final class UpgradePolicyTests: XCTestCase {
         )
 
         XCTAssertFalse(UpgradePolicy.isSafePackageSpec("foo@1.0@2.0"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("foo@"))
+        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("@@foo"))
         XCTAssertTrue(UpgradePolicy.isSafePackageSpec("@scope/pkg"))
-        XCTAssertFalse(UpgradePolicy.isSafePackageSpec("@scope/pkg@1.0"))
+        XCTAssertTrue(UpgradePolicy.isSafePackageSpec("@scope/pkg@1.0"))
         XCTAssertFalse(UpgradePolicy.canInstallAutomatically(sourceID: "npmGlobal", targetVersion: "-bad"))
         XCTAssertEqual(
             UpgradePolicy.classifyClaudeCodeInstall(resolvedExecutablePath: "/opt/homebrew/Caskroom/claude-code@latest/2.1.0/claude"),
