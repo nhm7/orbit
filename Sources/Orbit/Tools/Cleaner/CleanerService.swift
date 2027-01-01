@@ -491,9 +491,10 @@ final class CleanerService: ObservableObject {
 
         while let entry = readdir(dir) {
             if cancelFlag.withLock({ $0 }) { break }
-            var dname = entry.pointee.d_name
-            let name = withUnsafePointer(to: &dname) {
-                $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: dname)) {
+            let dname = entry.pointee.d_name
+            let dnameCapacity = MemoryLayout.size(ofValue: dname)
+            let name = withUnsafePointer(to: dname) {
+                $0.withMemoryRebound(to: CChar.self, capacity: dnameCapacity) {
                     String(cString: $0)
                 }
             }
