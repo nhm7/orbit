@@ -379,13 +379,16 @@ final class UpgradePolicyTests: XCTestCase {
         - httpie
         """
         let parsed = UpgradePolicy.parseUvToolList(from: output)
-        XCTAssertEqual(parsed.count, 2)
+        XCTAssertEqual(parsed.count, 3)
         XCTAssertEqual(parsed[0].name, "foo")
         XCTAssertEqual(parsed[0].spec, "foo")
         XCTAssertEqual(parsed[0].version, "1.0.0")
-        XCTAssertEqual(parsed[1].name, "httpie")
-        XCTAssertEqual(parsed[1].spec, "httpie")
-        XCTAssertEqual(parsed[1].version, "3.2.4")
+        XCTAssertEqual(parsed[1].name, "ruff")
+        XCTAssertEqual(parsed[1].spec, "ruff[extra]")
+        XCTAssertEqual(parsed[1].version, "0.9.1")
+        XCTAssertEqual(parsed[2].name, "httpie")
+        XCTAssertEqual(parsed[2].spec, "httpie")
+        XCTAssertEqual(parsed[2].version, "3.2.4")
 
         XCTAssertEqual(UpgradePolicy.compareVersions("0!1.0.0", "1.0.0"), 0)
         XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a1", "1.2.3a1.post1"), -1)
