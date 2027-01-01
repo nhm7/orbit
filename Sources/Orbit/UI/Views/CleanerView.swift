@@ -282,25 +282,7 @@ struct CleanerView: View {
                         .font(.caption)
                         .foregroundStyle(OrbitTheme.statusAmber)
                 } else if let lastRun = store.cleaner.lastRunAt {
-                    let verb: String
-                    let modeNote: String
-                    if store.cleaner.lastActionWasClean {
-                        switch store.cleaner.lastCleanedMovedToTrash {
-                        case true:
-                            verb = "Last moved to Trash"
-                            modeNote = "moved to Trash"
-                        case false:
-                            verb = "Last cleaned"
-                            modeNote = "deleted immediately"
-                        case nil:
-                            verb = "Last cleanup"
-                            modeNote = "result incomplete"
-                        }
-                    } else {
-                        verb = "Last scanned"
-                        modeNote = store.config.cleaner.moveToTrash ? "moves to Trash first" : "deletes immediately"
-                    }
-                    Text("\(verb) \(lastRun.formatted(date: .abbreviated, time: .shortened)) · \(modeNote).")
+                    Text(lastRunText(for: lastRun))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -318,6 +300,36 @@ struct CleanerView: View {
                     .font(.caption)
                 }
             }
+        }
+    }
+
+    private func lastRunText(for lastRun: Date) -> String {
+        let verb: String
+        let modeNote: String
+        if store.cleaner.lastActionWasClean {
+            switch store.cleaner.lastCleanedMovedToTrash {
+            case true:
+                verb = "Last moved to Trash"
+                modeNote = "moved to Trash"
+            case false:
+                verb = "Last cleaned"
+                modeNote = "deleted immediately"
+            case nil:
+                verb = "Last cleanup"
+                modeNote = "result incomplete"
+            }
+        } else {
+            verb = "Last scanned"
+            modeNote = store.config.cleaner.moveToTrash ? "moves to Trash first" : "deletes immediately"
+        }
+        return "\(verb) \(lastRun.formatted(date: .abbreviated, time: .shortened)) · \(modeNote)."
+    }
+
+    private var cleanedVerb: String {
+        switch store.cleaner.lastCleanedMovedToTrash {
+        case true: return "Trashed"
+        case false: return "Cleaned"
+        case nil: return "Removed"
         }
     }
 
@@ -373,13 +385,7 @@ struct CleanerView: View {
                     .foregroundStyle(OrbitTheme.statusAmber)
             } else if store.cleaner.lastActionWasClean {
                 if report.cleanedBytes > 0 {
-                    let verb: String
-                    switch store.cleaner.lastCleanedMovedToTrash {
-                    case true: verb = "Trashed"
-                    case false: verb = "Cleaned"
-                    case nil: verb = "Removed"
-                    }
-                    Text("\(verb) \(ByteCountFormatter.string(fromByteCount: report.cleanedBytes, countStyle: .file))")
+                    Text("\(cleanedVerb) \(ByteCountFormatter.string(fromByteCount: report.cleanedBytes, countStyle: .file))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(OrbitTheme.statusGreen)
                 } else if report.eligibleBytes > 0 || report.errorCount > 0 {
