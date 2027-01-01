@@ -81,7 +81,7 @@ struct MenuBarView: View {
                 Spacer()
 
                 Button {
-                    store.requestOpenMainWindow(tab: .settings)
+                    openMainWindow(tab: .settings)
                 } label: {
                     Image(systemName: "gearshape")
                         .foregroundStyle(.secondary)
@@ -153,10 +153,13 @@ private struct MenuBarToolRow: View {
                     get: { store.isEnabled(tool) },
                     set: { newValue in
                         if newValue && tool == .cloudSync && !store.config.cloudSync.dryRun && store.cloudSync.auth.isSignedIn && store.cloudSync.iCloudFolderValid {
+                            store.pendingConfirmation = .enableLiveCloudSync
                             store.requestOpenMainWindow(tab: .tool(.cloudSync))
                         } else if newValue && tool == .cleaner && !store.config.cleaner.moveToTrash {
+                            store.pendingConfirmation = .enablePermanentAutoCleanup
                             store.requestOpenMainWindow(tab: .tool(.cleaner))
                         } else if newValue && tool == .upgrade && store.config.upgrade.autoUpgradeEnabled && store.config.upgrade.cooldownHours < 1 {
+                            store.pendingConfirmation = .enableUpgradeAutoChecksNoWait
                             store.requestOpenMainWindow(tab: .tool(.upgrade))
                         } else {
                             store.setEnabled(newValue, for: tool)
@@ -169,7 +172,11 @@ private struct MenuBarToolRow: View {
                 .accessibilityLabel("\(tool.title): \(tool.activationLabel)")
                 .accessibilityHint(toggleHelp)
                 .help(toggleHelp)
-                Text(tool == .power ? (store.isEnabled(.power) ? "On" : "Off") : (store.isEnabled(tool) ? "Auto" : "Off"))
+                Text(tool == .power
+                     ? (store.isEnabled(.power) ? "On" : "Off")
+                     : (store.isEnabled(tool)
+                        ? (tool == .cloudSync && store.config.cloudSync.dryRun ? "Test" : "Auto")
+                        : "Off"))
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
@@ -266,7 +273,7 @@ private struct MenuBarToolRow: View {
         case .cleaner:
             let base = ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: "Off", fallbackWhenEmpty: "No old files found")
             if !store.config.cleaner.moveToTrash && !rawHealth.isBusy {
-                return "\(base) · Deletes permanently"
+                return ToolSummaryFormatter.appendingPermanentDeleteNote(base)
             }
             return base
         }
@@ -281,19 +288,10 @@ private struct MenuBarToolRow: View {
         store.cleaner.availableTargets.contains { store.config.cleaner.isTargetEnabled($0) }
     }
 
-    private static let powerPresets: [(label: String, minutes: Int)] = [
-        ("Until turned off", 0),
-        ("30 min", 30),
-        ("1 hour", 60),
-        ("2 hours", 120),
-        ("4 hours", 240),
-        ("8 hours", 480)
-    ]
-
     private var currentPowerPresetLabel: String {
         guard store.isEnabled(.power) else { return "Off" }
         let minutes = store.config.power.durationMinutes
-        if let match = Self.powerPresets.first(where: { $0.minutes == minutes }) {
+        if let match = PowerDurationPresets.all.first(where: { $0.minutes == minutes }) {
             return match.label
         }
         return "\(minutes) min"
@@ -345,6 +343,7 @@ private struct MenuBarToolRow: View {
                 }
             }
             .controlSize(.small)
+            .fixedSize()
             .disabled(disabledReason != nil)
             .help(disabledReason ?? "Check for Updates")
             .accessibilityLabel(busy ? "Checking for updates" : "Check for updates")
@@ -364,13 +363,14 @@ private struct MenuBarToolRow: View {
                 }
             }
             .controlSize(.small)
+            .fixedSize()
             .disabled(disabledReason != nil)
             .help(disabledReason ?? "Scan Unused Caches")
             .accessibilityLabel(busy ? "Scanning unused caches" : "Scan unused caches")
             .accessibilityHint(disabledReason ?? "")
         case .power:
             Menu {
-                ForEach(Self.powerPresets, id: \.minutes) { preset in
+                ForEach(PowerDurationPresets.all, id: \.minutes) { preset in
                     Button {
                         store.config.power.durationMinutes = preset.minutes
                         var prefs = store.preferences(for: .power)

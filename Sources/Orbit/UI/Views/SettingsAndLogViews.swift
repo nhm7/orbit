@@ -21,12 +21,11 @@ struct ActivityLogView: View {
         }
     }
 
+    @EnvironmentObject private var store: OrbitStore
     @ObservedObject private var logger = OrbitLogger.shared
     @State private var showClearConfirm = false
     @State private var searchText = ""
     @State private var levelFilter: LevelFilter = .all
-    @State private var copiedVisible = false
-    @State private var copyResetTask: Task<Void, Never>?
 
     private var filteredEntries: [LogEntry] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -70,9 +69,22 @@ struct ActivityLogView: View {
 
             if !logger.entries.isEmpty {
                 HStack(spacing: 10) {
-                    TextField("Search category or message…", text: $searchText)
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityLabel("Search Activity Log")
+                    HStack(spacing: 4) {
+                        TextField("Search category or message…", text: $searchText)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityLabel("Search Activity Log")
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Clear search")
+                            .accessibilityLabel("Clear search")
+                        }
+                    }
                     Picker("Level", selection: $levelFilter) {
                         ForEach(LevelFilter.allCases) { level in
                             Text(level.rawValue).tag(level)
@@ -145,10 +157,10 @@ struct ActivityLogView: View {
         }
         .onAppear {
             logger.refreshLogFileExists()
+            consumeFilterRequest()
         }
-        .onDisappear {
-            copyResetTask?.cancel()
-            copyResetTask = nil
+        .onChange(of: store.activityLogFilterRequest) { _, _ in
+            consumeFilterRequest()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             logger.refreshLogFileExists()
@@ -165,16 +177,29 @@ struct ActivityLogView: View {
         }
     }
 
+    private func consumeFilterRequest() {
+        guard let request = store.activityLogFilterRequest else { return }
+        store.activityLogFilterRequest = nil
+        searchText = request.category ?? ""
+        levelFilter = .all
+    }
+
+    private func formattedEntriesText(_ entries: [LogEntry]) -> String {
+        entries
+            .map { "[\($0.timestamp.formatted(date: .abbreviated, time: .standard))] [\(levelLabel(for: $0.level))] [\($0.category)] \($0.message)" }
+            .joined(separator: "\n")
+    }
+
     private func headerButtons(visibleEntries: [LogEntry], logExists: Bool) -> some View {
         HStack(spacing: 8) {
-            Button(copiedVisible ? "Copied!" : "Copy") {
-                copyEntries(visibleEntries)
-            }
-            .controlSize(.small)
-            .disabled(visibleEntries.isEmpty)
+            CopyButton(
+                textToCopy: formattedEntriesText(visibleEntries),
+                accessibilityTitle: "visible log entries",
+                announcement: "Copied \(visibleEntries.count) log \(visibleEntries.count == 1 ? "entry" : "entries")",
+                isDisabled: visibleEntries.isEmpty,
+                disabledHint: "No visible log entries to copy"
+            )
             .help("Copy visible log entries to the clipboard.")
-            .accessibilityLabel(copiedVisible ? "Copied visible log entries" : "Copy visible log entries")
-            .accessibilityHint(visibleEntries.isEmpty ? "No visible log entries to copy" : "Copies visible log entries to the clipboard")
 
             Button("Show in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([logger.logFileURL])
@@ -190,23 +215,6 @@ struct ActivityLogView: View {
             .controlSize(.small)
             .disabled(logger.entries.isEmpty)
             .accessibilityHint(logger.entries.isEmpty ? "No log entries to clear" : "Clears the visible log entries without deleting the saved log file")
-        }
-    }
-
-    private func copyEntries(_ entries: [LogEntry]) {
-        let text = entries
-            .map { "[\($0.timestamp.formatted(date: .abbreviated, time: .standard))] [\(levelLabel(for: $0.level))] [\($0.category)] \($0.message)" }
-            .joined(separator: "\n")
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        copiedVisible = true
-        AccessibilityNotification.Announcement("Copied \(entries.count) log \(entries.count == 1 ? "entry" : "entries")").post()
-        copyResetTask?.cancel()
-        copyResetTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2))
-            if !Task.isCancelled {
-                copiedVisible = false
-            }
         }
     }
 
@@ -233,12 +241,13 @@ struct SettingsView: View {
     @State private var loginStatusMessage: String?
     @State private var loginEnabled: Bool
     @State private var loginRequiresApproval: Bool
-    @State private var configExists = false
+    @State private var configExists: Bool
 
     init() {
         let status = LaunchAtLogin.status
         _loginEnabled = State(initialValue: status == .enabled)
         _loginRequiresApproval = State(initialValue: status == .requiresApproval)
+        _configExists = State(initialValue: FileManager.default.fileExists(atPath: ConfigStore.configURL.path))
     }
 
     private static let approvalMessage = "Approval needed in System Settings → General → Login Items."

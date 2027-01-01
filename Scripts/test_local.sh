@@ -43,22 +43,62 @@ if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", 
 if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", str(data["CFBundleVersion"])):
     raise SystemExit(f"Info.plist CFBundleVersion must match build_app.sh numeric format, got {data['CFBundleVersion']}")
 
-pkg_lines = [line.split("//", 1)[0] for line in pathlib.Path("Package.swift").read_text(encoding="utf-8").splitlines()]
-pkg_code = "\n".join(pkg_lines)
+pkg_raw = pathlib.Path("Package.swift").read_text(encoding="utf-8")
+pkg_code = re.sub(r'/\*.*?\*/', '', pkg_raw, flags=re.S)
+pkg_code = re.sub(r'//[^\n]*', '', pkg_code)
 if ".macOS(.v26)" not in pkg_code:
     raise SystemExit("Package.swift must target .macOS(.v26)")
-if not re.search(r'(?ms)#if\s+os\(macOS\).*?\.executableTarget\(\s*name:\s*"Orbit".*?#endif', pkg_code):
-    raise SystemExit("Package.swift must guard the Orbit executable target with #if os(macOS)")
+guard_depth = 0
+macos_guard_depths = []
+macos_guarded_lines = []
+for line in pkg_code.splitlines():
+    stripped = line.strip()
+    if re.match(r'^#if\b', stripped):
+        guard_depth += 1
+        if re.match(r'^#if\s+os\(\s*macOS\s*\)$', stripped):
+            macos_guard_depths.append(guard_depth)
+    elif re.match(r'^#else\b|^#elseif\b', stripped):
+        if macos_guard_depths and macos_guard_depths[-1] == guard_depth:
+            macos_guard_depths.pop()
+    elif re.match(r'^#endif\b', stripped):
+        if macos_guard_depths and macos_guard_depths[-1] == guard_depth:
+            macos_guard_depths.pop()
+        guard_depth = max(0, guard_depth - 1)
+    elif macos_guard_depths:
+        macos_guarded_lines.append(line)
+macos_guarded_code = "\n".join(macos_guarded_lines)
+if not re.search(r'(?s)\.executable\s*\(\s*name:\s*"Orbit"', macos_guarded_code) or not re.search(r'(?s)\.executableTarget\s*\(\s*name:\s*"Orbit"', macos_guarded_code):
+    raise SystemExit("Package.swift must guard both the Orbit product and executable target with #if os(macOS)")
 
-cask_lines = [line.split("#", 1)[0] if not line.lstrip().startswith("url ") else line for line in pathlib.Path("Casks/orbit.rb").read_text(encoding="utf-8").splitlines()]
-cask_code = "\n".join(cask_lines)
+cask_raw = pathlib.Path("Casks/orbit.rb").read_text(encoding="utf-8")
+def strip_ruby_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            return line[:idx]
+    return line
+cask_code = "\n".join(strip_ruby_comment(line) for line in cask_raw.splitlines())
 if "depends_on arch: :arm64" not in cask_code or "depends_on macos: :tahoe" not in cask_code:
     raise SystemExit("Casks/orbit.rb must declare depends_on arch: :arm64 and depends_on macos: :tahoe")
-if not re.search(r'(?m)^\s*version\s+"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"', cask_code):
-    raise SystemExit("Casks/orbit.rb must declare a valid semver version")
-if not re.search(r'(?m)^\s*sha256\s+"[0-9a-f]{64}"', cask_code):
-    raise SystemExit("Casks/orbit.rb must declare a 64-char lowercase hex sha256")
-if "Orbit-#{version}-arm64-macos.zip" not in cask_code:
+versions = re.findall(r'(?m)^\s*version\s+"((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))"\s*$', cask_code)
+if len(versions) != 1:
+    raise SystemExit(f"Casks/orbit.rb must declare exactly one valid semver version, found {len(versions)}")
+shas = re.findall(r'(?m)^\s*sha256\s+"([0-9a-f]{64})"\s*$', cask_code)
+if len(shas) != 1:
+    raise SystemExit(f"Casks/orbit.rb must declare exactly one 64-char lowercase hex sha256, found {len(shas)}")
+if not re.search(r'(?m)^\s*url\s+"https://[^\"]*Orbit-#\{version\}-arm64-macos\.zip"\s*$', cask_code):
     raise SystemExit("Casks/orbit.rb url must reference Orbit-#{version}-arm64-macos.zip")
 
 print(f"    OK: {data['CFBundleIdentifier']} v{data['CFBundleShortVersionString']} (macOS {min_ver}+, arm64, :tahoe)")
@@ -136,7 +176,7 @@ python3 - <<'EOF'
 import pathlib, re, sys
 
 IMPORT_RE = re.compile(
-    r'^\s*(?:@[A-Za-z_][A-Za-z0-9_]*\s+)*'
+    r'^\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s+)*'
     r'(?:(?:public|package|internal|fileprivate|private)\s+)?'
     r'import\s+'
     r'(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?'
@@ -259,15 +299,40 @@ def scan_swift(src: str, path: pathlib.Path) -> int:
 
     stripped_src = "".join(stripped_chars)
 
-    # Pure-Foundation allowlist guard for cross-platform OrbitCore and OrbitCoreTests (handles modifiers, decl kinds, and `;`)
+    # Cross-platform allowlist guard for OrbitCore and OrbitCoreTests (Darwin/Glibc allowed only inside canImport guards)
     if path.parts[:2] in {("Sources", "OrbitCore"), ("Tests", "OrbitCoreTests")}:
         allowed_modules = {"Foundation"} if path.parts[:2] == ("Sources", "OrbitCore") else {"Foundation", "XCTest", "OrbitCore"}
+        can_import_stack = []
         for raw_line in stripped_src.splitlines():
+            s = raw_line.strip()
+            m_if = re.match(r'^#if\s+(.*)$', s)
+            m_elif = re.match(r'^#elseif\s+(.*)$', s)
+            if m_if:
+                cond = m_if.group(1)
+                cm = re.fullmatch(r'canImport\(\s*(Darwin|Glibc)\s*\)', cond)
+                can_import_stack.append(cm.group(1) if cm else None)
+            elif m_elif:
+                cond = m_elif.group(1)
+                cm = re.fullmatch(r'canImport\(\s*(Darwin|Glibc)\s*\)', cond)
+                if can_import_stack:
+                    can_import_stack[-1] = cm.group(1) if cm else None
+            elif re.match(r'^#else\b', s):
+                if can_import_stack:
+                    can_import_stack[-1] = None
+            elif re.match(r'^#endif\b', s):
+                if can_import_stack:
+                    can_import_stack.pop()
             for stmt in raw_line.split(";"):
                 m = IMPORT_RE.match(stmt)
-                if m and m.group(1) not in allowed_modules:
-                    print(f"    ERROR: {path.parts[0]}/{path.parts[1]} must stay cross-platform; found import {m.group(1)} in {path}")
-                    errors += 1
+                if not m:
+                    continue
+                mod = m.group(1)
+                if mod in allowed_modules:
+                    continue
+                if mod in {"Darwin", "Glibc"} and mod in can_import_stack:
+                    continue
+                print(f"    ERROR: {path.parts[0]}/{path.parts[1]} must stay cross-platform; found import {mod} in {path}")
+                errors += 1
 
     if_depth = 0
     for lineno, raw_line in enumerate(stripped_src.splitlines(), 1):

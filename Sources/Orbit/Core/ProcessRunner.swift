@@ -66,25 +66,11 @@ enum ProcessRunner {
         var pid: pid_t = 0
         var timedOut = false
         var cancelled = false
+        var processExited = false
         var exited = false
     }
 
     private static let activeRuns = OSAllocatedUnfairLock<[UUID: OSAllocatedUnfairLock<RunState>]>(initialState: [:])
-
-    /// Signals every active child process group on app shutdown so grandchildren are not orphaned.
-    static func terminateAllActive() {
-        let states = activeRuns.withLock { Array($0.values) }
-        for state in states {
-            let shouldTerminate = state.withLock { s -> Bool in
-                if s.cancelled || s.exited { return false }
-                s.cancelled = true
-                return true
-            }
-            if shouldTerminate {
-                terminateProcessGroup(state: state)
-            }
-        }
-    }
 
     /// Terminates active process groups (including already-cancelled runs still exiting)
     /// and waits synchronously up to `timeout` before escalating survivors to `SIGKILL`.
@@ -109,8 +95,8 @@ enum ProcessRunner {
         guard !pending.isEmpty else { return }
 
         let safeTimeout = (timeout.isFinite && timeout > 0) ? timeout : 1.5
-        let deadline = Date().addingTimeInterval(safeTimeout)
-        while Date() < deadline {
+        let deadline = DispatchTime.now() + safeTimeout
+        while DispatchTime.now() < deadline {
             pending = pending.compactMap { entry in
                 let snapshot = entry.state.withLock { ($0.pid, $0.exited) }
                 if snapshot.0 <= 0 || snapshot.1 { return nil }
@@ -398,6 +384,12 @@ enum ProcessRunner {
                     }
                     envp.append(nil)
 
+                    if state.withLock({ $0.cancelled }) {
+                        closeAllPipes()
+                        continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Command cancelled"))
+                        return
+                    }
+
                     var pid: pid_t = 0
                     let spawnStatus = posix_spawn(&pid, resolvedPath, &fileActions, &attrs, argv, envp)
 
@@ -450,7 +442,7 @@ enum ProcessRunner {
                         source.schedule(deadline: .now() + safeTimeout)
                         source.setEventHandler {
                             let shouldTerminate = state.withLock { s -> Bool in
-                                if s.timedOut || s.cancelled || s.exited { return false }
+                                if s.timedOut || s.cancelled || s.processExited || s.exited { return false }
                                 s.timedOut = true
                                 return true
                             }
@@ -463,6 +455,7 @@ enum ProcessRunner {
                     }
 
                     waitUntilExitedWithoutReaping(pid: pid)
+                    state.withLock { $0.processExited = true }
                     timer?.cancel()
 
                     // Give descendants that kept stdout/stderr open a short grace window while PGID is still pinned.

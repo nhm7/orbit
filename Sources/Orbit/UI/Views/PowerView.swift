@@ -19,8 +19,6 @@ struct PowerView: View {
     }
 
     @EnvironmentObject private var store: OrbitStore
-    @State private var copiedCommand = false
-    @State private var copyResetTask: Task<Void, Never>?
     @State private var activeDialog: PowerDialog?
 
     private var statusIconName: String {
@@ -140,14 +138,10 @@ struct PowerView: View {
                                 get: { store.config.power.durationMinutes },
                                 set: { store.config.power.durationMinutes = $0; store.saveAndApply(.power) }
                             )) {
-                                let presets = [0, 30, 60, 120, 240, 480]
-                                Text("Until turned off").tag(0)
-                                Text("30 min").tag(30)
-                                Text("1 hour").tag(60)
-                                Text("2 hours").tag(120)
-                                Text("4 hours").tag(240)
-                                Text("8 hours").tag(480)
-                                if !presets.contains(store.config.power.durationMinutes) {
+                                ForEach(PowerDurationPresets.all, id: \.minutes) { preset in
+                                    Text(preset.label).tag(preset.minutes)
+                                }
+                                if !PowerDurationPresets.all.contains(where: { $0.minutes == store.config.power.durationMinutes }) {
                                     Text("Custom (\(store.config.power.durationMinutes) min)").tag(store.config.power.durationMinutes)
                                 }
                             }
@@ -188,18 +182,22 @@ struct PowerView: View {
                                 Image(systemName: "exclamationmark.triangle")
                                     .foregroundStyle(OrbitTheme.statusAmber)
                                     .accessibilityHidden(true)
-                                Text("Couldn't read plugged-in power settings from macOS. Click Refresh to try again.")
+                                Text("Couldn't read plugged-in power settings from macOS. Values below may be out of date — click Refresh to try again.")
                                     .font(.caption)
                                     .foregroundStyle(OrbitTheme.statusAmber)
                             }
                         }
 
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                            metricBox("Mac sleeps", store.power.pmsetSnapshot.sleepMinutes)
-                            metricBox("Disks sleep", store.power.pmsetSnapshot.diskSleepMinutes)
-                            metricBox("Screen sleeps", store.power.pmsetSnapshot.displaySleepMinutes)
-                            metricBox("Wake over network", store.power.pmsetSnapshot.wakeOnNetwork)
-                            metricBox("Restart after power cut", store.power.pmsetSnapshot.autoRestartOnPowerLoss)
+                        VStack(spacing: 10) {
+                            HStack(spacing: 10) {
+                                metricBox("Mac sleeps", store.power.pmsetSnapshot.sleepMinutes)
+                                metricBox("Disks sleep", store.power.pmsetSnapshot.diskSleepMinutes)
+                                metricBox("Screen sleeps", store.power.pmsetSnapshot.displaySleepMinutes)
+                            }
+                            HStack(spacing: 10) {
+                                metricBox("Wake over network", store.power.pmsetSnapshot.wakeOnNetwork)
+                                metricBox("Restart after power cut", store.power.pmsetSnapshot.autoRestartOnPowerLoss)
+                            }
                         }
 
                         let readOnlyBlocksBackup = store.configReadOnlyMessage != nil && !store.power.canRestoreSavedACSnapshot
@@ -257,15 +255,22 @@ struct PowerView: View {
                                     .font(.caption)
                                     .foregroundStyle(tint)
                                     .textSelection(.enabled)
+                                if store.power.systemProfileIsError {
+                                    ViewLogButton(
+                                        category: "Keep Awake",
+                                        accessibilityLabel: "View Keep Awake log"
+                                    )
+                                }
                             }
                         }
 
                         DisclosureGroup("Show Terminal command", isExpanded: $store.powerShowTerminalCommand) {
+                            let terminalCommand = store.power.recommendedAlwaysOnCommand
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("Running this command manually will not save a backup for Orbit's Restore button.")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
-                                Text(PowerManager.recommendedAlwaysOnCommand)
+                                Text(terminalCommand)
                                     .font(.system(.caption, design: .monospaced))
                                     .foregroundStyle(.secondary)
                                     .padding(8)
@@ -273,21 +278,10 @@ struct PowerView: View {
                                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
                                     .textSelection(.enabled)
 
-                                Button(copiedCommand ? "Copied!" : "Copy") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(PowerManager.recommendedAlwaysOnCommand, forType: .string)
-                                    copiedCommand = true
-                                    AccessibilityNotification.Announcement("Copied Terminal command").post()
-                                    copyResetTask?.cancel()
-                                    copyResetTask = Task { @MainActor in
-                                        try? await Task.sleep(for: .seconds(2))
-                                        if !Task.isCancelled {
-                                            copiedCommand = false
-                                        }
-                                    }
-                                }
-                                .controlSize(.small)
-                                .accessibilityLabel(copiedCommand ? "Copied Terminal command" : "Copy Terminal command")
+                                CopyButton(
+                                    textToCopy: terminalCommand,
+                                    accessibilityTitle: "Terminal command"
+                                )
                             }
                             .padding(.top, 6)
                         }
@@ -313,10 +307,6 @@ struct PowerView: View {
             OrbitCard {
                 MenuBarPinToggle(tool: .power)
             }
-        }
-        .onDisappear {
-            copyResetTask?.cancel()
-            copyResetTask = nil
         }
         .task {
             if store.powerShowPermanentSettings {
@@ -381,9 +371,10 @@ struct PowerView: View {
                 .lineLimit(2)
             Text(value)
                 .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
         }
         .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.035)))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(label), \(value == "—" ? "Unavailable" : value)")

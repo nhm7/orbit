@@ -28,6 +28,7 @@ final class OrbitLogger: ObservableObject {
     private let queue = DispatchQueue(label: "dev.nhm7.orbit.logger", qos: .utility)
     private let systemLogger = Logger(subsystem: "dev.nhm7.orbit", category: "OrbitLogger")
     private var markedExists = false
+    private var lastRotationFailureSize: off_t?
     private let formatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
@@ -136,23 +137,36 @@ final class OrbitLogger: ObservableObject {
             return
         }
         if st.st_size > maxFileBytes {
-            Darwin.close(fd)
-            let rotatedURL = dir.appendingPathComponent("orbit.log.1")
-            if Darwin.rename(logFileURL.path, rotatedURL.path) != 0 {
-                let err = errno
-                systemLogger.error("Failed to rotate orbit.log atomically (errno \(err, privacy: .public))")
+            let shouldRetryRotation: Bool
+            if let failedSize = lastRotationFailureSize {
+                shouldRetryRotation = st.st_size >= failedSize + 262_144
+            } else {
+                shouldRetryRotation = true
             }
-            fd = openLogFileDescriptor()
-            if fd < 0 {
-                let err = errno
-                systemLogger.error("Failed to reopen orbit.log after rotation (errno \(err, privacy: .public))")
-                return
-            }
-            var reopenedSt = stat()
-            guard fstat(fd, &reopenedSt) == 0, (reopenedSt.st_mode & S_IFMT) == S_IFREG else {
+            if shouldRetryRotation {
                 Darwin.close(fd)
-                return
+                let rotatedURL = dir.appendingPathComponent("orbit.log.1")
+                if Darwin.rename(logFileURL.path, rotatedURL.path) != 0 {
+                    let err = errno
+                    lastRotationFailureSize = st.st_size
+                    systemLogger.error("Failed to rotate orbit.log atomically (errno \(err, privacy: .public))")
+                } else {
+                    lastRotationFailureSize = nil
+                }
+                fd = openLogFileDescriptor()
+                if fd < 0 {
+                    let err = errno
+                    systemLogger.error("Failed to reopen orbit.log after rotation (errno \(err, privacy: .public))")
+                    return
+                }
+                var reopenedSt = stat()
+                guard fstat(fd, &reopenedSt) == 0, (reopenedSt.st_mode & S_IFMT) == S_IFREG else {
+                    Darwin.close(fd)
+                    return
+                }
             }
+        } else {
+            lastRotationFailureSize = nil
         }
         defer { Darwin.close(fd) }
 

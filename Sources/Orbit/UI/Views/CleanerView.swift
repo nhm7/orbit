@@ -4,6 +4,8 @@ struct CleanerView: View {
     private enum CleanerDialog {
         case permanentDelete
         case enablePermanentAutoCleanup
+        case enableTargetPermanent(CacheTargetID)
+        case lowerMinDaysPermanent(Int)
         case clean(moveToTrash: Bool, sizeText: String, categoryCount: Int, dayThresholdLabel: String, configSnapshot: CleanerConfig)
 
         var title: String {
@@ -12,6 +14,10 @@ struct CleanerView: View {
                 return "Delete Files Permanently Instead of Using Trash?"
             case .enablePermanentAutoCleanup:
                 return "Turn On Automatic Permanent Deletion?"
+            case .enableTargetPermanent(let target):
+                return "Add \(target.title) to Automatic Permanent Deletion?"
+            case .lowerMinDaysPermanent(let days):
+                return "Lower File Age Limit to \(days == 1 ? "1 day" : "\(days) days")?"
             case .clean(let moveToTrash, _, _, _, _):
                 return moveToTrash ? "Move Old Files to Trash?" : "Delete Old Files Permanently?"
             }
@@ -81,7 +87,7 @@ struct CleanerView: View {
             )
 
             OrbitCard {
-                ViewThatFits {
+                ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
                         summaryBlock
                         Spacer()
@@ -125,7 +131,15 @@ struct CleanerView: View {
                         .help("Check which supported cache folders exist on this Mac")
                     }
 
-                    if detectedTargets.isEmpty {
+                    if !store.cleaner.hasDetectedTargets {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Checking supported folders…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 8)
+                    } else if detectedTargets.isEmpty {
                         let checkedPaths = CacheTargetID.allCases
                             .flatMap(\.paths)
                             .map { displayPath($0.path) }
@@ -146,9 +160,13 @@ struct CleanerView: View {
                             HStack(alignment: .center, spacing: 12) {
                                 Toggle(isOn: Binding(
                                     get: { isChecked },
-                                    set: {
-                                        store.config.cleaner.setTarget(target, enabled: $0)
-                                        store.saveAndApply(.cleaner)
+                                    set: { newValue in
+                                        if newValue && store.isEnabled(.cleaner) && !store.config.cleaner.moveToTrash {
+                                            activeDialog = .enableTargetPermanent(target)
+                                        } else {
+                                            store.config.cleaner.setTarget(target, enabled: newValue)
+                                            store.saveAndApply(.cleaner)
+                                        }
                                     }
                                 )) {
                                     VStack(alignment: .leading, spacing: 1) {
@@ -226,7 +244,14 @@ struct CleanerView: View {
                             Spacer()
                             Picker("Unused age", selection: Binding(
                                 get: { store.config.cleaner.minUnusedDays },
-                                set: { store.config.cleaner.minUnusedDays = $0; store.saveAndApply(.cleaner) }
+                                set: { newDays in
+                                    if newDays < store.config.cleaner.minUnusedDays && store.isEnabled(.cleaner) && !store.config.cleaner.moveToTrash {
+                                        activeDialog = .lowerMinDaysPermanent(newDays)
+                                    } else {
+                                        store.config.cleaner.minUnusedDays = newDays
+                                        store.saveAndApply(.cleaner)
+                                    }
+                                }
                             )) {
                                 let presets = [1, 7, 14, 30, 60, 90]
                                 Text("1 day").tag(1)
@@ -284,6 +309,12 @@ struct CleanerView: View {
                 MenuBarPinToggle(tool: .cleaner)
             }
         }
+        .onAppear {
+            consumePendingConfirmation()
+        }
+        .onChange(of: store.pendingConfirmation) { _, _ in
+            consumePendingConfirmation()
+        }
         .task {
             await store.cleaner.detectAvailableTargets()
         }
@@ -308,6 +339,18 @@ struct CleanerView: View {
                     store.setEnabled(true, for: .cleaner)
                 }
                 Button("Cancel", role: .cancel) {}
+            case .enableTargetPermanent(let target):
+                Button("Add \(target.title)", role: .destructive) {
+                    store.config.cleaner.setTarget(target, enabled: true)
+                    store.saveAndApply(.cleaner)
+                }
+                Button("Cancel", role: .cancel) {}
+            case .lowerMinDaysPermanent(let days):
+                Button("Lower to \(days == 1 ? "1 day" : "\(days) days")", role: .destructive) {
+                    store.config.cleaner.minUnusedDays = days
+                    store.saveAndApply(.cleaner)
+                }
+                Button("Cancel", role: .cancel) {}
             case .clean(let moveToTrash, _, _, _, let configSnapshot):
                 Button(
                     moveToTrash ? "Move to Trash" : "Delete Permanently",
@@ -322,12 +365,25 @@ struct CleanerView: View {
         }
     }
 
+    private func consumePendingConfirmation() {
+        guard store.pendingConfirmation == .enablePermanentAutoCleanup else { return }
+        store.pendingConfirmation = nil
+        if !store.isEnabled(.cleaner) && !store.config.cleaner.moveToTrash {
+            activeDialog = .enablePermanentAutoCleanup
+        }
+    }
+
     private func dialogMessage(for dialog: CleanerDialog) -> String {
         switch dialog {
         case .permanentDelete:
             return "Both manual and scheduled automatic cleanups will immediately erase eligible files with no way to recover them from Trash."
         case .enablePermanentAutoCleanup:
             return "Permanent deletion is turned on. Scheduled cleanups will immediately erase eligible files with no way to recover them from Trash."
+        case .enableTargetPermanent(let target):
+            return "Permanent deletion and automatic cleanup are both turned on. Scheduled cleanups will immediately erase eligible \(target.title) files with no way to recover them from Trash."
+        case .lowerMinDaysPermanent(let days):
+            let label = days == 1 ? "1 day" : "\(days) days"
+            return "Permanent deletion and automatic cleanup are both turned on. Files older than \(label) will be erased immediately with no way to recover them from Trash."
         case .clean(let moveToTrash, let sizeText, let categoryCount, let thresholdLabel, _):
             let action = moveToTrash ? "moved to Trash" : "permanently deleted"
             return "\(sizeText) of files last modified more than \(thresholdLabel) ago across \(categoryCount) tool categor\(categoryCount == 1 ? "y" : "ies") will be \(action). The amount can change after a scan. Tools detected as running at the start are skipped."
@@ -366,12 +422,10 @@ struct CleanerView: View {
                         .foregroundStyle(.secondary)
                 }
                 if hasErrors {
-                    Button("View Log") {
-                        store.selectedSidebarItem = .activity
-                    }
-                    .buttonStyle(.link)
-                    .font(.caption)
-                    .accessibilityLabel("View Cleaner log")
+                    ViewLogButton(
+                        category: "Cleaner",
+                        accessibilityLabel: "View Cleaner log"
+                    )
                 }
             }
         }
@@ -463,62 +517,47 @@ struct CleanerView: View {
         }
     }
 
-    private func reportAccessibilityText(_ report: CacheTargetReport, targetTitle: String) -> String {
-        var parts: [String] = []
+    private func reportDescription(_ report: CacheTargetReport) -> (text: String, spoken: String, color: Color, monospaced: Bool) {
         if report.skippedBecauseBusy {
-            parts.append("In use, skipped")
-        } else if store.cleaner.lastActionWasClean {
+            return ("In use — skipped", "In use, skipped", OrbitTheme.statusAmber, false)
+        }
+        if store.cleaner.lastActionWasClean {
             if report.cleanedBytes > 0 {
-                parts.append("\(cleanedVerb) \(ByteCountFormatter.string(fromByteCount: report.cleanedBytes, countStyle: .file))")
-            } else if report.eligibleBytes > 0 || report.errorCount > 0 {
-                parts.append("No files removed")
-            } else {
-                parts.append("Nothing old")
+                let label = "\(cleanedVerb) \(ByteCountFormatter.string(fromByteCount: report.cleanedBytes, countStyle: .file))"
+                return (label, label, isScanStale ? .secondary : OrbitTheme.statusGreen, true)
             }
-        } else if report.eligibleFiles == 0 && report.eligibleBytes == 0 {
-            parts.append(report.errorCount > 0 ? "Scan incomplete" : "Nothing old")
-        } else {
-            parts.append("\(ByteCountFormatter.string(fromByteCount: report.eligibleBytes, countStyle: .file)), \(report.eligibleFiles) file\(report.eligibleFiles == 1 ? "" : "s")")
+            if report.cleanedFiles > 0 {
+                let fileNoun = report.cleanedFiles == 1 ? "1 empty file" : "\(report.cleanedFiles) empty files"
+                let label = "\(cleanedVerb) \(fileNoun)"
+                return (label, label, isScanStale ? .secondary : OrbitTheme.statusGreen, true)
+            }
+            if report.eligibleBytes > 0 || report.errorCount > 0 {
+                return ("No files removed", "No files removed", .secondary, false)
+            }
+            return ("Nothing old", "Nothing old", .secondary, false)
         }
-        if isScanStale {
-            parts.append("outdated, scan again to refresh")
+        if report.eligibleFiles == 0 && report.eligibleBytes == 0 {
+            let label = report.errorCount > 0 ? "Scan incomplete" : "Nothing old"
+            return (label, label, report.errorCount > 0 ? OrbitTheme.statusAmber : .secondary, false)
         }
-        if report.errorCount > 0 {
-            parts.append("\(report.errorCount) error\(report.errorCount == 1 ? "" : "s")")
-        }
-        return "\(targetTitle): \(parts.joined(separator: ", "))"
+        let size = ByteCountFormatter.string(fromByteCount: report.eligibleBytes, countStyle: .file)
+        let files = "\(report.eligibleFiles) file\(report.eligibleFiles == 1 ? "" : "s")"
+        return ("\(size) (\(files))", "\(size), \(files)", .secondary, true)
     }
 
     @ViewBuilder
     private func reportLabel(_ report: CacheTargetReport, targetTitle: String) -> some View {
+        let info = reportDescription(report)
+        let spokenParts: [String] = [
+            info.spoken,
+            isScanStale ? "outdated, scan again to refresh" : nil,
+            report.errorCount > 0 ? "\(report.errorCount) error\(report.errorCount == 1 ? "" : "s")" : nil
+        ].compactMap { $0 }
+
         VStack(alignment: .trailing, spacing: 1) {
-            if report.skippedBecauseBusy {
-                Text("In use — skipped")
-                    .font(.caption)
-                    .foregroundStyle(OrbitTheme.statusAmber)
-            } else if store.cleaner.lastActionWasClean {
-                if report.cleanedBytes > 0 {
-                    Text("\(cleanedVerb) \(ByteCountFormatter.string(fromByteCount: report.cleanedBytes, countStyle: .file))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(isScanStale ? .secondary : OrbitTheme.statusGreen)
-                } else if report.eligibleBytes > 0 || report.errorCount > 0 {
-                    Text("No files removed")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Nothing old")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } else if report.eligibleFiles == 0 && report.eligibleBytes == 0 {
-                Text(report.errorCount > 0 ? "Scan incomplete" : "Nothing old")
-                    .font(.caption)
-                    .foregroundStyle(report.errorCount > 0 ? OrbitTheme.statusAmber : .secondary)
-            } else {
-                Text("\(ByteCountFormatter.string(fromByteCount: report.eligibleBytes, countStyle: .file)) (\(report.eligibleFiles) file\(report.eligibleFiles == 1 ? "" : "s"))")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
+            Text(info.text)
+                .font(info.monospaced ? .caption.monospacedDigit() : .caption)
+                .foregroundStyle(info.color)
 
             if isScanStale {
                 Text("Outdated")
@@ -533,7 +572,7 @@ struct CleanerView: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(reportAccessibilityText(report, targetTitle: targetTitle))
+        .accessibilityLabel("\(targetTitle): \(spokenParts.joined(separator: ", "))")
     }
 
     private var headlineText: String {

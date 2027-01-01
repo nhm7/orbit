@@ -174,8 +174,22 @@ public struct SyncManifest: Codable, Equatable, Sendable {
         expectedAccountEmail: String? = nil
     ) -> SyncManifestLoadResult {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else {
-            return .missing
+        let attrs: [FileAttributeKey: Any]
+        do {
+            attrs = try fm.attributesOfItem(atPath: url.path)
+        } catch {
+            if DriveHelpers.isNotFoundError(error) {
+                return .missing
+            }
+            return .corrupt(error, backupURL: nil)
+        }
+        guard attrs[.type] as? FileAttributeType == .typeRegular else {
+            let err = NSError(
+                domain: "SyncManifest",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "Manifest path is not a regular file"]
+            )
+            return .corrupt(err, backupURL: nil)
         }
         let data: Data
         do {
@@ -187,18 +201,7 @@ public struct SyncManifest: Codable, Equatable, Sendable {
             return .corrupt(error, backupURL: nil)
         }
         do {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .custom { dec in
-                let container = try dec.singleValueContainer()
-                let raw = try container.decode(String.self)
-                guard let parsed = DriveHelpers.parseRFC3339(raw) else {
-                    throw DecodingError.dataCorruptedError(
-                        in: container,
-                        debugDescription: "Invalid RFC 3339 date in manifest: \(raw)"
-                    )
-                }
-                return parsed
-            }
+            let decoder = PrivateFileIO.makeRFC3339Decoder()
             let manifest = try decoder.decode(SyncManifest.self, from: data)
             if manifest.version > currentVersion {
                 return .unsupportedVersion(manifest.version)
@@ -209,7 +212,7 @@ public struct SyncManifest: Codable, Equatable, Sendable {
                     code: 1,
                     userInfo: [NSLocalizedDescriptionKey: "Unsupported manifest version \(manifest.version)"]
                 )
-                let backup = backupCorruptFile(at: url)
+                let backup = PrivateFileIO.backupCorruptFile(at: url, data: data)
                 return .corrupt(err, backupURL: backup)
             }
             guard manifest.rootFolderID == expectedRootFolderID,
@@ -240,80 +243,30 @@ public struct SyncManifest: Codable, Equatable, Sendable {
                header.version > currentVersion {
                 return .unsupportedVersion(header.version)
             }
-            let backup = backupCorruptFile(at: url)
+            let backup = PrivateFileIO.backupCorruptFile(at: url, data: data)
             return .corrupt(error, backupURL: backup)
         }
     }
 
     public func save(to url: URL, writer: ((Data, URL) -> Bool)? = nil) throws {
-        let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        encoder.dateEncodingStrategy = .custom { date, enc in
-            var container = enc.singleValueContainer()
-            try container.encode(DriveHelpers.formatRFC3339(date))
-        }
-        let data = try encoder.encode(self)
-        if let writer {
-            guard writer(data, url) else {
-                throw NSError(
-                    domain: "SyncManifest",
-                    code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: "Failed to write manifest atomically to \(url.lastPathComponent)"]
-                )
-            }
-            return
-        }
-        try Self.writePrivateData(data, to: url)
-    }
-
-    private static func writePrivateData(_ data: Data, to url: URL) throws {
-        let fm = FileManager.default
-        let dir = url.deletingLastPathComponent()
-        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        defer { try? fm.removeItem(at: tempURL) }
-        guard fm.createFile(atPath: tempURL.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+        guard PrivateFileIO.ensurePrivateDirectory(at: dir) else {
             throw NSError(
                 domain: "SyncManifest",
                 code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Could not create temporary manifest file"]
+                userInfo: [NSLocalizedDescriptionKey: "Could not prepare private manifest directory"]
             )
         }
-        if fm.fileExists(atPath: url.path) {
-            _ = try fm.replaceItemAt(url, withItemAt: tempURL)
-        } else {
-            try fm.moveItem(at: tempURL, to: url)
-        }
-    }
 
-    private static func backupCorruptFile(at url: URL) -> URL? {
-        let fm = FileManager.default
-        let dir = url.deletingLastPathComponent()
-        do {
-            let data = try Data(contentsOf: url)
-            let prefix = url.lastPathComponent + "."
-            if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                for candidate in existing where candidate.lastPathComponent.hasPrefix(prefix) && candidate.pathExtension == "bak" {
-                    if let existingData = try? Data(contentsOf: candidate), existingData == data {
-                        return dir.appendingPathComponent(candidate.lastPathComponent)
-                    }
-                }
-            }
-            var backupURL = dir.appendingPathComponent(url.lastPathComponent + ".bak")
-            if fm.fileExists(atPath: backupURL.path) {
-                let stamp = DriveHelpers.formatRFC3339(Date()).replacingOccurrences(of: ":", with: "-")
-                backupURL = dir.appendingPathComponent("\(url.lastPathComponent).\(stamp)-\(UUID().uuidString.prefix(8)).bak")
-            }
-            guard fm.createFile(atPath: backupURL.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-                return nil
-            }
-            return backupURL
-        } catch {
-            return nil
+        let encoder = PrivateFileIO.makeRFC3339Encoder(prettyPrinted: false)
+        let data = try encoder.encode(self)
+        let ok = writer?(data, url) ?? PrivateFileIO.writeFileAtomically(data, to: url)
+        guard ok else {
+            throw NSError(
+                domain: "SyncManifest",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to write manifest atomically to \(url.lastPathComponent)"]
+            )
         }
     }
 }

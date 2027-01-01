@@ -2,8 +2,21 @@ import Foundation
 
 public enum SyncRules {
     private static let conflictCopyFullNameRegex = #" \(conflict [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}\.[0-9]{2}\.[0-9]{2}(?:-[0-9]+)?\)(?:\.[^./\r\n]*)?\z"#
+    private static let conflictCopyMatcher = ConflictCopyMatcher(pattern: conflictCopyFullNameRegex)
     private static let maxFilenameBytes = 255
     private static let stampFormatter = ConflictStampFormatter()
+
+    private final class ConflictCopyMatcher: @unchecked Sendable {
+        private let regex: NSRegularExpression?
+        init(pattern: String) {
+            self.regex = try? NSRegularExpression(pattern: pattern)
+        }
+        func matches(_ value: String) -> Bool {
+            guard let regex else { return false }
+            let range = NSRange(value.startIndex..<value.endIndex, in: value)
+            return regex.firstMatch(in: value, options: [], range: range) != nil
+        }
+    }
 
     private final class ConflictStampFormatter: @unchecked Sendable {
         private let lock = NSLock()
@@ -54,7 +67,7 @@ public enum SyncRules {
 
     /// Returns true only for Orbit-generated timestamped conflict backup copies (including dotfiles and extensionless names).
     public static func isConflictCopy(name: String) -> Bool {
-        name.range(of: conflictCopyFullNameRegex, options: .regularExpression) != nil
+        conflictCopyMatcher.matches(name)
     }
 
     /// Builds a collision-safe conflict copy filename beside the original file using POSIX locale formatting,

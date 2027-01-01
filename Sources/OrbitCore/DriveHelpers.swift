@@ -76,7 +76,7 @@ public enum DriveHelpers {
 
     /// Canonical NFC-lowercased relative path key for APFS case-insensitive & Unicode-safe collision checks.
     public static func canonicalPath(_ path: String) -> String {
-        path.precomposedStringWithCanonicalMapping.lowercased()
+        path.precomposedStringWithCanonicalMapping.lowercased().precomposedStringWithCanonicalMapping
     }
 
     /// Escapes a value for inclusion inside single-quoted Google Drive API `q` literals.
@@ -100,7 +100,7 @@ public enum DriveHelpers {
         return maxUTF8ByteCount(name) <= 255
     }
 
-    /// Joins `relativePath` onto `root`, rejects any existing symbolic link in parent segments
+    /// Joins `relativePath` onto `root`, rejects any existing symbolic link or non-directory in parent segments
     /// (including symlinks pointing elsewhere inside `root`), and does not follow a symlink on
     /// the final path component so callers can explicitly reject symlink targets.
     public static func resolveSafeChildURL(root: URL, relativePath: String) -> URL? {
@@ -118,7 +118,7 @@ public enum DriveHelpers {
             guard parentURL.path.hasPrefix(rootPrefix) else { return nil }
             do {
                 let attrs = try fm.attributesOfItem(atPath: parentURL.path)
-                if attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                guard attrs[.type] as? FileAttributeType == .typeDirectory else {
                     return nil
                 }
             } catch {

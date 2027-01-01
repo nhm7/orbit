@@ -10,9 +10,9 @@ on:
 permissions:
   contents: read
 
-# Shares the same concurrency group as CI & Release so manual releases never race with main pushes.
+# Shares the main concurrency group with CI & Release without letting non-main dispatches displace main runs.
 concurrency:
-  group: orbit-refs/heads/main
+  group: orbit-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:

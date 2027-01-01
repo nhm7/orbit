@@ -9,7 +9,20 @@ final class OrbitStore: ObservableObject {
     @Published var isOnACPower: Bool = EnergyScheduler.isOnACPower()
     @Published private(set) var configReadOnlyMessage: String?
 
+    enum PendingConfirmation: Equatable {
+        case enableLiveCloudSync
+        case enablePermanentAutoCleanup
+        case enableUpgradeAutoChecksNoWait
+    }
+
+    struct ActivityLogFilterRequest: Equatable {
+        let id = UUID()
+        let category: String?
+    }
+
     // Lifted transient UI drafts & disclosures so tab switches never drop edits or progress.
+    @Published var pendingConfirmation: PendingConfirmation?
+    @Published var activityLogFilterRequest: ActivityLogFilterRequest?
     @Published var cloudSyncClientIDDraft: String = ""
     @Published var cloudSyncClientSecretDraft: String = ""
     @Published var cloudSyncAuthError: String?
@@ -359,15 +372,24 @@ final class OrbitStore: ObservableObject {
         ToolID.allCases.filter { isShownInMenuBar($0) }
     }
 
+    func openActivityLog(category: String?) {
+        activityLogFilterRequest = ActivityLogFilterRequest(category: category)
+        selectedSidebarItem = .activity
+    }
+
     /// Shared warning text for quitting via menu bar, Cmd-Q, or the Dock.
     func quitConfirmationMessage() -> String? {
-        let busyTools = ToolID.allCases.filter { isBusy(for: $0) }.map(\.title)
+        var busyTools = ToolID.allCases.filter { isBusy(for: $0) }.map(\.title)
+        if upgrade.isDownloadingMacOS && !busyTools.contains(ToolID.upgrade.title) {
+            busyTools.append("macOS update download")
+        }
         let applyingPower = power.isApplyingSystemProfile
         let signingIn = cloudSync.auth.isSigningIn
         guard !busyTools.isEmpty || power.isAsserting || applyingPower || signingIn else { return nil }
         var reasons: [String] = []
         if !busyTools.isEmpty {
-            reasons.append("\(busyTools.joined(separator: ", ")) \(busyTools.count == 1 ? "is" : "are") currently running")
+            let formattedTools = ListFormatter.localizedString(byJoining: busyTools)
+            reasons.append("\(formattedTools) \(busyTools.count == 1 ? "is" : "are") currently running")
         }
         if applyingPower {
             reasons.append("macOS 24×7 power settings are being updated")
@@ -380,7 +402,7 @@ final class OrbitStore: ObservableObject {
         }
         let pronoun = (reasons.count > 1 || busyTools.count > 1) ? "them" : "it"
         let pmsetNote = power.isAsserting ? " Any 24×7 macOS power settings you enabled stay active." : ""
-        return reasons.joined(separator: " and ") + ". Quitting stops \(pronoun)." + pmsetNote
+        return ListFormatter.localizedString(byJoining: reasons) + ". Quitting stops \(pronoun)." + pmsetNote
     }
 
     func shutdown() {

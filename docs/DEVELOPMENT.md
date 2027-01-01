@@ -21,7 +21,7 @@ What it checks:
 4. Homebrew Cask syntax (`ruby -c Casks/orbit.rb`)
 5. GitHub Actions workflow YAML syntax
 6. Swift static hygiene (ordered `{}`, `()`, `[]` lexer, `#if`/`#endif`, pure-Foundation `OrbitCore` and `OrbitCoreTests` import guards, conflict markers, including `Package.swift`)
-7. `swift test` (`OrbitCoreTests`) whenever the Swift toolchain is installed (skipped when `SKIP_SWIFT_TEST=1`), followed by `swift build` on macOS (skipped when `SKIP_SWIFT_BUILD=1`)
+7. `swift test` (`OrbitCoreTests`) whenever the Swift toolchain is installed, followed by `swift build` on macOS (`SKIP_SWIFT_TEST=1` skips both `swift test` and `swift build`; `SKIP_SWIFT_BUILD=1` skips `swift build` only)
 
 To run Swift unit tests directly on macOS or Linux (with Swift installed):
 
@@ -50,15 +50,15 @@ CI builds are ad-hoc signed (not notarized); on first launch from a direct downl
 
 ## CI/CD Pipelines
 
-- **`.github/workflows/ci.yml`** (`CI & Release`) runs under a shared concurrency group (`orbit-<ref>`). Outdated pull request runs are cancelled automatically (`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`), while `main` release runs run to completion (non-code pushes to `Casks/orbit.rb`, `README.md`, `docs/**`, `LICENSE`, and `.github/CODEOWNERS` are ignored via `paths-ignore`; docs/LICENSE/CODEOWNERS-only pull requests also skip via `paths-ignore`):
+- **`.github/workflows/ci.yml`** (`CI & Release`) runs under a shared concurrency group (`orbit-<ref>`). Outdated pull request runs are cancelled automatically (`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`), while `main` release runs run to completion (non-code pushes to `Casks/orbit.rb`, `README.md`, `docs/**`, `LICENSE`, and `.github/CODEOWNERS` are ignored via `paths-ignore`; docs/LICENSE/CODEOWNERS-only pull requests also skip via `paths-ignore`, so avoid making them required checks on docs-only PRs):
   1. `validate` (`ubuntu-latest`, `contents: read`): runs `./Scripts/test_local.sh`, and on `main` pushes computes `0.1.<run_number>` against `git ls-remote --tags --refs origin 'refs/tags/v*.*.*'` (skipping auto-release if an equal or higher `vX.Y.Z` tag already exists) and generates the `YYYYMMDD.HHMMSS` UTC build number
   2. `macos` (`macos-26`, `contents: read`, needs `validate`, pull requests or skipped-release `main` pushes only): runs `swift test` and `swift build -c release --arch arm64`
   3. `release` (`macos-26`, `contents: write`, releasing `main` pushes only, needs `validate`): runs `swift test`, packages `Orbit.app`, `.zip`, and `.dmg`, verifies `.zip.sha256`, and publishes the GitHub Release via SHA-pinned `softprops/action-gh-release` (`fail_on_unmatched_files: true`) on a single `macos-26` runner
   4. `update-cask` (`ubuntu-latest`, `contents: write`, needs `validate` and `release`): updates `version` / `sha256` in `Casks/orbit.rb` (`[skip ci]`) via a depth-1 fetch/version-check/push retry loop so transient cask-push retries never re-run macOS builds
-- **`.github/workflows/release.yml`** (`Manual Release`) is a `workflow_dispatch` override that shares the `orbit-refs/heads/main` concurrency group so it never collides with automatic releases:
+- **`.github/workflows/release.yml`** (`Manual Release`) is a `workflow_dispatch` override using concurrency group `orbit-${{ github.ref }}` so non-`main` dispatches never displace `main` runs while `main` dispatches serialize with automatic releases (avoid pushing to `main` while a manual release is queued):
   1. `validate` (`ubuntu-latest`, `contents: read`): verifies `refs/heads/main`, validates strict `X.Y.Z` semver newer than remote tags via `git ls-remote --tags --refs`, and runs `./Scripts/test_local.sh` (with `SKIP_SWIFT_TEST=1`)
   2. `release` (`macos-26`, `contents: write`, needs `validate`): runs `swift test`, packages `Orbit.app`, `.zip`, and `.dmg` with a `YYYYMMDD.HHMMSS` UTC build number, and publishes the GitHub Release
-  3. `update-cask` (`ubuntu-latest`, `contents: write`, needs `release`): updates `Casks/orbit.rb` (`[skip ci]`) idempotently with retries
+  3. `update-cask` (`ubuntu-latest`, `contents: write`, needs `release`): updates `Casks/orbit.rb` (`[skip ci]`) idempotently with retries (safe to re-run alone if it fails after publishing the release)
 
 ## Manual Release Override
 

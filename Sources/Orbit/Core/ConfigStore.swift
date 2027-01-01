@@ -33,19 +33,17 @@ enum ConfigStore {
     }
 
     private static func makeDecoder() -> JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .custom { dec in
-            let container = try dec.singleValueContainer()
-            let raw = try container.decode(String.self)
-            guard let parsed = DriveHelpers.parseRFC3339(raw) else {
-                throw DecodingError.dataCorruptedError(
-                    in: container,
-                    debugDescription: "Invalid RFC 3339 date: \(raw)"
-                )
-            }
-            return parsed
+        PrivateFileIO.makeRFC3339Decoder()
+    }
+
+    private static func parseExactInt(_ raw: Any) -> Int? {
+        guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+        let dbl = num.doubleValue
+        guard dbl.isFinite, dbl.rounded(.towardZero) == dbl,
+              dbl >= Double(Int.min), dbl <= Double(Int.max) else {
+            return nil
         }
-        return decoder
+        return Int(exactly: dbl)
     }
 
     private static func decodeSection<T: Decodable>(_ type: T.Type, from object: [String: Any], key: String, decoder: JSONDecoder, skipped: inout [String]) -> T? {
@@ -87,18 +85,21 @@ enum ConfigStore {
             guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw NSError(domain: "ConfigStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Root JSON value is not an object"])
             }
-            if let rawVersion = object["version"] as? NSNumber,
-               CFGetTypeID(rawVersion) != CFBooleanGetTypeID(),
-               rawVersion.intValue > currentSchemaVersion {
-                readOnlyState.withLock { $0.newerSchemaVersion = rawVersion.intValue }
-                OrbitLogger.shared.log(.warning, category: "Config", "config.json uses newer schema version \(rawVersion.intValue); entering read-only mode to preserve settings")
+            if let rawVersion = object["version"],
+               let parsedVersion = parseExactInt(rawVersion),
+               parsedVersion > currentSchemaVersion {
+                readOnlyState.withLock { $0.newerSchemaVersion = parsedVersion }
+                OrbitLogger.shared.log(.warning, category: "Config", "config.json uses newer schema version \(parsedVersion); entering read-only mode to preserve settings")
                 return OrbitConfig()
             }
             var cfg = OrbitConfig()
             var skipped: [String] = []
-            if let rawVersion = object["version"] as? NSNumber,
-               CFGetTypeID(rawVersion) != CFBooleanGetTypeID() {
-                cfg.version = rawVersion.intValue
+            if let rawVersion = object["version"] {
+                if let parsedVersion = parseExactInt(rawVersion), parsedVersion >= 1 {
+                    cfg.version = parsedVersion
+                } else {
+                    skipped.append("version")
+                }
             }
             if let n = object["notificationsEnabled"] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() {
                 cfg.notificationsEnabled = n.boolValue
@@ -167,7 +168,7 @@ enum ConfigStore {
             if DriveHelpers.isNotFoundError(error) {
                 return OrbitConfig()
             }
-            // Preserve unreadable config atomically with 0o600 permissions without overwriting an earlier backup.
+            // Preserve unreadable config atomically with 0o600 permissions without duplicating or overwriting earlier backups.
             do {
                 let rawData = try Data(contentsOf: configURL)
                 if let backupName = backupUnreadableConfig(data: rawData) {
@@ -185,63 +186,19 @@ enum ConfigStore {
     }
 
     private static func ensureSafeSupportDirectory() -> Bool {
-        let fm = FileManager.default
-        do {
-            try fm.createDirectory(at: supportDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let attrs = try fm.attributesOfItem(atPath: supportDirectory.path)
-            guard attrs[.type] as? FileAttributeType != .typeSymbolicLink else {
-                OrbitLogger.shared.log(.error, category: "Config", "Refusing to write inside a symbolic link Orbit support directory")
-                return false
-            }
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: supportDirectory.path)
-            return true
-        } catch {
-            OrbitLogger.shared.log(.error, category: "Config", "Failed to prepare support directory: \(error.localizedDescription)")
-            return false
+        let ok = PrivateFileIO.ensurePrivateDirectory(at: supportDirectory)
+        if !ok {
+            OrbitLogger.shared.log(.error, category: "Config", "Refusing to write inside an unsafe Orbit support directory")
         }
+        return ok
     }
 
     private static func backupUnreadableConfig(data: Data) -> String? {
-        guard ensureSafeSupportDirectory() else { return nil }
-        let fm = FileManager.default
-        var backupURL = supportDirectory.appendingPathComponent("config.json.bak")
-        if fm.fileExists(atPath: backupURL.path) {
-            let stamp = DriveHelpers.formatRFC3339(Date()).replacingOccurrences(of: ":", with: "-")
-            backupURL = supportDirectory.appendingPathComponent("config.json.\(stamp)-\(UUID().uuidString.prefix(8)).bak")
-        }
-        guard writeFileAtomically(data, to: backupURL) else { return nil }
-        return backupURL.lastPathComponent
+        PrivateFileIO.backupCorruptFile(at: configURL, data: data)?.lastPathComponent
     }
 
     static func writeFileAtomically(_ data: Data, to destination: URL) -> Bool {
-        let dir = destination.deletingLastPathComponent()
-        let tempURL = dir.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
-        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
-        guard fd >= 0 else { return false }
-        let wroteAll: Bool = data.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return true }
-            var total = 0
-            while total < rawBuffer.count {
-                let n = Darwin.write(fd, base.advanced(by: total), rawBuffer.count - total)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return false
-                }
-                total += n
-            }
-            return true
-        }
-        let synced = wroteAll && (Darwin.fsync(fd) == 0)
-        let closed = Darwin.close(fd) == 0
-        guard synced && closed else {
-            _ = Darwin.unlink(tempURL.path)
-            return false
-        }
-        if Darwin.rename(tempURL.path, destination.path) != 0 {
-            _ = Darwin.unlink(tempURL.path)
-            return false
-        }
-        return true
+        PrivateFileIO.writeFileAtomically(data, to: destination)
     }
 
     @discardableResult
@@ -253,12 +210,7 @@ enum ConfigStore {
         }
         guard ensureSafeSupportDirectory() else { return false }
         do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            encoder.dateEncodingStrategy = .custom { date, enc in
-                var container = enc.singleValueContainer()
-                try container.encode(DriveHelpers.formatRFC3339(date))
-            }
+            let encoder = PrivateFileIO.makeRFC3339Encoder(prettyPrinted: true)
             let data = try encoder.encode(config)
             guard writeFileAtomically(data, to: configURL) else {
                 OrbitLogger.shared.log(.error, category: "Config", "Failed to save config.json atomically")

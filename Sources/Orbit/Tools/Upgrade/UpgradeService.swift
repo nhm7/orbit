@@ -271,6 +271,10 @@ final class UpgradeService: ObservableObject {
     private var activeRunCancel: (@Sendable () -> Void)?
     private var activeRunID: UUID?
     private var activeRunIsScheduled = false
+    private var macOSDownloadCancel: (@Sendable () -> Void)?
+    private var macOSDownloadRunID: UUID?
+    private var macOSDownloadTask: Task<Void, Never>?
+    @Published private(set) var isDownloadingMacOS = false
     private var lastScheduledIntervalHours: Int?
     private var isRunning = false
     private var isEnabled = false
@@ -541,6 +545,7 @@ final class UpgradeService: ObservableObject {
         activeRunCancel?()
         activeRunCancel = nil
         isRunning = false
+        cancelMacOSDownload()
         scheduler.cancel(identifier: "upgrade.check")
         lastScheduledIntervalHours = nil
         health = .off
@@ -548,6 +553,11 @@ final class UpgradeService: ObservableObject {
 
     func cancelActiveRun() {
         activeRunCancel?()
+    }
+
+    func cancelMacOSDownload() {
+        macOSDownloadCancel?()
+        macOSDownloadTask?.cancel()
     }
 
     @discardableResult
@@ -567,7 +577,6 @@ final class UpgradeService: ObservableObject {
             guard let self else { return false }
             var cfg = initialConfig
             var checkHadWarnings = false
-            var startedMacOSDownload = false
             defer {
                 if self.activeRunID == runID {
                     self.isRunning = false
@@ -575,7 +584,7 @@ final class UpgradeService: ObservableObject {
                     self.activeRunID = nil
                     self.activeRunIsScheduled = false
                     if Task.isCancelled {
-                        let cancelNote = startedMacOSDownload ? "macOS download cancelled." : "Update check cancelled."
+                        let cancelNote = "Update check cancelled."
                         if checkHadWarnings {
                             self.appendStatusMessage(cancelNote, isWarning: true)
                         } else {
@@ -690,7 +699,11 @@ final class UpgradeService: ObservableObject {
                         && (!self.activeConfig.onlyOnACPower || EnergyScheduler.isOnACPower())
                 }
                 let macOSSnapshot = self.activeConfig
-                let (updatedCfg, wantsDownload, warning) = await self.checkMacOS(config: macOSSnapshot, allowAutoDownload: canAutoDownloadNow())
+                let (updatedCfg, wantsDownload, warning) = await self.checkMacOS(
+                    config: macOSSnapshot,
+                    allowAutoDownload: canAutoDownloadNow(),
+                    offlineBreaker: offlineBreaker
+                )
                 guard self.activeRunID == runID else { return false }
                 // Persist notification/first-seen timestamps even if cancelled right after delivery to prevent duplicates.
                 if updatedCfg != macOSSnapshot {
@@ -746,17 +759,11 @@ final class UpgradeService: ObservableObject {
             }
 
             if shouldAutoDownloadMacOS {
-                startedMacOSDownload = true
-                let downloaded = await self.performMacOSUpdateDownload(label: self.pendingMacOSUpdateLabel, openSettingsOnFailure: false, runID: runID)
-                if Task.isCancelled || self.activeRunID != runID { return false }
-                if !downloaded {
-                    let reminderCfg = await self.sendMacOSWaitingReminderIfNeeded(config: self.activeConfig, label: self.pendingMacOSUpdateLabel, days: self.macOSUpdateDaysSeen)
-                    if reminderCfg != self.activeConfig {
-                        self.activeConfig.lastNotifiedMacOSUpdateLabel = reminderCfg.lastNotifiedMacOSUpdateLabel
-                        self.activeConfig.lastNotifiedMacOSUpdateAt = reminderCfg.lastNotifiedMacOSUpdateAt
-                        self.persistConfig(self.activeConfig)
-                    }
-                }
+                self.startMacOSDownloadInBackground(
+                    label: self.pendingMacOSUpdateLabel,
+                    openSettingsOnFailure: false,
+                    sendReminderOnFailure: true
+                )
             }
 
             let scoped = self.enabledItems
@@ -915,39 +922,60 @@ final class UpgradeService: ObservableObject {
         }
     }
 
-    func initiateMacOSUpdateDownload() async {
-        guard !isRunning else { return }
+    func initiateMacOSUpdateDownload() {
+        startMacOSDownloadInBackground(
+            label: pendingMacOSUpdateLabel,
+            openSettingsOnFailure: true,
+            sendReminderOnFailure: false
+        )
+    }
+
+    private func startMacOSDownloadInBackground(
+        label: String?,
+        openSettingsOnFailure: Bool,
+        sendReminderOnFailure: Bool
+    ) {
+        guard !isDownloadingMacOS else { return }
         let runID = UUID()
-        activeRunID = runID
-        activeRunIsScheduled = false
-        isRunning = true
-        statusMessage = nil
-        statusIsWarning = false
-        health = .working("Downloading macOS update…")
+        macOSDownloadRunID = runID
+        isDownloadingMacOS = true
 
         let task = Task { [weak self] () -> Void in
             guard let self else { return }
             defer {
-                if self.activeRunID == runID {
-                    self.isRunning = false
-                    self.activeRunCancel = nil
-                    self.activeRunID = nil
-                    self.activeRunIsScheduled = false
+                if self.macOSDownloadRunID == runID {
+                    self.isDownloadingMacOS = false
+                    self.macOSDownloadCancel = nil
+                    self.macOSDownloadRunID = nil
+                    self.macOSDownloadTask = nil
                     if Task.isCancelled {
-                        self.statusMessage = "macOS download cancelled."
-                        self.statusIsWarning = false
+                        self.appendStatusMessage("macOS download cancelled.", isWarning: false)
                     }
-                    self.updateHealthFromItems()
+                    if !self.isRunning {
+                        self.updateHealthFromItems()
+                    }
                 }
             }
-            _ = await self.performMacOSUpdateDownload(label: self.pendingMacOSUpdateLabel, openSettingsOnFailure: true, runID: runID)
+            let downloaded = await self.performMacOSUpdateDownload(
+                label: label,
+                openSettingsOnFailure: openSettingsOnFailure,
+                runID: runID
+            )
+            if sendReminderOnFailure && !downloaded && !Task.isCancelled && self.macOSDownloadRunID == runID {
+                let reminderCfg = await self.sendMacOSWaitingReminderIfNeeded(
+                    config: self.activeConfig,
+                    label: self.pendingMacOSUpdateLabel,
+                    days: self.macOSUpdateDaysSeen
+                )
+                if reminderCfg != self.activeConfig {
+                    self.activeConfig.lastNotifiedMacOSUpdateLabel = reminderCfg.lastNotifiedMacOSUpdateLabel
+                    self.activeConfig.lastNotifiedMacOSUpdateAt = reminderCfg.lastNotifiedMacOSUpdateAt
+                    self.persistConfig(self.activeConfig)
+                }
+            }
         }
-        activeRunCancel = { task.cancel() }
-        await withTaskCancellationHandler {
-            await task.value
-        } onCancel: {
-            task.cancel()
-        }
+        macOSDownloadTask = task
+        macOSDownloadCancel = { task.cancel() }
     }
 
     @discardableResult
@@ -955,8 +983,7 @@ final class UpgradeService: ObservableObject {
         guard UpgradePolicy.isSafeMacOSUpdateLabel(label), let label else {
             let msg = "Skipped downloading macOS update because the update label was missing or unexpected."
             OrbitLogger.shared.log(.warning, category: "Upgrades", msg)
-            statusIsWarning = true
-            statusMessage = msg
+            appendStatusMessage(msg, isWarning: true)
             return false
         }
         let previousAttempt = activeConfig.lastMacOSDownloadAttemptAt
@@ -965,7 +992,6 @@ final class UpgradeService: ObservableObject {
         activeConfig = cfg
         persistConfig(cfg)
 
-        health = .working("Downloading macOS update…")
         let result = await ProcessRunner.run("/usr/sbin/softwareupdate", arguments: ["--download", label], timeout: 3600)
         if Task.isCancelled {
             var reverted = activeConfig
@@ -974,7 +1000,7 @@ final class UpgradeService: ObservableObject {
             persistConfig(reverted)
             return false
         }
-        guard activeRunID == runID else { return false }
+        guard macOSDownloadRunID == runID else { return false }
         let isMacOS = Self.isMacOSUpdateLabel(label)
         if result.succeeded {
             var updated = activeConfig
@@ -992,7 +1018,7 @@ final class UpgradeService: ObservableObject {
                 enabled: notificationsEnabledProvider?() ?? false,
                 identifier: "dev.nhm7.orbit.macos-update"
             )
-            if delivered, activeRunID == runID {
+            if delivered, macOSDownloadRunID == runID {
                 var notified = activeConfig
                 notified.lastNotifiedMacOSUpdateLabel = label
                 notified.lastNotifiedMacOSUpdateAt = Date()
@@ -1037,7 +1063,7 @@ final class UpgradeService: ObservableObject {
         } else if eligibleCount > 0 {
             health = .warning(waitingCount > 0 ? "\(eligibleCount) ready · \(waitingCount) waiting" : "\(eligibleCount) ready")
         } else if manualReadyCount > 0 {
-            health = .warning(manualReadyCount == 1 ? "1 manual" : "\(manualReadyCount) manual")
+            health = .warning(manualReadyCount == 1 ? "1 manual update" : "\(manualReadyCount) manual updates")
         } else if waitingCount > 0 {
             health = .active("\(waitingCount) waiting")
         } else if activeConfig.checkMacOSUpdates, let macLabel = pendingMacOSUpdateLabel {
@@ -1073,7 +1099,11 @@ final class UpgradeService: ObservableObject {
         guard !Task.isCancelled else { return ([], existingFirstSeen, nil) }
         guard res.succeeded,
               let data = res.stdout.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+              let parsedEntries = UpgradeParsers.parseHomebrewOutdated(
+                  data: data,
+                  includeFormulae: includeFormulae,
+                  includeCasks: includeCasks
+              ) else {
             let msg = "Couldn't check Homebrew updates."
             OrbitLogger.shared.log(.warning, category: "Upgrades", "\(msg) \(res.stderr)")
             return ([], existingFirstSeen, msg)
@@ -1089,10 +1119,10 @@ final class UpgradeService: ObservableObject {
         }
         var items: [UpgradeItem] = []
 
-        func appendEntry(id: String, source: UpgradeSource, name: String, installed: String, latest: String) {
-            guard UpgradePolicy.isSafePackageSpec(name),
-                  UpgradePolicy.compareVersions(latest, installed) > 0 else { return }
-            let key = "\(id)@\(latest)"
+        for entry in parsedEntries {
+            let id = entry.isCask ? "cask:\(entry.name)" : "brew:\(entry.name)"
+            let source: UpgradeSource = entry.isCask ? .homebrewCask : .homebrew
+            let key = "\(id)@\(entry.latestVersion)"
             let seenAt = existingFirstSeen[key].map { min($0, now) } ?? now
             nextFirstSeen[key] = seenAt
 
@@ -1110,36 +1140,13 @@ final class UpgradeService: ObservableObject {
             items.append(UpgradeItem(
                 id: id,
                 source: source,
-                name: name,
-                currentVersion: installed,
-                latestVersion: latest,
-                targetVersion: status == .eligible ? latest : nil,
+                name: entry.name,
+                currentVersion: entry.installedVersion,
+                latestVersion: entry.latestVersion,
+                targetVersion: status == .eligible ? entry.latestVersion : nil,
                 publishedAt: seenAt,
                 status: status
             ))
-        }
-
-        if includeFormulae, let formulae = json["formulae"] as? [[String: Any]] {
-            for f in formulae {
-                if (f["pinned"] as? Bool) == true { continue }
-                guard let name = f["name"] as? String,
-                      let installedList = f["installed_versions"] as? [String],
-                      let installed = installedList.sorted(by: { UpgradePolicy.compareVersions($0, $1) > 0 }).first,
-                      let latest = f["current_version"] as? String else { continue }
-                appendEntry(id: "brew:\(name)", source: .homebrew, name: name, installed: installed, latest: latest)
-            }
-        }
-
-        if includeCasks, let casks = json["casks"] as? [[String: Any]] {
-            for c in casks {
-                if (c["pinned"] as? Bool) == true { continue }
-                guard let name = c["name"] as? String,
-                      let installedList = c["installed_versions"] as? [String],
-                      let installed = installedList.sorted(by: { UpgradePolicy.compareVersions($0, $1) > 0 }).first,
-                      let latest = c["current_version"] as? String,
-                      latest != "latest" else { continue }
-                appendEntry(id: "cask:\(name)", source: .homebrewCask, name: name, installed: installed, latest: latest)
-            }
         }
         return (items, nextFirstSeen, warning)
     }
@@ -1211,25 +1218,22 @@ final class UpgradeService: ObservableObject {
         if res.succeeded && res.stdout.isEmpty {
             return ([], nil)
         }
-        guard let data = res.stdout.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let data = res.stdout.data(using: .utf8) else {
             let detail = res.stderr.isEmpty ? "invalid JSON output" : res.stderr
             OrbitLogger.shared.log(.warning, category: "Upgrades", "npm outdated -g parse failed: \(detail)")
             return ([], "Couldn't check npm updates.")
         }
-        if let errObj = json["error"] as? [String: Any], (errObj["code"] != nil || errObj["summary"] != nil) {
-            let summary = (errObj["summary"] as? String) ?? (errObj["code"] as? String) ?? "unknown error"
+        let pairs: [(String, String)]
+        switch UpgradeParsers.parseNpmOutdated(data: data, skipClaudeCode: skipClaudeCode) {
+        case .invalidJSON:
+            let detail = res.stderr.isEmpty ? "invalid JSON output" : res.stderr
+            OrbitLogger.shared.log(.warning, category: "Upgrades", "npm outdated -g parse failed: \(detail)")
+            return ([], "Couldn't check npm updates.")
+        case .apiError(let summary):
             OrbitLogger.shared.log(.warning, category: "Upgrades", "npm outdated -g returned error: \(summary)")
             return ([], "Couldn't check npm updates.")
-        }
-
-        var pairs: [(String, String)] = []
-        for (pkg, raw) in json where !(skipClaudeCode && pkg == "@anthropic-ai/claude-code") {
-            guard UpgradePolicy.isSafePackageSpec(pkg),
-                  let info = raw as? [String: Any],
-                  let current = info["current"] as? String,
-                  UpgradePolicy.isValidInstalledVersion(current) else { continue }
-            pairs.append((pkg, current))
+        case .packages(let parsed):
+            pairs = parsed
         }
 
         guard !Task.isCancelled else { return ([], nil) }
@@ -1308,10 +1312,7 @@ final class UpgradeService: ObservableObject {
             guard !Task.isCancelled else { return (nil, false) }
             guard listRes.succeeded,
                   let data = listRes.stdout.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let deps = json["dependencies"] as? [String: [String: Any]],
-                  let ver = deps[name]?["version"] as? String,
-                  UpgradePolicy.isValidInstalledVersion(ver) else {
+                  let ver = UpgradeParsers.parseNpmInstalledVersion(data: data, packageName: name) else {
                 let detail = listRes.stderr.isEmpty ? "exit \(listRes.exitCode)" : listRes.stderr
                 OrbitLogger.shared.log(.warning, category: "Upgrades", "npm list check failed for \(name): \(detail)")
                 return (nil, true)
@@ -1337,29 +1338,15 @@ final class UpgradeService: ObservableObject {
             } else {
                 guard http.statusCode == 200,
                       let data = maybeData,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let distTags = json["dist-tags"] as? [String: Any],
-                      let parsedLatest = distTags["latest"] as? String,
-                      UpgradePolicy.isSafeVersion(parsedLatest),
-                      let times = json["time"] as? [String: Any],
-                      let publishedVersions = json["versions"] as? [String: Any] else {
+                      let meta = UpgradeParsers.parseNpmRegistryMetadata(data: data) else {
                     if http.statusCode == 429 || http.statusCode == 503 {
                         registryBreaker.withLock { $0 = true }
                     }
                     OrbitLogger.shared.log(.warning, category: "Upgrades", "npm registry check failed for \(name): HTTP \(http.statusCode)")
                     return (nil, true)
                 }
-                latest = parsedLatest
-                allDated = times.compactMap { version, rawDate in
-                    guard version != "created", version != "modified", version != "unpublished",
-                          let dateStr = rawDate as? String,
-                          let versionMeta = publishedVersions[version] as? [String: Any],
-                          ((versionMeta["deprecated"] as? String)?.isEmpty ?? true),
-                          (versionMeta["deprecated"] as? Bool) != true,
-                          !UpgradePolicy.isPrerelease(version),
-                          let date = DriveHelpers.parseRFC3339(dateStr) else { return nil }
-                    return DatedVersion(version: version, publishedAt: date)
-                }
+                latest = meta.latestVersion
+                allDated = meta.datedVersions.map { DatedVersion(version: $0.version, publishedAt: $0.publishedAt) }
                 if let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
                     storeRegistryCache(
                         RegistryCacheEntry(etag: etag, latestVersion: latest, datedVersions: allDated),
@@ -1398,24 +1385,6 @@ final class UpgradeService: ObservableObject {
 
     // MARK: - uv Tools
 
-    private nonisolated static func normalizePyPIName(_ name: String) -> String {
-        let lower = name.lowercased()
-        var out = ""
-        var prevDash = false
-        for ch in lower {
-            if ch == "-" || ch == "_" || ch == "." {
-                if !prevDash {
-                    out.append("-")
-                    prevDash = true
-                }
-            } else {
-                out.append(ch)
-                prevDash = false
-            }
-        }
-        return out
-    }
-
     private nonisolated static func checkUvTool(
         _ tool: (name: String, spec: String, version: String),
         cooldownHours: Int,
@@ -1424,7 +1393,7 @@ final class UpgradeService: ObservableObject {
     ) async -> (item: UpgradeItem?, failed: Bool) {
         guard UpgradePolicy.isSafePackageSpec(tool.name) else { return (nil, true) }
         guard !offlineBreaker.withLock({ $0 }), !registryBreaker.withLock({ $0 }) else { return (nil, true) }
-        let normalizedName = normalizePyPIName(tool.name)
+        let normalizedName = UpgradeParsers.normalizePyPIName(tool.name)
         let encoded = DriveHelpers.encodePathSegment(normalizedName)
         guard let url = URL(string: "https://pypi.org/pypi/\(encoded)/json") else { return (nil, true) }
         do {
@@ -1443,29 +1412,15 @@ final class UpgradeService: ObservableObject {
             } else {
                 guard http.statusCode == 200,
                       let data = maybeData,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let info = json["info"] as? [String: Any],
-                      let parsedLatest = info["version"] as? String,
-                      UpgradePolicy.isSafeVersion(parsedLatest),
-                      let releases = json["releases"] as? [String: Any] else {
+                      let meta = UpgradeParsers.parsePyPIRegistryMetadata(data: data) else {
                     if http.statusCode == 429 || http.statusCode == 503 {
                         registryBreaker.withLock { $0 = true }
                     }
                     OrbitLogger.shared.log(.warning, category: "Upgrades", "PyPI check failed for \(tool.name): HTTP \(http.statusCode)")
                     return (nil, true)
                 }
-                latest = parsedLatest
-                allDated = releases.compactMap { ver, rawFiles in
-                    guard !UpgradePolicy.isPrerelease(ver),
-                          let files = rawFiles as? [[String: Any]] else { return nil }
-                    let validFiles = files.filter { ($0["yanked"] as? Bool) != true }
-                    let earliestDate = validFiles
-                        .compactMap { $0["upload_time_iso_8601"] as? String }
-                        .compactMap { DriveHelpers.parseRFC3339($0) }
-                        .min()
-                    guard let earliestDate else { return nil }
-                    return DatedVersion(version: ver, publishedAt: earliestDate)
-                }
+                latest = meta.latestVersion
+                allDated = meta.datedVersions.map { DatedVersion(version: $0.version, publishedAt: $0.publishedAt) }
                 if let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
                     storeRegistryCache(
                         RegistryCacheEntry(etag: etag, latestVersion: latest, datedVersions: allDated),
@@ -1652,8 +1607,15 @@ final class UpgradeService: ObservableObject {
         return cfg
     }
 
-    private func checkMacOS(config: UpgradeConfig, allowAutoDownload: Bool) async -> (UpgradeConfig, Bool, String?) {
+    private func checkMacOS(
+        config: UpgradeConfig,
+        allowAutoDownload: Bool,
+        offlineBreaker: OSAllocatedUnfairLock<Bool>
+    ) async -> (UpgradeConfig, Bool, String?) {
         var cfg = config
+        guard !offlineBreaker.withLock({ $0 }) else {
+            return (cfg, false, "Couldn't reach the internet — skipped macOS update check while offline.")
+        }
         let res = await ProcessRunner.run("/usr/sbin/softwareupdate", arguments: ["--list"], timeout: 60)
         guard !Task.isCancelled else {
             return (cfg, false, nil)

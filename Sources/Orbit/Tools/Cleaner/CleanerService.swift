@@ -55,19 +55,33 @@ enum CacheTargetID: String, CaseIterable, Identifiable, Sendable {
         )
     }
 
-    var paths: [URL] {
+    private static let cachedClaudePaths: [URL] = computePaths(for: .claudeCode)
+    private static let cachedCargoPaths: [URL] = computePaths(for: .cargo)
+
+    private static func computePaths(for target: CacheTargetID) -> [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        switch self {
+        switch target {
         case .claudeCode:
-            let claudeDir = Self.envDirectory(named: "CLAUDE_CONFIG_DIR", fallback: home.appendingPathComponent(".claude"))
+            let claudeDir = envDirectory(named: "CLAUDE_CONFIG_DIR", fallback: home.appendingPathComponent(".claude"))
             return [
                 claudeDir.appendingPathComponent("debug"),
                 claudeDir.appendingPathComponent("shell-snapshots")
             ]
         case .cargo:
-            let cargoHome = Self.envDirectory(named: "CARGO_HOME", fallback: home.appendingPathComponent(".cargo"))
+            let cargoHome = envDirectory(named: "CARGO_HOME", fallback: home.appendingPathComponent(".cargo"))
             return [cargoHome.appendingPathComponent("registry/cache")]
         }
+    }
+
+    var paths: [URL] {
+        switch self {
+        case .claudeCode: return Self.cachedClaudePaths
+        case .cargo: return Self.cachedCargoPaths
+        }
+    }
+
+    nonisolated func uncachedPaths() -> [URL] {
+        Self.computePaths(for: self)
     }
 
     var defaultEnabled: Bool {
@@ -80,7 +94,7 @@ enum CacheTargetID: String, CaseIterable, Identifiable, Sendable {
     /// True only if the owning tool is installed OR its cache folder already exists on this Mac.
     nonisolated func isAvailableOnThisMac() -> Bool {
         guard CleanerPolicy.supportsDirectCleanup(targetID: rawValue) else { return false }
-        if paths.contains(where: { url in
+        if uncachedPaths().contains(where: { url in
             guard let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
             return vals.isDirectory == true && vals.isSymbolicLink == false
         }) {
@@ -146,6 +160,7 @@ struct CacheTargetReport: Identifiable, Equatable, Sendable {
     let eligibleFiles: Int
     let skippedBecauseBusy: Bool
     let cleanedBytes: Int64
+    let cleanedFiles: Int
     let errorCount: Int
 
     var remainingBytes: Int64 {
@@ -159,6 +174,7 @@ struct CacheTargetReport: Identifiable, Equatable, Sendable {
 final class CleanerService: ObservableObject {
     @Published private(set) var health: ToolHealth = .off
     @Published private(set) var availableTargets: [CacheTargetID] = []
+    @Published private(set) var hasDetectedTargets = false
     @Published private(set) var reports: [CacheTargetReport] = []
     @Published private(set) var lastRunAt: Date?
     @Published private(set) var lastActionWasClean = false
@@ -167,6 +183,7 @@ final class CleanerService: ObservableObject {
     @Published private(set) var lastScannedMinDays: Int?
     @Published private(set) var lastScannedTargets: Set<CacheTargetID>?
     @Published private(set) var lastCleanedBytes: Int64 = 0
+    @Published private(set) var lastCleanedFiles: Int = 0
 
     private let scheduler = EnergyScheduler()
     private var activeTask: Task<Void, Never>?
@@ -182,6 +199,7 @@ final class CleanerService: ObservableObject {
             CacheTargetID.allCases.filter { $0.isAvailableOnThisMac() }
         }.value
         availableTargets = detected
+        hasDetectedTargets = true
     }
 
     func apply(enabled: Bool, config: CleanerConfig) {
@@ -266,7 +284,11 @@ final class CleanerService: ObservableObject {
             guard self.activeRunID == runID else { return }
             if Task.isCancelled {
                 OrbitLogger.shared.log(.info, category: "Cleaner", dryRun ? "Scan cancelled" : "Cleanup cancelled")
-                self.health = self.isEnabled ? .active("Scheduled") : .off
+                if case .warning = self.health {
+                    // Preserve prior warning badge until a run completes cleanly.
+                } else {
+                    self.health = self.isEnabled ? .active("Scheduled") : .off
+                }
                 return
             }
             let targetsToRun = self.availableTargets.filter { cfg.isTargetEnabled($0) }
@@ -284,6 +306,7 @@ final class CleanerService: ObservableObject {
             self.lastScannedTargets = self.lastRunWasCancelled ? Set(results.map(\.id)) : Set(targetsToRun)
             if !dryRun {
                 self.lastCleanedBytes = results.reduce(0) { $0 + $1.cleanedBytes }
+                self.lastCleanedFiles = results.reduce(0) { $0 + $1.cleanedFiles }
             }
             self.lastRunAt = Date()
 
@@ -362,7 +385,7 @@ final class CleanerService: ObservableObject {
             }
             if cancelledDuringCheck { break }
             if busy {
-                reports.append(CacheTargetReport(id: target, eligibleBytes: 0, eligibleFiles: 0, skippedBecauseBusy: true, cleanedBytes: 0, errorCount: 0))
+                reports.append(CacheTargetReport(id: target, eligibleBytes: 0, eligibleFiles: 0, skippedBecauseBusy: true, cleanedBytes: 0, cleanedFiles: 0, errorCount: 0))
                 OrbitLogger.shared.log(.info, category: "Cleaner", "Skipped \(target.title) because it appears to be running")
                 continue
             }
@@ -392,9 +415,10 @@ final class CleanerService: ObservableObject {
         var eligibleBytes: Int64 = 0
         var eligibleFiles = 0
         var cleanedBytes: Int64 = 0
+        var cleanedFiles = 0
         var errorCount = 0
 
-        for rawRoot in target.paths {
+        for rawRoot in target.uncachedPaths() {
             if cancelFlag.withLock({ $0 }) { break }
             // Open root atomically without following symlinks so a swapped root cannot redirect cleanup.
             let rootFD = open(rawRoot.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -450,10 +474,11 @@ final class CleanerService: ObservableObject {
                 eligibleBytes: &eligibleBytes,
                 eligibleFiles: &eligibleFiles,
                 cleanedBytes: &cleanedBytes,
+                cleanedFiles: &cleanedFiles,
                 errorCount: &errorCount
             )
         }
-        return CacheTargetReport(id: target, eligibleBytes: eligibleBytes, eligibleFiles: eligibleFiles, skippedBecauseBusy: false, cleanedBytes: cleanedBytes, errorCount: errorCount)
+        return CacheTargetReport(id: target, eligibleBytes: eligibleBytes, eligibleFiles: eligibleFiles, skippedBecauseBusy: false, cleanedBytes: cleanedBytes, cleanedFiles: cleanedFiles, errorCount: errorCount)
     }
 
     /// Re-opens the root and every ancestor directory with `O_NOFOLLOW` verifying `(dev, ino)`
@@ -507,6 +532,7 @@ final class CleanerService: ObservableObject {
         eligibleBytes: inout Int64,
         eligibleFiles: inout Int,
         cleanedBytes: inout Int64,
+        cleanedFiles: inout Int,
         errorCount: inout Int
     ) {
         guard depth <= 32 else {
@@ -524,7 +550,7 @@ final class CleanerService: ObservableObject {
         }
         defer { closedir(dir) }
         let curFD = dirfd(dir)
-        let fm = FileManager.default
+        let fm = (moveToTrash && !dryRun) ? FileManager.default : nil
 
         while true {
             errno = 0
@@ -589,6 +615,7 @@ final class CleanerService: ObservableObject {
                         eligibleBytes: &eligibleBytes,
                         eligibleFiles: &eligibleFiles,
                         cleanedBytes: &cleanedBytes,
+                        cleanedFiles: &cleanedFiles,
                         errorCount: &errorCount
                     )
                     if stopRoot { break }
@@ -622,7 +649,7 @@ final class CleanerService: ObservableObject {
             if moveToTrash {
                 // macOS Trash API is URL-only: verify root, every ancestor directory, and leaf fstatat on the verified fd right before Trash.
                 let verifiedFD = verifyPinnedChain(rootPath: pinnedRootPath, expectedRootDev: rootDev, expectedRootIno: rootIno, chain: dirChain)
-                guard let fileURL = dirURL?.appendingPathComponent(name, isDirectory: false), verifiedFD >= 0 else {
+                guard let fm, let fileURL = dirURL?.appendingPathComponent(name, isDirectory: false), verifiedFD >= 0 else {
                     if verifiedFD >= 0 { close(verifiedFD) }
                     errorCount += 1
                     stopRoot = true
@@ -648,6 +675,8 @@ final class CleanerService: ObservableObject {
                       freshSt.st_size == st.st_size,
                       freshSt.st_mtimespec.tv_sec == st.st_mtimespec.tv_sec,
                       freshSt.st_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec else {
+                    eligibleBytes += size
+                    eligibleFiles += 1
                     errorCount += 1
                     OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(name) because it changed between scan and removal")
                     continue
@@ -657,6 +686,7 @@ final class CleanerService: ObservableObject {
                     eligibleBytes += size
                     eligibleFiles += 1
                     cleanedBytes += size
+                    cleanedFiles += 1
                 } catch {
                     if !DriveHelpers.isNotFoundError(error) {
                         eligibleBytes += size
@@ -694,6 +724,7 @@ final class CleanerService: ObservableObject {
                     eligibleBytes += size
                     eligibleFiles += 1
                     cleanedBytes += size
+                    cleanedFiles += 1
                 } else if errno != ENOENT {
                     let err = errno
                     eligibleBytes += size

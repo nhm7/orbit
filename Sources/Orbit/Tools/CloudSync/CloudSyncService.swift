@@ -220,6 +220,7 @@ final class CloudSyncService: ObservableObject {
     private var syncTask: Task<Void, Never>?
     private var isSyncing = false
     private let scheduler = EnergyScheduler()
+    private let fsEventsQueue = DispatchQueue(label: "dev.nhm7.orbit.fsevents", qos: .utility)
     private var activeConfig: CloudSyncConfig = .default
     private var isEnabled = false
     private var pendingLocalChanges = false
@@ -299,9 +300,8 @@ final class CloudSyncService: ObservableObject {
             let displayName = DriveHelpers.friendlyICloudDisplayName(for: targetPath)
             await MainActor.run {
                 guard let self, self.lastCheckedICloudPath == targetPath else { return }
-                let becameValid = !self.iCloudFolderValid && valid
                 self.applyICloudMetadata(path: targetPath, valid: valid, isAll: isAll, displayName: displayName)
-                if becameValid && targetPath == self.activeConfig.iCloudDrivePath && self.isEnabled && self.auth.isSignedIn && !self.isWatching {
+                if valid && targetPath == self.activeConfig.iCloudDrivePath && self.isEnabled && self.auth.isSignedIn && !self.isWatching {
                     self.startWatching(path: targetPath, excludes: self.activeConfig.excludePatterns)
                     if self.isWatching {
                         let safeMinutes = min(max(5, self.activeConfig.sweepIntervalMinutes), 10_080)
@@ -387,6 +387,10 @@ final class CloudSyncService: ObservableObject {
             lastKnownRootFolderID = nil
             lastKnownFolderIDs = []
             lastKnownFileIDs = []
+            if nextConfig.lastChangePageToken != nil {
+                nextConfig.lastChangePageToken = nil
+                onChangePageTokenUpdate?(nil)
+            }
         }
         if starting || configurationChanged || !auth.isSignedIn {
             // FSEvents cannot report edits made before this watcher started.
@@ -418,13 +422,7 @@ final class CloudSyncService: ObservableObject {
             return
         }
 
-        let effectiveDirValid = (!pathChanged && iCloudFolderChecked) ? Self.isValidDirectory(atPath: config.iCloudDrivePath) : dirValid
-        if effectiveDirValid != iCloudFolderValid {
-            let isAll = effectiveDirValid && DriveHelpers.isEntireICloudDrive(path: config.iCloudDrivePath)
-            let displayName = config.iCloudDrivePath.isEmpty ? "" : DriveHelpers.friendlyICloudDisplayName(for: config.iCloudDrivePath)
-            applyICloudMetadata(path: config.iCloudDrivePath, valid: effectiveDirValid, isAll: isAll, displayName: displayName)
-        }
-        guard effectiveDirValid else {
+        guard dirValid else {
             stopWatching()
             health = .warning("Choose iCloud folder")
             return
@@ -594,6 +592,8 @@ final class CloudSyncService: ObservableObject {
         } catch {
             if GoogleDriveClient.isCancellationError(error) || generation != configurationGeneration || authGeneration != auth.sessionGeneration { return }
             if !auth.isSignedIn {
+                stopWatching()
+                retryPending = false
                 health = .warning("Sign in needed")
             } else if case .warning("Watch failed") = health {
                 // Keep the watcher failure visible until watching succeeds again.
@@ -862,7 +862,7 @@ final class CloudSyncService: ObservableObject {
             stopWatching()
             health = .warning("Sign in needed")
         } else if !wasCancelled && (summary.abortedMessage != nil || summary.errors > 0) {
-            health = .warning(summary.abortedMessage != nil ? "Paused" : "Sync errors")
+            health = .warning(summary.abortedMessage != nil ? "Needs attention" : "Sync errors")
         } else if isEnabled {
             health = isWatching ? .active(activeConfig.dryRun ? "Test mode" : "Watching") : .idle
         } else {
@@ -873,7 +873,7 @@ final class CloudSyncService: ObservableObject {
         if needsAnotherPass || wasCancelled || !isEnabled || !auth.isSignedIn {
             pendingLocalChanges = false
         }
-        if needsAnotherPass { scheduleDebouncedSync(bypassSuppression: true) }
+        if needsAnotherPass { scheduleDebouncedSync(bypassSuppression: false) }
     }
 
     private func startWatching(path: String, excludes: [String]) {
@@ -915,13 +915,10 @@ final class CloudSyncService: ObservableObject {
                     shouldSync = true
                     break
                 }
-                if (flag & rescanFlags) != 0 {
-                    shouldSync = true
-                    break
-                }
-                if !box.shouldIgnore(fullPath: paths[i]) {
-                    shouldSync = true
-                    break
+                if !shouldSync {
+                    if (flag & rescanFlags) != 0 || !box.shouldIgnore(fullPath: paths[i]) {
+                        shouldSync = true
+                    }
                 }
             }
             guard shouldSync else { return }
@@ -968,8 +965,7 @@ final class CloudSyncService: ObservableObject {
             return
         }
 
-        let queue = DispatchQueue(label: "dev.nhm7.orbit.fsevents", qos: .utility)
-        FSEventStreamSetDispatchQueue(stream, queue)
+        FSEventStreamSetDispatchQueue(stream, fsEventsQueue)
         guard FSEventStreamStart(stream) else {
             FSEventStreamInvalidate(stream)
             FSEventStreamRelease(stream)
@@ -1032,11 +1028,81 @@ final class CloudSyncService: ObservableObject {
         let cancelled: Bool
     }
 
-    private nonisolated static func cloneOrCopyItem(from source: URL, to destination: URL) throws {
-        if Darwin.clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0 {
+    private nonisolated static func cloneOrCopyItem(
+        from source: URL,
+        to destination: URL,
+        expectedSnapshot: SyncFileSnapshot
+    ) throws {
+        let srcFD = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard srcFD >= 0 else {
+            if errno == ELOOP { throw GoogleDriveAPIError.unsafePath(source.lastPathComponent) }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.close(srcFD) }
+        var srcSt = stat()
+        guard fstat(srcFD, &srcSt) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard (srcSt.st_mode & S_IFMT) == S_IFREG else {
+            throw GoogleDriveAPIError.unsafePath(source.lastPathComponent)
+        }
+        guard (srcSt.st_flags & UInt32(SF_DATALESS)) == 0 else {
+            throw GoogleDriveAPIError.localFileChanged
+        }
+        let srcModified = Date(timeIntervalSince1970: TimeInterval(srcSt.st_mtimespec.tv_sec) + TimeInterval(srcSt.st_mtimespec.tv_nsec) / 1_000_000_000.0)
+        guard srcSt.st_size >= 0,
+              UInt64(srcSt.st_size) == expectedSnapshot.size,
+              srcSt.st_ino == expectedSnapshot.inode,
+              UInt64(bitPattern: Int64(srcSt.st_dev)) == expectedSnapshot.device,
+              abs(srcModified.timeIntervalSince(expectedSnapshot.modified)) < 0.001 else {
+            throw GoogleDriveAPIError.localFileChanged
+        }
+
+        if Darwin.fclonefileat(srcFD, AT_FDCWD, destination.path, 0) == 0 {
             return
         }
-        try FileManager.default.copyItem(at: source, to: destination)
+        let cloneErr = errno
+        if cloneErr == EEXIST {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(cloneErr))
+        }
+
+        let mode = mode_t(srcSt.st_mode & 0o777)
+        let dstFD = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
+        guard dstFD >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        var copyError: Int32?
+        while true {
+            let n = buffer.withUnsafeMutableBytes { raw in
+                Darwin.read(srcFD, raw.baseAddress, raw.count)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                copyError = errno
+                break
+            }
+            if n == 0 { break }
+            var written = 0
+            while written < n {
+                let w = buffer.withUnsafeBytes { raw in
+                    Darwin.write(dstFD, raw.baseAddress!.advanced(by: written), n - written)
+                }
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    copyError = errno
+                    break
+                }
+                written += w
+            }
+            if copyError != nil { break }
+        }
+        let closeErr = Darwin.close(dstFD) == 0 ? nil : errno
+        if let err = copyError ?? closeErr {
+            _ = Darwin.unlink(destination.path)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        try? FileManager.default.setAttributes([.modificationDate: expectedSnapshot.modified], ofItemAtPath: destination.path)
     }
 
     private nonisolated static func performAPISync(
@@ -1114,8 +1180,8 @@ final class CloudSyncService: ObservableObject {
             return SyncManifest(
                 rootFolderID: remoteRootID,
                 localRootPath: resolvedLocalPath,
-                accountEmail: accountEmail,
-                accountID: accountID,
+                accountEmail: normalizedEmail,
+                accountID: normalizedID,
                 updatedAt: Date(),
                 entries: merged
             )
@@ -1155,6 +1221,7 @@ final class CloudSyncService: ObservableObject {
             summary.abortedMessage = error.localizedDescription
             return (summary, logs, nil, nil, nil)
         }
+        let resolvedRemoteRootID = folderCache[""] ?? remoteRootID
 
         if Task.isCancelled {
             summary.markCancelled()
@@ -1359,7 +1426,7 @@ final class CloudSyncService: ObservableObject {
                     do {
                         let parentID = try await GoogleDriveClient.ensureFolderPath(
                             relativeParent(of: key),
-                            rootFolderID: remoteRootID,
+                            rootFolderID: resolvedRemoteRootID,
                             canonicalFolderCache: &canonicalFolderCache,
                             accessToken: tokenProvider(),
                             tokenProvider: tokenProvider,
@@ -1412,6 +1479,12 @@ final class CloudSyncService: ObservableObject {
                 let computedLocalMD5: String?
                 let md5Matches: Bool?
                 if r.size == l.size, let remoteMD5 = r.md5Checksum, !remoteMD5.isEmpty {
+                    if isDatalessItem(atPath: l.url.path) {
+                        if let baseline { nextEntries[canonicalKey] = baseline }
+                        summary.skippedCount += 1
+                        logs.append("Skipped \(key) because iCloud Drive evicted it before checksum verification")
+                        continue
+                    }
                     let localMD5 = GoogleDriveClient.computeMD5(of: l.url)
                     if Task.isCancelled {
                         summary.markCancelled()
@@ -1473,10 +1546,8 @@ final class CloudSyncService: ObservableObject {
                     let conflictURL = SyncRules.conflictCopyURL(for: l.url, existingNames: existingNames)
                     do {
                         if remoteWins {
-                            guard try SyncFileSnapshot.capture(l.url) == l.snapshot else {
-                                throw GoogleDriveAPIError.localFileChanged
-                            }
-                            try cloneOrCopyItem(from: l.url, to: conflictURL)
+                            try GoogleDriveClient.verifyNoSymlinkAncestors(of: conflictURL, within: localRoot)
+                            try cloneOrCopyItem(from: l.url, to: conflictURL, expectedSnapshot: l.snapshot)
                         } else {
                             _ = try await GoogleDriveClient.downloadFile(
                                 id: r.id,
@@ -1525,8 +1596,9 @@ final class CloudSyncService: ObservableObject {
                             )
                         } catch {
                             // Remove the freshly created backup so persistent retries never accumulate duplicate conflict files.
-                            try? fm.removeItem(at: conflictURL)
-                            summary.conflictsPreserved = max(0, summary.conflictsPreserved - 1)
+                            if (try? fm.removeItem(at: conflictURL)) != nil {
+                                summary.conflictsPreserved = max(0, summary.conflictsPreserved - 1)
+                            }
                             if GoogleDriveClient.isCancellationError(error) {
                                 summary.markCancelled()
                                 return (summary, logs, makePartialCancelManifest(), nil, nil)
@@ -1562,8 +1634,8 @@ final class CloudSyncService: ObservableObject {
                             )
                         } catch {
                             // Preserve the remote conflict backup unless failure was provably before Drive committed.
-                            if isProvablyPreCommitUploadError(error) {
-                                try? fm.removeItem(at: conflictURL)
+                            if isProvablyPreCommitUploadError(error),
+                               (try? fm.removeItem(at: conflictURL)) != nil {
                                 summary.conflictsPreserved = max(0, summary.conflictsPreserved - 1)
                             }
                             if GoogleDriveClient.isCancellationError(error) {
@@ -1707,16 +1779,10 @@ final class CloudSyncService: ObservableObject {
         }
         do {
             try Task.checkCancellation()
-            guard try SyncFileSnapshot.capture(local.url) == local.snapshot else {
-                throw GoogleDriveAPIError.localFileChanged
-            }
             try fm.createDirectory(at: tempDirectory, withIntermediateDirectories: false,
                                    attributes: [.posixPermissions: 0o700])
             didCreateTemp = true
-            try cloneOrCopyItem(from: local.url, to: staged)
-            guard try SyncFileSnapshot.capture(local.url) == local.snapshot else {
-                throw GoogleDriveAPIError.localFileChanged
-            }
+            try cloneOrCopyItem(from: local.url, to: staged, expectedSnapshot: local.snapshot)
             try Task.checkCancellation()
         } catch let uploadErr as DriveUploadError {
             throw uploadErr

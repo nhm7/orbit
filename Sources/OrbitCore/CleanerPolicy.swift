@@ -35,14 +35,6 @@ public enum CleanerPolicy {
         name.lowercased().hasSuffix(".crate") && name.count > 6
     }
 
-    /// Verifies that `candidate` stays strictly inside `root` after resolving symlinks on both.
-    public static func isContainedPath(root: URL, candidate: URL) -> Bool {
-        let rootResolved = root.resolvingSymlinksInPath().standardizedFileURL
-        let rootPrefix = rootResolved.path.hasSuffix("/") ? rootResolved.path : rootResolved.path + "/"
-        let candidateResolved = candidate.resolvingSymlinksInPath().standardizedFileURL
-        return candidateResolved.path != rootResolved.path && candidateResolved.path.hasPrefix(rootPrefix)
-    }
-
     /// Validates an environment-variable directory override (e.g. `CLAUDE_CONFIG_DIR`, `CARGO_HOME`).
     /// Rejects control chars, relative or `..` paths, and protected OS/home directories (case-insensitively for APFS).
     public static func validatedEnvDirectory(

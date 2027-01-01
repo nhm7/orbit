@@ -114,6 +114,8 @@ final class PowerManager: ObservableObject {
     nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
     private var activeConfig: PowerConfig = .default
     private var needsSnapshotRefresh = false
+    private var hasUnpersistedACSnapshot = false
+    private var lastReadableACSnapshot: PmsetACSnapshot?
 
     init() {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -141,8 +143,14 @@ final class PowerManager: ObservableObject {
     }
 
     func apply(enabled: Bool, config: PowerConfig, preserveExistingDeadline: Bool = false) {
+        let keepUnpersisted = hasUnpersistedACSnapshot && config.previousACSnapshot == nil && savedACSnapshot != nil
         activeConfig = config
-        savedACSnapshot = config.previousACSnapshot
+        if keepUnpersisted {
+            activeConfig.previousACSnapshot = savedACSnapshot
+        } else {
+            savedACSnapshot = config.previousACSnapshot
+            hasUnpersistedACSnapshot = false
+        }
 
         guard enabled else {
             releaseAssertions()
@@ -399,15 +407,24 @@ final class PowerManager: ObservableObject {
             }
             snapshotReadFailed = false
             pmsetSnapshot = parsed
+            lastReadableACSnapshot = PmsetACSnapshot.parseCustomOutput(result.stdout)
         } while needsSnapshotRefresh
     }
 
     private static let alwaysOnArgs = ["pmset", "-c", "sleep", "0", "disksleep", "0", "womp", "1", "autorestart", "1", "displaysleep", "10"]
     private static let normalArgs = ["pmset", "-c", "sleep", "10", "disksleep", "10", "womp", "0", "autorestart", "0", "displaysleep", "10"]
-    static let recommendedAlwaysOnCommand = "sudo \(alwaysOnArgs.joined(separator: " "))"
 
-    private static func scopedNormalArgs(for snapshot: PmsetACSnapshot?) -> [String] {
-        guard let snapshot else { return normalArgs }
+    var recommendedAlwaysOnCommand: String {
+        if let snapshot = lastReadableACSnapshot {
+            let scoped = snapshot.alwaysOnArguments()
+            if scoped.count > 1 {
+                return "sudo pmset \(scoped.joined(separator: " "))"
+            }
+        }
+        return "sudo \(Self.alwaysOnArgs.joined(separator: " "))"
+    }
+
+    private static func scopedNormalArgs(for snapshot: PmsetACSnapshot) -> [String] {
         var args = ["-c"]
         if snapshot.sleep != nil { args.append(contentsOf: ["sleep", "10"]) }
         if snapshot.disksleep != nil { args.append(contentsOf: ["disksleep", "10"]) }
@@ -415,6 +432,21 @@ final class PowerManager: ObservableObject {
         if snapshot.autorestart != nil { args.append(contentsOf: ["autorestart", "0"]) }
         if snapshot.displaysleep != nil { args.append(contentsOf: ["displaysleep", "10"]) }
         return args.count > 1 ? ["pmset"] + args : normalArgs
+    }
+
+    private func readCurrentACSnapshot(failureMessage: String) async -> PmsetACSnapshot? {
+        let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
+        guard current.succeeded, let snapshot = PmsetACSnapshot.parseCustomOutput(current.stdout) else {
+            let detail = !current.succeeded
+                ? (current.stderr.isEmpty ? "exit \(current.exitCode)" : current.stderr)
+                : "missing or invalid AC Power section"
+            systemProfileIsError = true
+            systemProfileFeedback = failureMessage
+            OrbitLogger.shared.log(.warning, category: "Keep Awake", "\(failureMessage) (\(detail))")
+            return nil
+        }
+        lastReadableACSnapshot = snapshot
+        return snapshot
     }
 
     func applySystemProfile(alwaysOn: Bool) async {
@@ -434,15 +466,9 @@ final class PowerManager: ObservableObject {
                 OrbitLogger.shared.log(.warning, category: "Keep Awake", "\(msg) (\(readOnlyReason))")
                 return
             }
-            let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
-            guard current.succeeded, let snapshot = PmsetACSnapshot.parseCustomOutput(current.stdout) else {
-                let msg = "Couldn't back up your current plugged-in power settings, so no changes were made."
-                let detail = !current.succeeded
-                    ? (current.stderr.isEmpty ? "exit \(current.exitCode)" : current.stderr)
-                    : "missing or invalid AC Power section"
-                systemProfileIsError = true
-                systemProfileFeedback = msg
-                OrbitLogger.shared.log(.warning, category: "Keep Awake", "\(msg) (\(detail))")
+            guard let snapshot = await readCurrentACSnapshot(
+                failureMessage: "Couldn't back up your current plugged-in power settings, so no changes were made."
+            ) else {
                 return
             }
             pendingBackup = snapshot
@@ -468,15 +494,9 @@ final class PowerManager: ObservableObject {
             } else {
                 restoringSnapshot = false
                 clearingCorruptSnapshot = true
-                let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
-                guard current.succeeded, let liveSnapshot = PmsetACSnapshot.parseCustomOutput(current.stdout) else {
-                    let msg = "Couldn't read your current plugged-in power settings, so no changes were made."
-                    let detail = !current.succeeded
-                        ? (current.stderr.isEmpty ? "exit \(current.exitCode)" : current.stderr)
-                        : "missing or invalid AC Power section"
-                    systemProfileIsError = true
-                    systemProfileFeedback = msg
-                    OrbitLogger.shared.log(.warning, category: "Keep Awake", "\(msg) (\(detail))")
+                guard let liveSnapshot = await readCurrentACSnapshot(
+                    failureMessage: "Couldn't read your current plugged-in power settings, so no changes were made."
+                ) else {
                     return
                 }
                 argList = Self.scopedNormalArgs(for: liveSnapshot)
@@ -484,15 +504,9 @@ final class PowerManager: ObservableObject {
         } else {
             restoringSnapshot = false
             clearingCorruptSnapshot = false
-            let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
-            guard current.succeeded, let liveSnapshot = PmsetACSnapshot.parseCustomOutput(current.stdout) else {
-                let msg = "Couldn't read your current plugged-in power settings, so no changes were made."
-                let detail = !current.succeeded
-                    ? (current.stderr.isEmpty ? "exit \(current.exitCode)" : current.stderr)
-                    : "missing or invalid AC Power section"
-                systemProfileIsError = true
-                systemProfileFeedback = msg
-                OrbitLogger.shared.log(.warning, category: "Keep Awake", "\(msg) (\(detail))")
+            guard let liveSnapshot = await readCurrentACSnapshot(
+                failureMessage: "Couldn't read your current plugged-in power settings, so no changes were made."
+            ) else {
                 return
             }
             argList = Self.scopedNormalArgs(for: liveSnapshot)
@@ -506,7 +520,10 @@ final class PowerManager: ObservableObject {
             if let pendingBackup {
                 activeConfig.previousACSnapshot = pendingBackup
                 savedACSnapshot = pendingBackup
-                if onConfigPersist?(activeConfig) != true {
+                if onConfigPersist?(activeConfig) == true {
+                    hasUnpersistedACSnapshot = false
+                } else {
+                    hasUnpersistedACSnapshot = true
                     saveFailed = true
                 }
             } else if restoringSnapshot || clearingCorruptSnapshot {
@@ -517,6 +534,7 @@ final class PowerManager: ObservableObject {
                     activeConfig.previousACSnapshot = nil
                     if onConfigPersist?(activeConfig) == true {
                         savedACSnapshot = nil
+                        hasUnpersistedACSnapshot = false
                     } else {
                         activeConfig.previousACSnapshot = previousSnapshot
                         saveFailed = true

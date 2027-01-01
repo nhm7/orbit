@@ -26,8 +26,6 @@ struct UpgradeView: View {
 
     @EnvironmentObject private var store: OrbitStore
     @State private var activeDialog: UpgradeDialog?
-    @State private var copiedClaudeCommand = false
-    @State private var claudeCopyResetTask: Task<Void, Never>?
 
     private var toolItems: [UpgradeItem] {
         store.upgrade.enabledItems.filter { $0.source != .macOS }
@@ -118,7 +116,7 @@ struct UpgradeView: View {
             )
 
             OrbitCard {
-                ViewThatFits {
+                ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
                         summaryBlock
                         Spacer()
@@ -143,12 +141,10 @@ struct UpgradeView: View {
                             .textSelection(.enabled)
                         Spacer(minLength: 8)
                         if isWarning {
-                            Button("View Log") {
-                                store.selectedSidebarItem = .activity
-                            }
-                            .buttonStyle(.link)
-                            .font(.caption)
-                            .accessibilityLabel("View Upgrades log")
+                            ViewLogButton(
+                                category: "Upgrades",
+                                accessibilityLabel: "View Upgrades log"
+                            )
                         }
                         Button {
                             store.upgrade.clearStatusMessage()
@@ -166,38 +162,19 @@ struct UpgradeView: View {
 
             if store.config.upgrade.checkMacOSUpdates, let macLabel = store.upgrade.pendingMacOSUpdateLabel {
                 let alreadyDownloaded = store.upgrade.isMacOSUpdateDownloaded
+                let isDownloading = store.upgrade.isDownloadingMacOS
                 let isMacOS = UpgradeService.isMacOSUpdateLabel(macLabel)
                 OrbitCard {
-                    HStack {
-                        Image(systemName: "desktopcomputer.and.arrow.down")
-                            .foregroundStyle(OrbitTheme.upgradeIndigoText)
-                            .font(.title3)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(isMacOS ? "macOS Update Available" : "Software Update Available")
-                                .font(.headline)
-                            Text(store.upgrade.macOSUpdateDaysSeen > 0
-                                 ? "\(macLabel) · detected \(store.upgrade.macOSUpdateDaysSeen) day\(store.upgrade.macOSUpdateDaysSeen == 1 ? "" : "s") ago\(alreadyDownloaded ? " · downloaded" : "")"
-                                 : "\(macLabel)\(alreadyDownloaded ? " · downloaded" : "")")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    ViewThatFits(in: .horizontal) {
+                        HStack {
+                            macOSUpdateIdentity(macLabel: macLabel, isMacOS: isMacOS, alreadyDownloaded: alreadyDownloaded, isDownloading: isDownloading)
+                            Spacer()
+                            macOSUpdateButtons(isMacOS: isMacOS, alreadyDownloaded: alreadyDownloaded, isDownloading: isDownloading).fixedSize()
                         }
-                        Spacer()
-                        if !alreadyDownloaded {
-                            Button("Download…") {
-                                activeDialog = .downloadMacOS(isMacOS: isMacOS)
-                            }
-                            .controlSize(.small)
-                            .disabled(isBusy)
-                            .help(isBusy ? "Another update task is currently running" : "Download the update in the background")
+                        VStack(alignment: .leading, spacing: 10) {
+                            macOSUpdateIdentity(macLabel: macLabel, isMacOS: isMacOS, alreadyDownloaded: alreadyDownloaded, isDownloading: isDownloading)
+                            macOSUpdateButtons(isMacOS: isMacOS, alreadyDownloaded: alreadyDownloaded, isDownloading: isDownloading)
                         }
-
-                        Button("Open System Settings") {
-                            store.upgrade.openMacOSSoftwareUpdateSettings()
-                        }
-                        .controlSize(.small)
-                        .buttonStyle(.borderedProminent)
-                        .tint(OrbitTheme.upgradeButtonTint)
                     }
                 }
             }
@@ -272,23 +249,13 @@ struct UpgradeView: View {
                                                     Text("Orbit cannot update this install automatically. Run \"claude update\" in Terminal.")
                                                         .font(.caption2)
                                                         .foregroundStyle(.secondary)
-                                                    Button(copiedClaudeCommand ? "Copied!" : "Copy") {
-                                                        NSPasteboard.general.clearContents()
-                                                        NSPasteboard.general.setString("claude update", forType: .string)
-                                                        copiedClaudeCommand = true
-                                                        AccessibilityNotification.Announcement("Copied claude update command").post()
-                                                        claudeCopyResetTask?.cancel()
-                                                        claudeCopyResetTask = Task { @MainActor in
-                                                            try? await Task.sleep(for: .seconds(2))
-                                                            if !Task.isCancelled {
-                                                                copiedClaudeCommand = false
-                                                            }
-                                                        }
-                                                    }
-                                                    .buttonStyle(.link)
+                                                    CopyButton(
+                                                        textToCopy: "claude update",
+                                                        accessibilityTitle: "claude update command",
+                                                        useLinkStyle: true
+                                                    )
                                                     .font(.caption2)
                                                     .fixedSize()
-                                                    .accessibilityLabel(copiedClaudeCommand ? "Copied claude update command" : "Copy claude update command")
                                                 }
                                             } else {
                                                 Text("Orbit cannot update this install automatically. Update using the installer or package manager you originally used.")
@@ -309,12 +276,11 @@ struct UpgradeView: View {
                                             .lineLimit(3)
                                             .textSelection(.enabled)
                                         Spacer(minLength: 4)
-                                        Button("View Log") {
-                                            store.selectedSidebarItem = .activity
-                                        }
-                                        .buttonStyle(.link)
-                                        .font(.caption2)
-                                        .accessibilityLabel("View log for \(item.name)")
+                                        ViewLogButton(
+                                            category: "Upgrades",
+                                            accessibilityLabel: "View log for \(item.name)",
+                                            font: .caption2
+                                        )
                                     }
                                 }
                             }
@@ -488,9 +454,11 @@ struct UpgradeView: View {
                 MenuBarPinToggle(tool: .upgrade)
             }
         }
-        .onDisappear {
-            claudeCopyResetTask?.cancel()
-            claudeCopyResetTask = nil
+        .onAppear {
+            consumePendingConfirmation()
+        }
+        .onChange(of: store.pendingConfirmation) { _, _ in
+            consumePendingConfirmation()
         }
         .task {
             await store.upgrade.detectInstalledSources()
@@ -527,12 +495,67 @@ struct UpgradeView: View {
                 Button("Cancel", role: .cancel) {}
             case .downloadMacOS:
                 Button("Download") {
-                    Task { await store.upgrade.initiateMacOSUpdateDownload() }
+                    store.upgrade.initiateMacOSUpdateDownload()
                 }
                 Button("Cancel", role: .cancel) {}
             }
         } message: { dialog in
             Text(dialogMessage(for: dialog))
+        }
+    }
+
+    private func consumePendingConfirmation() {
+        guard store.pendingConfirmation == .enableUpgradeAutoChecksNoWait else { return }
+        store.pendingConfirmation = nil
+        if !store.isEnabled(.upgrade) && store.config.upgrade.autoUpgradeEnabled && store.config.upgrade.cooldownHours < 1 {
+            activeDialog = .enableAutoChecksNoWait
+        }
+    }
+
+    private func macOSUpdateIdentity(macLabel: String, isMacOS: Bool, alreadyDownloaded: Bool, isDownloading: Bool) -> some View {
+        HStack {
+            Image(systemName: "desktopcomputer.and.arrow.down")
+                .foregroundStyle(OrbitTheme.upgradeIndigoText)
+                .font(.title3)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(isMacOS ? "macOS Update Available" : "Software Update Available")
+                    .font(.headline)
+                let base = store.upgrade.macOSUpdateDaysSeen > 0
+                    ? "\(macLabel) · detected \(store.upgrade.macOSUpdateDaysSeen) day\(store.upgrade.macOSUpdateDaysSeen == 1 ? "" : "s") ago"
+                    : macLabel
+                let stateSuffix = isDownloading ? " · downloading…" : (alreadyDownloaded ? " · downloaded" : "")
+                Text("\(base)\(stateSuffix)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func macOSUpdateButtons(isMacOS: Bool, alreadyDownloaded: Bool, isDownloading: Bool) -> some View {
+        HStack(spacing: 8) {
+            if isDownloading {
+                ProgressView().controlSize(.small)
+                Button("Cancel") {
+                    store.upgrade.cancelMacOSDownload()
+                }
+                .controlSize(.small)
+                .accessibilityLabel("Cancel macOS update download")
+            } else if !alreadyDownloaded {
+                Button("Download…") {
+                    activeDialog = .downloadMacOS(isMacOS: isMacOS)
+                }
+                .controlSize(.small)
+                .help("Download the update in the background")
+            }
+
+            Button("Open System Settings") {
+                store.upgrade.openMacOSSoftwareUpdateSettings()
+            }
+            .controlSize(.small)
+            .buttonStyle(.borderedProminent)
+            .tint(OrbitTheme.upgradeButtonTint)
+            .accessibilityHint("Opens Software Update in System Settings")
         }
     }
 
@@ -639,7 +662,12 @@ struct UpgradeView: View {
             case .failed: return OrbitTheme.alertCoral
             }
         }()
-        let manualNote = isManualClaude ? "Orbit cannot update this Claude Code install automatically. Run \"claude update\" in Terminal." : ""
+        let manualNote: String = {
+            guard isManualClaude else { return "" }
+            return isConfirmedNativeClaudeCode
+                ? "Orbit cannot update this Claude Code install automatically. Run \"claude update\" in Terminal."
+                : "Orbit cannot update this Claude Code install automatically. Update using the installer or package manager you originally used."
+        }()
         Text(text)
             .font(.caption.weight(.medium))
             .foregroundStyle(color)

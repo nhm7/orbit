@@ -136,13 +136,10 @@ final class UpgradePolicyTests: XCTestCase {
         XCTAssertFalse(UpgradePolicy.isSafeVersion("1.0.0 && echo hi"))
     }
 
-    func testParseUvToolLineAndEntryPreserveExtras() {
-        XCTAssertNil(UpgradePolicy.parseUvToolLine("No tools installed"))
-        XCTAssertNil(UpgradePolicy.parseUvToolLine("warning: something"))
-        XCTAssertNil(UpgradePolicy.parseUvToolLine("- ruff"))
-        let parsed = UpgradePolicy.parseUvToolLine("httpie[socks] v3.2.4")
-        XCTAssertEqual(parsed?.name, "httpie")
-        XCTAssertEqual(parsed?.version, "3.2.4")
+    func testParseUvToolEntryPreservesExtras() {
+        XCTAssertNil(UpgradePolicy.parseUvToolEntry("No tools installed"))
+        XCTAssertNil(UpgradePolicy.parseUvToolEntry("warning: something"))
+        XCTAssertNil(UpgradePolicy.parseUvToolEntry("- ruff"))
         let entry = UpgradePolicy.parseUvToolEntry("httpie[socks] v3.2.4")
         XCTAssertEqual(entry?.name, "httpie")
         XCTAssertEqual(entry?.spec, "httpie[socks]")

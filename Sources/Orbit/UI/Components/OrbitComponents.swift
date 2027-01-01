@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import Accessibility
 
 struct ToolIconBadge: View {
     let symbolName: String
@@ -146,9 +148,79 @@ struct OrbitCard<Content: View>: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: OrbitTheme.cardRadius, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 1)
             )
     }
+}
+
+struct CopyButton: View {
+    let textToCopy: String
+    let accessibilityTitle: String
+    var announcement: String? = nil
+    var useLinkStyle: Bool = false
+    var isDisabled: Bool = false
+    var disabledHint: String? = nil
+    var idleTitle: String = "Copy"
+
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    @ViewBuilder
+    var body: some View {
+        let button = Button(copied ? "Copied!" : idleTitle) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(textToCopy, forType: .string)
+            copied = true
+            AccessibilityNotification.Announcement(announcement ?? "Copied \(accessibilityTitle.lowercased())").post()
+            resetTask?.cancel()
+            resetTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                if !Task.isCancelled {
+                    copied = false
+                }
+            }
+        }
+        .disabled(isDisabled)
+        .accessibilityLabel(copied ? "Copied \(accessibilityTitle.lowercased())" : "Copy \(accessibilityTitle.lowercased())")
+        .accessibilityHint(isDisabled ? (disabledHint ?? "") : "Copies to the clipboard")
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+        }
+
+        if useLinkStyle {
+            button.buttonStyle(.link)
+        } else {
+            button.controlSize(.small)
+        }
+    }
+}
+
+struct ViewLogButton: View {
+    @EnvironmentObject private var store: OrbitStore
+    let category: String?
+    var accessibilityLabel: String
+    var font: Font = .caption
+
+    var body: some View {
+        Button("View Log") {
+            store.openActivityLog(category: category)
+        }
+        .buttonStyle(.link)
+        .font(font)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+enum PowerDurationPresets {
+    static let all: [(label: String, minutes: Int)] = [
+        ("Until turned off", 0),
+        ("30 min", 30),
+        ("1 hour", 60),
+        ("2 hours", 120),
+        ("4 hours", 240),
+        ("8 hours", 480)
+    ]
 }
 
 struct MenuBarPinToggle: View {
@@ -191,6 +263,11 @@ extension ToolID {
 
 @MainActor
 enum ToolSummaryFormatter {
+    static func appendingPermanentDeleteNote(_ base: String) -> String {
+        let trimmed = base.hasSuffix(".") ? String(base.dropLast()) : base
+        return "\(trimmed) · Deletes permanently"
+    }
+
     static func cloudSyncSummary(_ summary: SyncSummary, currentDryRun: Bool, prefixWhenOff: Bool) -> String {
         let modePrefix = prefixWhenOff ? "Off · " : ""
         if summary.wasDryRun == currentDryRun {
@@ -231,7 +308,7 @@ enum ToolSummaryFormatter {
             parts.append(compact ? "\(ready) ready" : "\(ready) update\(ready == 1 ? "" : "s") ready")
         }
         if manualReady > 0 {
-            parts.append(compact ? "\(manualReady) manual" : "\(manualReady) manual update\(manualReady == 1 ? "" : "s") ready")
+            parts.append(compact ? "\(manualReady) manual update\(manualReady == 1 ? "" : "s")" : "\(manualReady) manual update\(manualReady == 1 ? "" : "s") ready")
         }
         if let macLabel {
             let isMacOS = UpgradeService.isMacOSUpdateLabel(macLabel)
@@ -242,6 +319,9 @@ enum ToolSummaryFormatter {
             } else {
                 parts.append(parts.isEmpty ? "\(noun): \(macLabel)\(downloaded)" : "\(noun) available\(downloaded)")
             }
+        }
+        if store.upgrade.isDownloadingMacOS {
+            parts.append("Downloading macOS update")
         }
         if !parts.isEmpty {
             if compact && failedCount == 0 && waiting > 0 {
@@ -303,6 +383,19 @@ enum ToolSummaryFormatter {
                 case true: base = "Moved \(sizeStr) to Trash"
                 case false: base = "Deleted \(sizeStr) permanently"
                 case nil: base = "Removed \(sizeStr)"
+                }
+                if errorCount > 0 {
+                    return "\(base) · \(errorCount) error\(errorCount == 1 ? "" : "s")"
+                }
+                return base
+            }
+            if cleaner.lastCleanedFiles > 0 {
+                let fileNoun = cleaner.lastCleanedFiles == 1 ? "1 empty file" : "\(cleaner.lastCleanedFiles) empty files"
+                let base: String
+                switch cleaner.lastCleanedMovedToTrash {
+                case true: base = "Moved \(fileNoun) to Trash"
+                case false: base = "Deleted \(fileNoun) permanently"
+                case nil: base = "Removed \(fileNoun)"
                 }
                 if errorCount > 0 {
                     return "\(base) · \(errorCount) error\(errorCount == 1 ? "" : "s")"

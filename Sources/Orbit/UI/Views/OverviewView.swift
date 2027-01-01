@@ -66,7 +66,7 @@ private struct OverviewToolCard: View {
         case .cleaner:
             let base = ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: tool.subtitle, fallbackWhenEmpty: "No old files found.")
             if !store.config.cleaner.moveToTrash && !store.isBusy(for: .cleaner) {
-                return "\(base) · Deletes permanently"
+                return ToolSummaryFormatter.appendingPermanentDeleteNote(base)
             }
             return base
         }

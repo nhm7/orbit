@@ -323,12 +323,6 @@ public enum UpgradePolicy {
         return (pkg, rawSpec, rawVersion)
     }
 
-    /// Parses a line from `uv tool list` into `(packageName, installedVersion)`, stripping `[extras]`.
-    public static func parseUvToolLine(_ line: String) -> (name: String, version: String)? {
-        guard let entry = parseUvToolEntry(line) else { return nil }
-        return (entry.name, entry.version)
-    }
-
     /// Parses full `uv tool list --show-extras --show-with` output while tracking skipped tool headers
     /// so a `with:` line belonging to an editable/local/git tool never drops the previous valid tool.
     public static func parseUvToolList(from stdout: String) -> [(name: String, spec: String, version: String)] {
