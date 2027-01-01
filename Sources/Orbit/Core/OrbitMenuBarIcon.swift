@@ -35,6 +35,14 @@ enum OrbitMenuBarIcon {
         context.saveGState()
         defer { context.restoreGState() }
 
+        let attentionRect = CGRect(x: rect.maxX - 3.9, y: rect.maxY - 3.9, width: 3.3, height: 3.3)
+        if needsAttention {
+            context.saveGState()
+            context.addRect(rect.insetBy(dx: -1, dy: -1))
+            context.addEllipse(in: attentionRect.insetBy(dx: -1.1, dy: -1.1))
+            context.clip(using: .evenOdd)
+        }
+
         let s = min(rect.width, rect.height)
         context.saveGState()
         context.translateBy(x: rect.midX, y: rect.midY)
@@ -63,10 +71,10 @@ enum OrbitMenuBarIcon {
         }
         context.restoreGState()
 
-        // Small unmistakable dot in upper-right when a tool needs attention
         if needsAttention {
+            context.restoreGState()
             context.setFillColor(color.cgColor)
-            context.fillEllipse(in: CGRect(x: rect.maxX - 4.2, y: rect.maxY - 4.2, width: 3.6, height: 3.6))
+            context.fillEllipse(in: attentionRect)
         }
     }
 }

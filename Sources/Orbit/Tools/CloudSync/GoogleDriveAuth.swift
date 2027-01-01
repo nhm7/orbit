@@ -133,6 +133,13 @@ final class GoogleDriveAuth: ObservableObject {
         let trimmedSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else { throw GoogleAuthError.missingClientID }
 
+        // Invalidate any in-flight refresh from a prior session so it cannot wipe or overwrite the new sign-in.
+        sessionGeneration &+= 1
+        refreshGeneration &+= 1
+        activeRefreshWaiterIDs.removeAll()
+        refreshTask?.cancel()
+        refreshTask = nil
+
         let generation = sessionGeneration
         isSigningIn = true
         defer {
@@ -191,7 +198,6 @@ final class GoogleDriveAuth: ObservableObject {
         accountEmail = nil
         KeychainStore.delete(account: Keys.email)
         isSignedIn = true
-        isSigningIn = false
         OrbitLogger.shared.log(.info, category: "Cloud Sync", "Signed in to Google Drive")
 
         Task { @MainActor [weak self] in
@@ -397,7 +403,7 @@ final class GoogleDriveAuth: ObservableObject {
     private func awaitLoopbackCode(
         expectedState: String,
         generation: UInt64,
-        onReady: @escaping @MainActor (UInt16) -> Bool
+        onReady: @escaping @MainActor @Sendable (UInt16) -> Bool
     ) async throws -> (code: String, port: UInt16) {
         try Task.checkCancellation()
         stopListener()

@@ -20,6 +20,7 @@ struct CloudSyncView: View {
     @State private var pendingDirectionChange: SyncDirection?
     @State private var draftsLoaded = false
     @State private var iCloudExists = false
+    @State private var hasCheckedICloud = false
 
     private var isBusy: Bool {
         store.isBusy(for: .cloudSync)
@@ -192,13 +193,15 @@ struct CloudSyncView: View {
                                  ? "Not chosen yet"
                                  : DriveHelpers.friendlyICloudDisplayName(for: store.config.cloudSync.iCloudDrivePath))
                                 .font(.subheadline.weight(.medium))
-                                .foregroundStyle(iCloudExists ? .primary : OrbitTheme.statusAmber)
+                                .foregroundStyle((iCloudExists || !hasCheckedICloud) ? .primary : OrbitTheme.statusAmber)
                                 .help(store.config.cloudSync.iCloudDrivePath)
                             Text(iCloudExists
                                  ? (store.cloudSync.isWatching ? "Watching for changes." : "Not watching for changes. Turn on Automatic sync to watch this folder.")
-                                 : (store.config.cloudSync.iCloudDrivePath.isEmpty
-                                    ? "Choose a folder, or use all of iCloud Drive."
-                                    : "This folder wasn't found. Choose a folder, or use all of iCloud Drive."))
+                                 : (!hasCheckedICloud && !store.config.cloudSync.iCloudDrivePath.isEmpty
+                                    ? "Checking folder…"
+                                    : (store.config.cloudSync.iCloudDrivePath.isEmpty
+                                       ? "Choose a folder, or use all of iCloud Drive."
+                                       : "This folder wasn't found. Choose a folder, or use all of iCloud Drive.")))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -222,9 +225,13 @@ struct CloudSyncView: View {
 
                         Button("Choose…") {
                             detectFeedback = nil
-                            pickLocalFolder {
-                                store.config.cloudSync.iCloudDrivePath = $0
-                                store.saveAndApply(.cloudSync)
+                            pickLocalFolder { path in
+                                if DriveHelpers.isEntireICloudDrive(path: path) {
+                                    showUseAllICloudConfirm = true
+                                } else {
+                                    store.config.cloudSync.iCloudDrivePath = path
+                                    store.saveAndApply(.cloudSync)
+                                }
                             }
                         }
                         .controlSize(.small)
@@ -496,11 +503,15 @@ struct CloudSyncView: View {
         }
         .sheet(isPresented: $showFolderPicker) {
             GoogleDriveFolderPickerSheet(auth: store.cloudSync.auth) { folder in
-                store.config.cloudSync.googleDriveFolderID = folder.id
-                store.config.cloudSync.googleDriveFolderName = folder.name
-                store.config.cloudSync.lastChangePageToken = nil
-                store.config.cloudSync.propagateDeletions = false
-                store.saveAndApply(.cloudSync)
+                if folder.id == "root" {
+                    showUseEntireDriveConfirm = true
+                } else {
+                    store.config.cloudSync.googleDriveFolderID = folder.id
+                    store.config.cloudSync.googleDriveFolderName = folder.name
+                    store.config.cloudSync.lastChangePageToken = nil
+                    store.config.cloudSync.propagateDeletions = false
+                    store.saveAndApply(.cloudSync)
+                }
             }
         }
         .confirmationDialog("Turn Off Test Mode?", isPresented: $showTurnOffTestModeConfirm, titleVisibility: .visible) {
@@ -579,6 +590,7 @@ struct CloudSyncView: View {
         let path = store.config.cloudSync.iCloudDrivePath
         guard !path.isEmpty else {
             iCloudExists = false
+            hasCheckedICloud = true
             return
         }
         Task.detached(priority: .utility) {
@@ -587,6 +599,7 @@ struct CloudSyncView: View {
             await MainActor.run {
                 if store.config.cloudSync.iCloudDrivePath == path {
                     iCloudExists = exists
+                    hasCheckedICloud = true
                 }
             }
         }
@@ -732,6 +745,7 @@ private struct GoogleDriveFolderPickerSheet: View {
                 .truncationMode(.middle)
                 .buttonStyle(.borderedProminent)
                 .tint(OrbitTheme.syncButtonTint)
+                .disabled(isLoading || errorMessage != nil)
                 .keyboardShortcut(.defaultAction)
             }
         }

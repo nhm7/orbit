@@ -12,21 +12,43 @@ done
 
 echo "==> 2. Validating Info.plist & platform constraints"
 python3 - <<'EOF'
-import pathlib, plistlib
+import pathlib, plistlib, re
 data = plistlib.loads(pathlib.Path("Resources/Info.plist").read_bytes())
-required = ["CFBundleIdentifier", "CFBundleExecutable", "CFBundleShortVersionString", "LSMinimumSystemVersion"]
+required = [
+    "CFBundleIdentifier", "CFBundleExecutable", "CFBundleShortVersionString",
+    "CFBundleVersion", "CFBundlePackageType", "CFBundleIconFile", "LSMinimumSystemVersion"
+]
 missing = [k for k in required if not data.get(k)]
 if missing:
     raise SystemExit(f"Missing required Info.plist keys: {missing}")
-min_ver = data["LSMinimumSystemVersion"]
-pkg = pathlib.Path("Package.swift").read_text(encoding="utf-8")
-cask = pathlib.Path("Casks/orbit.rb").read_text(encoding="utf-8")
-if ".macOS(.v26)" not in pkg:
-    raise SystemExit("Package.swift must target .macOS(.v26)")
-if not min_ver.startswith("26."):
+if data["CFBundlePackageType"] != "APPL":
+    raise SystemExit(f"Info.plist CFBundlePackageType must be APPL, got {data['CFBundlePackageType']}")
+if data["CFBundleExecutable"] != "Orbit":
+    raise SystemExit(f"Info.plist CFBundleExecutable must be Orbit, got {data['CFBundleExecutable']}")
+if data["CFBundleIconFile"] != "AppIcon":
+    raise SystemExit(f"Info.plist CFBundleIconFile must be AppIcon, got {data['CFBundleIconFile']}")
+min_ver = str(data["LSMinimumSystemVersion"])
+if not re.fullmatch(r"26\.\d+(?:\.\d+)?", min_ver):
     raise SystemExit(f"Info.plist LSMinimumSystemVersion must target macOS 26+, got {min_ver}")
-if "depends_on arch: :arm64" not in cask or "depends_on macos: :tahoe" not in cask:
+
+pkg_lines = [line.split("//", 1)[0] for line in pathlib.Path("Package.swift").read_text(encoding="utf-8").splitlines()]
+pkg_code = "\n".join(pkg_lines)
+if ".macOS(.v26)" not in pkg_code:
+    raise SystemExit("Package.swift must target .macOS(.v26)")
+if not re.search(r'(?ms)#if\s+os\(macOS\).*?\.executableTarget\(\s*name:\s*"Orbit".*?#endif', pkg_code):
+    raise SystemExit("Package.swift must guard the Orbit executable target with #if os(macOS)")
+
+cask_lines = [line.split("#", 1)[0] if not line.lstrip().startswith("url ") else line for line in pathlib.Path("Casks/orbit.rb").read_text(encoding="utf-8").splitlines()]
+cask_code = "\n".join(cask_lines)
+if "depends_on arch: :arm64" not in cask_code or "depends_on macos: :tahoe" not in cask_code:
     raise SystemExit("Casks/orbit.rb must declare depends_on arch: :arm64 and depends_on macos: :tahoe")
+if not re.search(r'(?m)^\s*version\s+"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"', cask_code):
+    raise SystemExit("Casks/orbit.rb must declare a valid semver version")
+if not re.search(r'(?m)^\s*sha256\s+"[0-9a-f]{64}"', cask_code):
+    raise SystemExit("Casks/orbit.rb must declare a 64-char lowercase hex sha256")
+if "Orbit-#{version}-arm64-macos.zip" not in cask_code:
+    raise SystemExit("Casks/orbit.rb url must reference Orbit-#{version}-arm64-macos.zip")
+
 print(f"    OK: {data['CFBundleIdentifier']} v{data['CFBundleShortVersionString']} (macOS {min_ver}+, arm64, :tahoe)")
 EOF
 
@@ -61,14 +83,14 @@ fi
 
 echo "==> 5. Checking GitHub Actions workflow YAML"
 if command -v ruby >/dev/null 2>&1; then
-  ruby -ryaml -e 'Dir[".github/workflows/*.{yml,yaml}"].sort.each { |f| d = YAML.load_file(f); raise "Invalid #{f}" unless d.is_a?(Hash) && d["jobs"]; puts "    OK: #{f}" }'
+  ruby -ryaml -e 'Dir[".github/workflows/*.{yml,yaml}"].sort.each { |f| d = YAML.load_file(f); raise "Invalid #{f}" unless d.is_a?(Hash) && d["jobs"].is_a?(Hash) && !d["jobs"].empty?; puts "    OK: #{f}" }'
 elif python3 -c "import yaml" >/dev/null 2>&1; then
   python3 - <<'EOF'
 import pathlib, yaml
 files = sorted(list(pathlib.Path(".github/workflows").glob("*.yml")) + list(pathlib.Path(".github/workflows").glob("*.yaml")))
 for wf in files:
     data = yaml.safe_load(wf.read_text())
-    assert isinstance(data, dict) and "jobs" in data, f"Invalid workflow: {wf}"
+    assert isinstance(data, dict) and isinstance(data.get("jobs"), dict) and len(data["jobs"]) > 0, f"Invalid workflow: {wf}"
     print(f"    OK: {wf}")
 EOF
 else
@@ -79,45 +101,79 @@ echo "==> 6. Static Swift hygiene checks"
 python3 - <<'EOF'
 import pathlib, re, sys
 
+IMPORT_RE = re.compile(
+    r'^\s*(?:@[A-Za-z_][A-Za-z0-9_]*\s+)*'
+    r'(?:(?:public|package|internal|fileprivate|private)\s+)?'
+    r'import\s+'
+    r'(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?'
+    r'([A-Za-z_][A-Za-z0-9_]*)'
+)
+
 def scan_swift(src: str, path: pathlib.Path) -> int:
     errors = 0
     if re.search(r'^(<<<<<<<|=======|>>>>>>>)(\s|$)', src, re.M):
         print(f"    ERROR: Unresolved git conflict marker in {path}")
         errors += 1
 
-    # Pure-Foundation guard for cross-platform OrbitCore
-    if "Sources/OrbitCore" in path.as_posix():
-        forbidden = {"AppKit", "SwiftUI", "IOKit", "Darwin", "CoreServices", "Security", "UserNotifications", "ServiceManagement", "Network", "CryptoKit"}
-        for m in re.finditer(r'(?m)^\s*import\s+([A-Za-z_][A-Za-z0-9_]*)', src):
-            if m.group(1) in forbidden:
-                print(f"    ERROR: OrbitCore must stay pure Foundation; found import {m.group(1)} in {path}")
-                errors += 1
-
-    # State-machine lexer checking ordered {}, (), [] balance across raw/multiline strings, nested block comments, and \(...) interpolations
+    # State-machine lexer checking ordered {}, (), [] balance across raw/multiline strings,
+    # nested block comments, and \(...) interpolations, while building comment/string-stripped code.
     stack = []
-    # Interpolation frames track (raw_hashes, is_multiline, paren_depth_when_entered)
     interp_stack = []
+    stripped_chars = []
     n = len(src)
     i = 0
     line = 1
+
+    def scan_string_body(start_i: int, start_line: int, hashes: int, is_multi: bool, is_continuation: bool):
+        nonlocal errors
+        cur = start_i
+        cur_line = start_line
+        close_quote = '"""' if is_multi else '"'
+        close_seq = close_quote + ('#' * hashes)
+        esc_seq = '\\' + ('#' * hashes)
+        while cur < n:
+            if src[cur] == '\n':
+                cur_line += 1
+                stripped_chars.append('\n')
+                cur += 1
+                continue
+            if src.startswith(esc_seq, cur):
+                k = cur + len(esc_seq)
+                if k < n and src[k] == '(':
+                    interp_stack.append((hashes, is_multi, len(stack)))
+                    stack.append(('(', cur_line))
+                    return k + 1, cur_line, True
+                if k < n and src[k] == '\n':
+                    cur_line += 1
+                    stripped_chars.append('\n')
+                cur = k + 1
+                continue
+            if src.startswith(close_seq, cur):
+                return cur + len(close_seq), cur_line, True
+            cur += 1
+        kind = "interpolated string" if is_continuation else "string literal"
+        print(f"    ERROR: Unterminated {kind} near line {cur_line} in {path}")
+        errors += 1
+        return cur, cur_line, False
+
     while i < n:
         ch = src[i]
         if ch == '\n':
             line += 1
+            stripped_chars.append('\n')
             i += 1
             continue
-        # Line comment
         if ch == '/' and i + 1 < n and src[i + 1] == '/':
             while i < n and src[i] != '\n':
                 i += 1
             continue
-        # Nested block comment
         if ch == '/' and i + 1 < n and src[i + 1] == '*':
             depth = 1
             i += 2
             while i < n and depth > 0:
                 if src[i] == '\n':
                     line += 1
+                    stripped_chars.append('\n')
                 if src[i] == '/' and i + 1 < n and src[i + 1] == '*':
                     depth += 1
                     i += 2
@@ -130,7 +186,6 @@ def scan_swift(src: str, path: pathlib.Path) -> int:
                 print(f"    ERROR: Unterminated block comment in {path}")
                 errors += 1
             continue
-        # Raw or normal string literal
         if ch == '#' or ch == '"':
             hashes = 0
             j = i
@@ -139,35 +194,11 @@ def scan_swift(src: str, path: pathlib.Path) -> int:
                 j += 1
             if j < n and src[j] == '"':
                 is_multi = (j + 2 < n and src[j:j + 3] == '"""')
-                i = j + (3 if is_multi else 1)
-                close_quote = '"""' if is_multi else '"'
-                close_seq = close_quote + ('#' * hashes)
-                esc_seq = '\\' + ('#' * hashes)
-                closed = False
-                while i < n:
-                    if src[i] == '\n':
-                        line += 1
-                    if src.startswith(esc_seq, i):
-                        k = i + len(esc_seq)
-                        if k < n and src[k] == '(':
-                            interp_stack.append((hashes, is_multi, len(stack)))
-                            stack.append(('(', line))
-                            i = k + 1
-                            closed = True
-                            break
-                        i = k + 1
-                        continue
-                    if src.startswith(close_seq, i):
-                        i += len(close_seq)
-                        closed = True
-                        break
-                    i += 1
-                if not closed:
-                    print(f"    ERROR: Unterminated string literal near line {line} in {path}")
-                    errors += 1
+                i, line, _ = scan_string_body(j + (3 if is_multi else 1), line, hashes, is_multi, False)
                 continue
         if ch in '({[':
             stack.append((ch, line))
+            stripped_chars.append(ch)
             i += 1
             continue
         if ch in ')}]':
@@ -179,35 +210,12 @@ def scan_swift(src: str, path: pathlib.Path) -> int:
                 stack.pop()
                 if ch == ')' and interp_stack and len(stack) == interp_stack[-1][2]:
                     hashes, is_multi, _ = interp_stack.pop()
-                    close_quote = '"""' if is_multi else '"'
-                    close_seq = close_quote + ('#' * hashes)
-                    esc_seq = '\\' + ('#' * hashes)
-                    i += 1
-                    closed = False
-                    while i < n:
-                        if src[i] == '\n':
-                            line += 1
-                        if src.startswith(esc_seq, i):
-                            k = i + len(esc_seq)
-                            if k < n and src[k] == '(':
-                                interp_stack.append((hashes, is_multi, len(stack)))
-                                stack.append(('(', line))
-                                i = k + 1
-                                closed = True
-                                break
-                            i = k + 1
-                            continue
-                        if src.startswith(close_seq, i):
-                            i += len(close_seq)
-                            closed = True
-                            break
-                        i += 1
-                    if not closed:
-                        print(f"    ERROR: Unterminated interpolated string near line {line} in {path}")
-                        errors += 1
+                    i, line, _ = scan_string_body(i + 1, line, hashes, is_multi, True)
                     continue
+            stripped_chars.append(ch)
             i += 1
             continue
+        stripped_chars.append(ch)
         i += 1
 
     if stack:
@@ -215,8 +223,20 @@ def scan_swift(src: str, path: pathlib.Path) -> int:
         print(f"    ERROR: Unclosed '{top}' opened at line {lno} in {path}")
         errors += 1
 
+    stripped_src = "".join(stripped_chars)
+
+    # Pure-Foundation allowlist guard for cross-platform OrbitCore (handles modifiers, decl kinds, and `;`)
+    if "Sources/OrbitCore" in path.as_posix():
+        allowed_modules = {"Foundation"}
+        for raw_line in stripped_src.splitlines():
+            for stmt in raw_line.split(";"):
+                m = IMPORT_RE.match(stmt)
+                if m and m.group(1) not in allowed_modules:
+                    print(f"    ERROR: OrbitCore must stay pure Foundation; found import {m.group(1)} in {path}")
+                    errors += 1
+
     if_depth = 0
-    for lineno, raw_line in enumerate(src.splitlines(), 1):
+    for lineno, raw_line in enumerate(stripped_src.splitlines(), 1):
         stripped = raw_line.strip()
         if re.match(r'^#if\b', stripped):
             if_depth += 1

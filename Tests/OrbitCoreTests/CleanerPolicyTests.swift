@@ -66,4 +66,26 @@ final class CleanerPolicyTests: XCTestCase {
         XCTAssertFalse(CleanerPolicy.isAllowedFile(targetID: "claudeCode", name: "bad\u{7F}name", isSymbolicLink: false))
         XCTAssertFalse(CleanerPolicy.isContainedPath(root: URL(fileURLWithPath: "/", isDirectory: true), candidate: URL(fileURLWithPath: "/", isDirectory: true)))
     }
+
+    func testIsContainedPathWithRealSymlinksAndCrateBoundary() throws {
+        XCTAssertTrue(CleanerPolicy.isCargoCrateArchive(name: "a.crate"))
+        XCTAssertFalse(CleanerPolicy.isCargoCrateArchive(name: ""))
+        XCTAssertFalse(CleanerPolicy.isCargoCrateArchive(name: ".crate"))
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbit-cleaner-test-\(UUID().uuidString)", isDirectory: true)
+        let outsideDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbit-cleaner-outside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempRoot)
+            try? FileManager.default.removeItem(at: outsideDir)
+        }
+        let secret = outsideDir.appendingPathComponent("secret.txt")
+        try Data("x".utf8).write(to: secret)
+        let escapingLink = tempRoot.appendingPathComponent("escape.txt")
+        try FileManager.default.createSymbolicLink(at: escapingLink, withDestinationURL: secret)
+        XCTAssertFalse(CleanerPolicy.isContainedPath(root: tempRoot, candidate: escapingLink))
+    }
 }

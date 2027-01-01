@@ -95,4 +95,27 @@ final class PmsetParserTests: XCTestCase {
         let decoded = encoded.flatMap { try? JSONDecoder().decode(PmsetACSnapshot.self, from: $0) }
         XCTAssertEqual(decoded, unwrapped)
     }
+
+    func testIgnoresIndentedColonLinesAndHandlesPartialSnapshotsAndBounds() {
+        let sample = """
+        AC Power:
+         sleep                0
+         note: ignored
+         displaysleep         10
+         womp                 1
+         autorestart          1
+        UPS Power:
+         sleep                5
+        """
+        let parsed = ParsedPmset.parse(sample)
+        XCTAssertEqual(parsed.sleepMinutes, "Never")
+        XCTAssertEqual(parsed.displaySleepMinutes, "10 min")
+        XCTAssertEqual(parsed.wakeOnNetwork, "On")
+        XCTAssertEqual(parsed.autoRestartOnPowerLoss, "On")
+
+        let partial = PmsetACSnapshot.parseCustomOutput("AC Power:\n sleep 0\n displaysleep 15\n")
+        XCTAssertEqual(partial?.restoreArguments(), ["-c", "sleep", "0", "displaysleep", "15"])
+        XCTAssertEqual(ParsedPmset.parse("sleep 525601\ndisplaysleep 525600").sleepMinutes, "—")
+        XCTAssertEqual(ParsedPmset.parse("sleep 525601\ndisplaysleep 525600").displaySleepMinutes, "525600 min")
+    }
 }

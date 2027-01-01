@@ -36,9 +36,7 @@ enum ConfigStore {
             }
             return try decoder.decode(OrbitConfig.self, from: data)
         } catch {
-            let nsError = error as NSError
-            if (nsError.domain == NSCocoaErrorDomain && (nsError.code == NSFileNoSuchFileError || nsError.code == NSFileReadNoSuchFileError)) ||
-                (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(POSIXError.ENOENT.rawValue)) {
+            if DriveHelpers.isNotFoundError(error) {
                 return OrbitConfig()
             }
             // Preserve unreadable config without overwriting an earlier backup.

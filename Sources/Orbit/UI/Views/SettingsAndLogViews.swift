@@ -40,7 +40,7 @@ struct ActivityLogView: View {
                             .accessibilityHidden(true)
                         Text("No events yet")
                             .font(.subheadline.weight(.medium))
-                        Text("Shows events from this session. Older logs are saved on disk.")
+                        Text("Shows up to 250 recent events from this session. Older logs are saved on disk.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -181,6 +181,7 @@ struct SettingsView: View {
                         set: {
                             store.config.showDockIconWhenWindowOpen = $0
                             ConfigStore.save(store.config)
+                            configExists = FileManager.default.fileExists(atPath: ConfigStore.configURL.path)
                             store.updateDockIconVisibility(windowOpen: true)
                         }
                     )) {
@@ -199,6 +200,7 @@ struct SettingsView: View {
                                 store.config.notificationsEnabled = $0
                                 if $0 { NotificationService.shared.requestAuthorizationIfNeeded() }
                                 ConfigStore.save(store.config)
+                                configExists = FileManager.default.fileExists(atPath: ConfigStore.configURL.path)
                             }
                         )) {
                             VStack(alignment: .leading, spacing: 1) {
@@ -253,7 +255,10 @@ struct SettingsView: View {
                             Spacer()
                             Toggle("Show in Orbit menu", isOn: Binding(
                                 get: { store.isShownInMenuBar(tool) },
-                                set: { store.setShowInMenuBar($0, for: tool) }
+                                set: {
+                                    store.setShowInMenuBar($0, for: tool)
+                                    configExists = FileManager.default.fileExists(atPath: ConfigStore.configURL.path)
+                                }
                             ))
                             .toggleStyle(.switch)
                             .controlSize(.small)
@@ -282,6 +287,7 @@ struct SettingsView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .help(ConfigStore.configURL.path)
+                                .textSelection(.enabled)
                         }
                         Spacer()
                         Button("Show in Finder") {
@@ -310,7 +316,10 @@ struct SettingsView: View {
             configExists = FileManager.default.fileExists(atPath: ConfigStore.configURL.path)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refreshLoginStatus(clearMessage: true)
+            refreshLoginStatus(clearMessage: false)
+            if loginEnabled {
+                loginStatusMessage = nil
+            }
             notifications.refreshAuthorizationStatus()
             configExists = FileManager.default.fileExists(atPath: ConfigStore.configURL.path)
         }

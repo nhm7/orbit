@@ -51,13 +51,20 @@ struct MainWindowView: View {
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 250)
         } detail: {
-            ScrollView {
-                detailView
-                    .padding(OrbitTheme.contentPadding)
-                    .frame(maxWidth: 880, alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .top)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Color.clear
+                        .frame(height: 0)
+                        .id("detail-top")
+                    detailView
+                        .padding(OrbitTheme.contentPadding)
+                        .frame(maxWidth: 880, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .top)
+                }
+                .onChange(of: store.selectedSidebarItem) { _, _ in
+                    proxy.scrollTo("detail-top", anchor: .top)
+                }
             }
-            .id(store.selectedSidebarItem)
             .background(Color(nsColor: .windowBackgroundColor))
             .navigationTitle(store.selectedSidebarItem.navigationTitle)
         }

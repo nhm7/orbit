@@ -155,6 +155,27 @@ final class DriveHelpersTests: XCTestCase {
         XCTAssertNil(DriveHelpers.parseRFC3339("2026-12-31T12:00:00.\u{0661}Z"))
         XCTAssertTrue(DriveHelpers.isNotFoundError(NSError(domain: NSPOSIXErrorDomain, code: Int(POSIXError.ENOENT.rawValue))))
         XCTAssertTrue(DriveHelpers.isNotFoundError(NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError)))
+        let wrappedENOENT = NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSFileReadUnknownError,
+            userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(POSIXError.ENOENT.rawValue))]
+        )
+        XCTAssertTrue(DriveHelpers.isNotFoundError(wrappedENOENT))
         XCTAssertFalse(DriveHelpers.isNotFoundError(NSError(domain: NSPOSIXErrorDomain, code: Int(POSIXError.EACCES.rawValue))))
+    }
+
+    func testParseUploadedRangeEndAndRFC3339Offsets() {
+        XCTAssertEqual(DriveHelpers.parseUploadedRangeEnd("bytes=0-0"), 0)
+        XCTAssertEqual(DriveHelpers.parseUploadedRangeEnd("bytes=0-1048575"), 1_048_575)
+        XCTAssertEqual(DriveHelpers.parseUploadedRangeEnd("  Bytes=0-42 \r\n"), 42)
+        XCTAssertNil(DriveHelpers.parseUploadedRangeEnd(nil))
+        XCTAssertNil(DriveHelpers.parseUploadedRangeEnd(""))
+        XCTAssertNil(DriveHelpers.parseUploadedRangeEnd("bytes=5-10"))
+        XCTAssertNil(DriveHelpers.parseUploadedRangeEnd("bytes=0-abc"))
+        XCTAssertNil(DriveHelpers.parseUploadedRangeEnd("bytes=0-\u{0661}"))
+
+        XCTAssertNotNil(DriveHelpers.parseRFC3339("2026-12-31T12:00:00+02:00"))
+        XCTAssertNotNil(DriveHelpers.parseRFC3339("2026-12-31T12:00:00.5-05:30"))
+        XCTAssertNil(DriveHelpers.parseRFC3339("2026-12-31T12:00:00.Z"))
     }
 }

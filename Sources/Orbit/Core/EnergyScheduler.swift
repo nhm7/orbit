@@ -37,7 +37,15 @@ final class EnergyScheduler {
                 completion(.deferred)
                 return
             }
-            Task(priority: .utility) {
+            let taskPriority: TaskPriority
+            switch qos {
+            case .background: taskPriority = .background
+            case .utility: taskPriority = .utility
+            case .userInitiated: taskPriority = .userInitiated
+            case .userInteractive: taskPriority = .high
+            default: taskPriority = .utility
+            }
+            Task(priority: taskPriority) {
                 await action()
                 completion(.finished)
             }

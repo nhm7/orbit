@@ -4,7 +4,7 @@ import AppKit
 struct PowerView: View {
     @EnvironmentObject private var store: OrbitStore
     @State private var copiedCommand = false
-    @State private var copyResetWorkItem: DispatchWorkItem?
+    @State private var copyResetTask: Task<Void, Never>?
     @State private var showAlwaysOnConfirm = false
     @State private var showRestoreConfirm = false
     @State private var showPermanentSettings = false
@@ -54,8 +54,7 @@ struct PowerView: View {
                             get: { store.config.power.preset },
                             set: {
                                 store.config.power.preset = $0
-                                ConfigStore.save(store.config)
-                                store.applyService(.power, preservePowerDeadline: true)
+                                store.saveAndApply(.power, preservePowerDeadline: true)
                             }
                         )) {
                             ForEach(PowerPreset.allCases) { preset in
@@ -75,16 +74,14 @@ struct PowerView: View {
                                 get: { store.config.power.preventSystemSleep },
                                 set: {
                                     store.config.power.preventSystemSleep = $0
-                                    ConfigStore.save(store.config)
-                                    store.applyService(.power, preservePowerDeadline: true)
+                                    store.saveAndApply(.power, preservePowerDeadline: true)
                                 }
                             ))
                             Toggle("Keep screen awake", isOn: Binding(
                                 get: { store.config.power.preventDisplaySleep },
                                 set: {
                                     store.config.power.preventDisplaySleep = $0
-                                    ConfigStore.save(store.config)
-                                    store.applyService(.power, preservePowerDeadline: true)
+                                    store.saveAndApply(.power, preservePowerDeadline: true)
                                 }
                             ))
                             if !store.config.power.preventSystemSleep && !store.config.power.preventDisplaySleep {
@@ -190,7 +187,7 @@ struct PowerView: View {
                                         Text("Restoring…")
                                     }
                                 } else {
-                                    Text(store.power.hasSavedACSnapshot ? "Restore Previous Settings…" : "Set Suggested Defaults…")
+                                    Text(store.power.canRestoreSavedACSnapshot ? "Restore Previous Settings…" : "Set Suggested Defaults…")
                                 }
                             }
                             .disabled(store.power.isApplyingSystemProfile)
@@ -225,12 +222,16 @@ struct PowerView: View {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(PowerManager.recommendedAlwaysOnCommand, forType: .string)
                                     copiedCommand = true
-                                    copyResetWorkItem?.cancel()
-                                    let work = DispatchWorkItem { copiedCommand = false }
-                                    copyResetWorkItem = work
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+                                    copyResetTask?.cancel()
+                                    copyResetTask = Task { @MainActor in
+                                        try? await Task.sleep(for: .seconds(2))
+                                        if !Task.isCancelled {
+                                            copiedCommand = false
+                                        }
+                                    }
                                 }
                                 .controlSize(.small)
+                                .accessibilityLabel(copiedCommand ? "Copied Terminal command" : "Copy Terminal command")
                             }
                             .padding(.top, 6)
                         }
@@ -253,8 +254,8 @@ struct PowerView: View {
             }
         }
         .onDisappear {
-            copyResetWorkItem?.cancel()
-            copyResetWorkItem = nil
+            copyResetTask?.cancel()
+            copyResetTask = nil
         }
         .confirmationDialog(
             "Turn On 24×7 Mode?",
@@ -269,7 +270,7 @@ struct PowerView: View {
             Text("Orbit backs up your current plugged-in settings first (aborting if backup fails), then updates plugged-in power to:\n• Never put the Mac or disks to sleep\n• Turn the screen off after 10 minutes\n• Wake up for network access\n• Restart automatically after a power cut")
         }
         .confirmationDialog(
-            store.power.hasSavedACSnapshot ? "Restore Previous Power Settings?" : "Set Suggested Power Defaults?",
+            store.power.canRestoreSavedACSnapshot ? "Restore Previous Power Settings?" : "Set Suggested Power Defaults?",
             isPresented: $showRestoreConfirm,
             titleVisibility: .visible
         ) {
@@ -283,8 +284,11 @@ struct PowerView: View {
     }
 
     private var restoreConfirmMessage: String {
-        guard let snapshot = store.power.savedACSnapshot else {
-            return "When plugged in, the Mac, disks and screen will sleep after 10 minutes. Wake over network and automatic restart will be turned off. No prior backup was found."
+        guard store.power.canRestoreSavedACSnapshot, let snapshot = store.power.savedACSnapshot else {
+            let reason = store.power.hasSavedACSnapshot
+                ? "The saved backup could not be validated, so suggested defaults will be applied instead."
+                : "No prior backup was found."
+            return "When plugged in, the Mac, disks and screen will sleep after 10 minutes. Wake over network and automatic restart will be turned off. \(reason)"
         }
         let parts: [String] = [
             snapshot.sleep.map { "sleep \($0 == 0 ? "Never" : "\($0)m")" },
@@ -293,7 +297,8 @@ struct PowerView: View {
             snapshot.womp.map { "wake on network \($0 == 1 ? "On" : "Off")" },
             snapshot.autorestart.map { "auto-restart \($0 == 1 ? "On" : "Off")" }
         ].compactMap { $0 }
-        return "Restores the plugged-in settings saved \(snapshot.capturedAt.formatted(date: .abbreviated, time: .shortened)): \(parts.joined(separator: ", "))."
+        let omittedNote = parts.count < 5 ? " Settings not present in the backup remain unchanged." : ""
+        return "Restores the plugged-in settings saved \(snapshot.capturedAt.formatted(date: .abbreviated, time: .shortened)): \(parts.joined(separator: ", ")).\(omittedNote)"
     }
 
     private func metricBox(_ label: String, _ value: String) -> some View {

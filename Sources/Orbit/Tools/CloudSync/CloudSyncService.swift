@@ -157,14 +157,34 @@ struct SyncSummary: Equatable, Sendable {
 /// Safe weak-reference box for FSEventStreamContext so queued callbacks never UAF during teardown.
 private final class WeakCloudSyncBox: @unchecked Sendable {
     weak var service: CloudSyncService?
+    let rootPrefix: String
     let excludes: [String]
-    init(_ service: CloudSyncService, excludes: [String]) {
+    init(_ service: CloudSyncService, rootPath: String, excludes: [String]) {
         self.service = service
+        let resolved = URL(fileURLWithPath: rootPath, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
+        self.rootPrefix = resolved.hasSuffix("/") ? resolved : resolved + "/"
         self.excludes = excludes
     }
 
-    func shouldIgnore(name: String) -> Bool {
-        SyncRules.shouldExclude(name: name, patterns: excludes) || SyncRules.isConflictCopy(name: name)
+    func shouldIgnore(fullPath: String) -> Bool {
+        let normalized = URL(fileURLWithPath: fullPath).standardizedFileURL.path
+        let relative: String
+        if normalized.hasPrefix(rootPrefix) {
+            relative = String(normalized.dropFirst(rootPrefix.count))
+        } else {
+            relative = URL(fileURLWithPath: normalized).lastPathComponent
+        }
+        guard !relative.isEmpty else { return false }
+        let components = relative.split(separator: "/")
+        for segment in components {
+            if SyncRules.shouldExclude(name: String(segment), patterns: excludes) {
+                return true
+            }
+        }
+        if let last = components.last, SyncRules.isConflictCopy(name: String(last)) {
+            return true
+        }
+        return false
     }
 }
 
@@ -191,6 +211,9 @@ final class CloudSyncService: ObservableObject {
     private var retryPending = false
     private var configurationGeneration: UInt64 = 0
     private var suppressLocalEventsUntil: Date = .distantPast
+    private var watchedPath: String?
+    private var watchedExcludes: [String] = []
+    private var scheduledIntervalSeconds: TimeInterval?
 
     deinit {
         if let stream = eventStream {
@@ -243,35 +266,61 @@ final class CloudSyncService: ObservableObject {
         }
         activeConfig = config
         isEnabled = enabled
-        stopWatching()
 
         guard enabled else {
+            stopWatching()
             cancelSync()
             if !isSyncing { health = .off }
             return
         }
 
         guard auth.isSignedIn else {
+            stopWatching()
             health = .warning("Sign in needed")
             return
         }
 
         guard Self.isValidDirectory(atPath: config.iCloudDrivePath) else {
+            stopWatching()
             health = .warning("Choose iCloud folder")
             return
         }
 
-        startWatching(path: config.iCloudDrivePath, excludes: config.excludePatterns)
+        let needWatcherRestart = !isWatching || watchedPath != config.iCloudDrivePath || watchedExcludes != config.excludePatterns
         let interval = TimeInterval(max(5, config.sweepIntervalMinutes) * 60)
-        scheduler.schedule(identifier: "cloudsync.poll", interval: interval, toleranceRatio: 0.25, qos: .background) { [weak self] in
-            await self?.pollRemoteChangesAndSync()
+        let needSchedulerRestart = scheduledIntervalSeconds != interval
+
+        // Fast path: leave active watcher, poll timer, and current health untouched when nothing relevant changed.
+        if !needWatcherRestart && !needSchedulerRestart && !configurationChanged && !starting {
+            return
         }
-        health = isWatching ? .active(config.dryRun ? "Test mode" : "Watching") : .warning("Watch failed")
-        if isWatching {
-            OrbitLogger.shared.log(.info, category: "Cloud Sync", "Watching iCloud Drive and checking Google Drive API")
-            if !skipInitialSync && (starting || configurationChanged) {
-                scheduleDebouncedSync(bypassSuppression: true)
+
+        if needWatcherRestart {
+            stopEventStreamOnly()
+            startWatching(path: config.iCloudDrivePath, excludes: config.excludePatterns)
+        }
+        if needSchedulerRestart {
+            scheduler.schedule(identifier: "cloudsync.poll", interval: interval, toleranceRatio: 0.25, qos: .background) { [weak self] in
+                await self?.pollRemoteChangesAndSync()
             }
+            scheduledIntervalSeconds = interval
+        }
+        if !isWatching {
+            health = .warning("Watch failed")
+            return
+        }
+        if !isSyncing {
+            if case .warning("Sync errors") = health, !configurationChanged, !starting {
+                // Preserve existing error badge until a sync clears it.
+            } else {
+                health = .active(config.dryRun ? "Test mode" : "Watching")
+            }
+        }
+        if needWatcherRestart {
+            OrbitLogger.shared.log(.info, category: "Cloud Sync", "Watching iCloud Drive and checking Google Drive API")
+        }
+        if !skipInitialSync && (starting || configurationChanged) {
+            scheduleDebouncedSync(bypassSuppression: true)
         }
     }
 
@@ -286,11 +335,7 @@ final class CloudSyncService: ObservableObject {
         }
     }
 
-    func stopWatching() {
-        debounceWorkItem?.cancel()
-        debounceWorkItem = nil
-        scheduler.cancel(identifier: "cloudsync.poll")
-
+    private func stopEventStreamOnly() {
         if let stream = eventStream {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
@@ -298,6 +343,16 @@ final class CloudSyncService: ObservableObject {
             eventStream = nil
         }
         isWatching = false
+        watchedPath = nil
+        watchedExcludes = []
+    }
+
+    func stopWatching() {
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
+        scheduler.cancel(identifier: "cloudsync.poll")
+        scheduledIntervalSeconds = nil
+        stopEventStreamOnly()
     }
 
     func cancelSync() {
@@ -373,7 +428,7 @@ final class CloudSyncService: ObservableObject {
             } else {
                 await syncNow(overrideConfig: activeConfig)
             }
-        } catch let GoogleDriveAPIError.httpError(code, _) where code == 400 || code == 410 {
+        } catch let GoogleDriveAPIError.httpError(code, message) where code == 410 || (code == 400 && (message.localizedCaseInsensitiveContains("pageToken") || message.localizedCaseInsensitiveContains("token"))) {
             guard generation == configurationGeneration,
                   isEnabled,
                   !isSyncing,
@@ -544,7 +599,7 @@ final class CloudSyncService: ObservableObject {
     }
 
     private func startWatching(path: String, excludes: [String]) {
-        let box = WeakCloudSyncBox(self, excludes: excludes)
+        let box = WeakCloudSyncBox(self, rootPath: path, excludes: excludes)
         let retainedPointer = Unmanaged.passRetained(box).toOpaque()
         var context = FSEventStreamContext(
             version: 0,
@@ -575,8 +630,7 @@ final class CloudSyncService: ObservableObject {
                     shouldSync = true
                     break
                 }
-                let name = URL(fileURLWithPath: paths[i]).lastPathComponent
-                if !box.shouldIgnore(name: name) {
+                if !box.shouldIgnore(fullPath: paths[i]) {
                     shouldSync = true
                     break
                 }
@@ -617,6 +671,8 @@ final class CloudSyncService: ObservableObject {
         }
         eventStream = stream
         isWatching = true
+        watchedPath = path
+        watchedExcludes = excludes
     }
 
     private func scheduleDebouncedSync(bypassSuppression: Bool = false) {
@@ -916,7 +972,7 @@ final class CloudSyncService: ObservableObject {
                                 remoteModified: mod,
                                 remoteSize: uploaded.size ?? l.size,
                                 remoteMD5: uploaded.md5Checksum,
-                                localModified: uploaded.localStillMatches ? mod : l.modificationDate,
+                                localModified: uploaded.alignedLocalModified ?? l.modificationDate,
                                 localSize: l.size,
                                 localMD5: uploaded.md5Checksum
                             )
@@ -1077,7 +1133,7 @@ final class CloudSyncService: ObservableObject {
                                 remoteModified: mod,
                                 remoteSize: uploaded.size ?? l.size,
                                 remoteMD5: uploaded.md5Checksum ?? computedLocalMD5,
-                                localModified: uploaded.localStillMatches ? mod : l.modificationDate,
+                                localModified: uploaded.alignedLocalModified ?? l.modificationDate,
                                 localSize: l.size,
                                 localMD5: uploaded.md5Checksum ?? computedLocalMD5
                             )
@@ -1154,7 +1210,7 @@ final class CloudSyncService: ObservableObject {
                             remoteModified: mod,
                             remoteSize: uploaded.size ?? l.size,
                             remoteMD5: uploaded.md5Checksum ?? computedLocalMD5,
-                            localModified: uploaded.localStillMatches ? mod : l.modificationDate,
+                            localModified: uploaded.alignedLocalModified ?? l.modificationDate,
                             localSize: l.size,
                             localMD5: uploaded.md5Checksum ?? computedLocalMD5
                         )
@@ -1198,7 +1254,7 @@ final class CloudSyncService: ObservableObject {
         tokenProvider: @escaping GoogleDriveClient.TokenProvider,
         tokenRefresher: @escaping GoogleDriveClient.TokenRefresher,
         logs: inout [String]
-    ) async throws -> (id: String?, modifiedTime: Date?, md5Checksum: String?, size: Int64?, localStillMatches: Bool) {
+    ) async throws -> (id: String?, modifiedTime: Date?, md5Checksum: String?, size: Int64?, alignedLocalModified: Date?) {
         let fm = FileManager.default
         try Task.checkCancellation()
         guard try SyncFileSnapshot.capture(local.url) == local.snapshot else {
@@ -1226,10 +1282,12 @@ final class CloudSyncService: ObservableObject {
             tokenRefresher: tokenRefresher
         )
         let localStillMatches = ((try? SyncFileSnapshot.capture(local.url)) ?? nil) == local.snapshot
+        var alignedLocalModified: Date?
         if localStillMatches {
             if let serverMtime = uploaded.modifiedTime {
                 do {
                     try fm.setAttributes([.modificationDate: serverMtime], ofItemAtPath: local.url.path)
+                    alignedLocalModified = serverMtime
                 } catch {
                     logs.append("Could not align timestamp for \(local.relativePath): \(error.localizedDescription)")
                 }
@@ -1237,7 +1295,7 @@ final class CloudSyncService: ObservableObject {
         } else {
             logs.append("\(local.relativePath) changed locally after upload finished; the newer local edit will upload next pass.")
         }
-        return (uploaded.id, uploaded.modifiedTime, uploaded.md5Checksum, uploaded.size, localStillMatches)
+        return (uploaded.id, uploaded.modifiedTime, uploaded.md5Checksum, uploaded.size, alignedLocalModified)
     }
 
     private nonisolated static func relativeParent(of relativePath: String) -> String {
@@ -1323,11 +1381,15 @@ final class CloudSyncService: ObservableObject {
                 continue
             }
             // Skip cloud-only, outdated (.downloaded), actively downloading, or unresolved-conflict iCloud items.
+            // FileProvider-backed iCloud Drive directories can report nil downloading status, so only require .current on files.
             if values.isUbiquitousItem == true {
                 let status = values.ubiquitousItemDownloadingStatus
                 let isDownloading = values.ubiquitousItemIsDownloading == true
                 let hasConflicts = values.ubiquitousItemHasUnresolvedConflicts == true
-                if status != .current || isDownloading || hasConflicts {
+                let unavailable = values.isDirectory == true
+                    ? (status == .notDownloaded)
+                    : (status != .current)
+                if unavailable || isDownloading || hasConflicts {
                     evictedPaths.insert(relative)
                     if values.isDirectory == true { enumerator.skipDescendants() }
                     continue

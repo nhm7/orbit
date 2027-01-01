@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import os
 import OrbitCore
 
@@ -200,6 +201,7 @@ final class CleanerService: ObservableObject {
     private var isWorking = false
     private var isEnabled = false
     private var activeConfig: CleanerConfig = .default
+    private var lastScheduledIntervalHours: Int?
 
     func detectAvailableTargets() async {
         let detected = await Task.detached(priority: .utility) {
@@ -211,8 +213,9 @@ final class CleanerService: ObservableObject {
     func apply(enabled: Bool, config: CleanerConfig) {
         activeConfig = config
         isEnabled = enabled
-        scheduler.cancel(identifier: "cleaner.sweep")
         guard enabled else {
+            scheduler.cancel(identifier: "cleaner.sweep")
+            lastScheduledIntervalHours = nil
             if activeRunIsScheduled {
                 activeTask?.cancel()
             }
@@ -220,18 +223,21 @@ final class CleanerService: ObservableObject {
             return
         }
         let safeHours = min(max(6, config.intervalHours), 24 * 365)
-        let interval = TimeInterval(safeHours) * 3600.0
-        scheduler.schedule(identifier: "cleaner.sweep", interval: interval, toleranceRatio: 0.25, qos: .background) { [weak self] in
-            guard let self else { return }
-            let cfg: CleanerConfig? = await MainActor.run {
-                self.isEnabled ? self.activeConfig : nil
+        if lastScheduledIntervalHours != safeHours {
+            let interval = TimeInterval(safeHours) * 3600.0
+            scheduler.schedule(identifier: "cleaner.sweep", interval: interval, toleranceRatio: 0.25, qos: .background) { [weak self] in
+                guard let self else { return }
+                let cfg: CleanerConfig? = await MainActor.run {
+                    self.isEnabled ? self.activeConfig : nil
+                }
+                guard let cfg else { return }
+                if cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
+                    OrbitLogger.shared.log(.info, category: "Cleaner", "Skipped scheduled cleanup while on battery")
+                    return
+                }
+                await self.cleanNow(config: cfg, dryRun: false, isScheduled: true)
             }
-            guard let cfg else { return }
-            if cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
-                OrbitLogger.shared.log(.info, category: "Cleaner", "Skipped scheduled cleanup while on battery")
-                return
-            }
-            await self.cleanNow(config: cfg, dryRun: false, isScheduled: true)
+            lastScheduledIntervalHours = safeHours
         }
         if !isWorking { health = .active("Scheduled") }
     }
@@ -244,6 +250,7 @@ final class CleanerService: ObservableObject {
         activeTask = nil
         isWorking = false
         scheduler.cancel(identifier: "cleaner.sweep")
+        lastScheduledIntervalHours = nil
         health = .off
     }
 
@@ -256,6 +263,7 @@ final class CleanerService: ObservableObject {
     }
 
     func cleanNow(config: CleanerConfig? = nil, dryRun: Bool = false, isScheduled: Bool = false) async {
+        if isScheduled && !isEnabled { return }
         let cfg = config ?? activeConfig
         guard !isWorking else { return }
         let runID = UUID()
@@ -334,11 +342,7 @@ final class CleanerService: ObservableObject {
         await withTaskCancellationHandler {
             await task.value
         } onCancel: {
-            Task { @MainActor [weak self] in
-                if self?.activeRunID == runID {
-                    self?.cancelActiveRun()
-                }
-            }
+            task.cancel()
         }
     }
 
@@ -389,13 +393,6 @@ final class CleanerService: ObservableObject {
         return reports
     }
 
-    private nonisolated static func isRealDirectory(_ url: URL) -> Bool {
-        guard let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else {
-            return false
-        }
-        return vals.isDirectory == true && vals.isSymbolicLink == false
-    }
-
     private nonisolated static func cleanFlatFiles(
         target: CacheTargetID,
         minUnusedDays: Int,
@@ -404,103 +401,187 @@ final class CleanerService: ObservableObject {
         now: Date,
         cancelFlag: OSAllocatedUnfairLock<Bool>
     ) -> CacheTargetReport {
-        let fm = FileManager.default
         var eligibleBytes: Int64 = 0
         var eligibleFiles = 0
         var cleanedBytes: Int64 = 0
         var errorCount = 0
 
-        let keys: [URLResourceKey] = [
-            .isRegularFileKey,
-            .isSymbolicLinkKey,
-            .contentModificationDateKey,
-            .totalFileAllocatedSizeKey,
-            .fileSizeKey,
-            .fileResourceIdentifierKey
-        ]
         for rawRoot in target.paths {
             if cancelFlag.withLock({ $0 }) { break }
-            if let rootMeta = try? rawRoot.resourceValues(forKeys: [.isSymbolicLinkKey]),
-               rootMeta.isSymbolicLink == true {
-                OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(rawRoot.path) because it is a symbolic link")
-                continue
-            }
-            guard isRealDirectory(rawRoot) else { continue }
-            // Pin resolved root directory and its resource identifier so a swapped symlink cannot redirect cleanup.
-            let pinnedRoot = rawRoot.resolvingSymlinksInPath().standardizedFileURL
-            guard let rootVals = try? URL(fileURLWithPath: rawRoot.path).resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileResourceIdentifierKey]),
-                  rootVals.isDirectory == true,
-                  rootVals.isSymbolicLink == false,
-                  let rootID = rootVals.fileResourceIdentifier else {
-                errorCount += 1
-                continue
-            }
-            guard let enumerator = fm.enumerator(at: pinnedRoot, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in
-                errorCount += 1
-                return true
-            }) else {
-                errorCount += 1
-                continue
-            }
-            for case let url as URL in enumerator {
-                if cancelFlag.withLock({ $0 }) { break }
-                guard let vals = try? url.resourceValues(forKeys: Set(keys)) else {
+            // Open root atomically without following symlinks so a swapped root cannot redirect cleanup.
+            let rootFD = open(rawRoot.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if rootFD < 0 {
+                let err = errno
+                if err == ELOOP {
+                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(rawRoot.path) because it is a symbolic link")
+                } else if err != ENOENT && err != ENOTDIR {
                     errorCount += 1
+                }
+                continue
+            }
+            var rootStat = stat()
+            guard fstat(rootFD, &rootStat) == 0 else {
+                close(rootFD)
+                errorCount += 1
+                continue
+            }
+            let pinnedRoot = rawRoot.resolvingSymlinksInPath().standardizedFileURL
+            // walkDirectory consumes and closes rootFD unconditionally (via closedir or close on fdopendir failure).
+            walkDirectory(
+                dirFD: rootFD,
+                dirURL: moveToTrash && !dryRun ? pinnedRoot : nil,
+                rawRootPath: rawRoot.path,
+                rootDev: rootStat.st_dev,
+                rootIno: rootStat.st_ino,
+                depth: 0,
+                target: target,
+                minUnusedDays: minUnusedDays,
+                moveToTrash: moveToTrash,
+                dryRun: dryRun,
+                now: now,
+                cancelFlag: cancelFlag,
+                eligibleBytes: &eligibleBytes,
+                eligibleFiles: &eligibleFiles,
+                cleanedBytes: &cleanedBytes,
+                errorCount: &errorCount
+            )
+        }
+        return CacheTargetReport(id: target, eligibleBytes: eligibleBytes, eligibleFiles: eligibleFiles, skippedBecauseBusy: false, cleanedBytes: cleanedBytes, errorCount: errorCount)
+    }
+
+    private nonisolated static func verifyPinnedRoot(path: String, expectedDev: dev_t, expectedIno: ino_t) -> Bool {
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { return false }
+        return st.st_dev == expectedDev && st.st_ino == expectedIno
+    }
+
+    private nonisolated static func walkDirectory(
+        dirFD: Int32,
+        dirURL: URL?,
+        rawRootPath: String,
+        rootDev: dev_t,
+        rootIno: ino_t,
+        depth: Int,
+        target: CacheTargetID,
+        minUnusedDays: Int,
+        moveToTrash: Bool,
+        dryRun: Bool,
+        now: Date,
+        cancelFlag: OSAllocatedUnfairLock<Bool>,
+        eligibleBytes: inout Int64,
+        eligibleFiles: inout Int,
+        cleanedBytes: inout Int64,
+        errorCount: inout Int
+    ) {
+        guard depth <= 32 else {
+            close(dirFD)
+            return
+        }
+        guard let dir = fdopendir(dirFD) else {
+            close(dirFD)
+            errorCount += 1
+            return
+        }
+        defer { closedir(dir) }
+        let curFD = dirfd(dir)
+        let fm = FileManager.default
+
+        while let entry = readdir(dir) {
+            if cancelFlag.withLock({ $0 }) { break }
+            var dname = entry.pointee.d_name
+            let name = withUnsafePointer(to: &dname) {
+                $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: dname)) {
+                    String(cString: $0)
+                }
+            }
+            if name.isEmpty || name == "." || name == ".." { continue }
+
+            var st = stat()
+            guard fstatat(curFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno != ENOENT { errorCount += 1 }
+                continue
+            }
+            let mode = st.st_mode & S_IFMT
+            if mode == S_IFLNK { continue }
+            if mode == S_IFDIR {
+                let subFD = openat(curFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                if subFD >= 0 {
+                    walkDirectory(
+                        dirFD: subFD,
+                        dirURL: dirURL?.appendingPathComponent(name, isDirectory: true),
+                        rawRootPath: rawRootPath,
+                        rootDev: rootDev,
+                        rootIno: rootIno,
+                        depth: depth + 1,
+                        target: target,
+                        minUnusedDays: minUnusedDays,
+                        moveToTrash: moveToTrash,
+                        dryRun: dryRun,
+                        now: now,
+                        cancelFlag: cancelFlag,
+                        eligibleBytes: &eligibleBytes,
+                        eligibleFiles: &eligibleFiles,
+                        cleanedBytes: &cleanedBytes,
+                        errorCount: &errorCount
+                    )
+                } else if errno != ELOOP && errno != ENOENT && errno != ENOTDIR {
+                    errorCount += 1
+                }
+                continue
+            }
+            guard mode == S_IFREG,
+                  CleanerPolicy.isAllowedFile(targetID: target.rawValue, name: name, isSymbolicLink: false) else {
+                continue
+            }
+            let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0)
+            guard CleanerPolicy.isEligibleForCleanup(lastUsed: modified, minUnusedDays: minUnusedDays, now: now) else {
+                continue
+            }
+            let size: Int64 = st.st_blocks > 0 ? Int64(st.st_blocks) * 512 : max(0, Int64(st.st_size))
+            eligibleBytes += size
+            eligibleFiles += 1
+
+            guard !dryRun else { continue }
+            if moveToTrash {
+                // macOS Trash API is URL-only: verify root inode and leaf fstatat right before moving to Trash.
+                guard let fileURL = dirURL?.appendingPathComponent(name, isDirectory: false),
+                      verifyPinnedRoot(path: rawRootPath, expectedDev: rootDev, expectedIno: rootIno) else {
+                    errorCount += 1
+                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(name) because its cache folder changed during cleanup")
+                    break
+                }
+                var freshSt = stat()
+                guard fstatat(curFD, name, &freshSt, AT_SYMLINK_NOFOLLOW) == 0,
+                      (freshSt.st_mode & S_IFMT) == S_IFREG,
+                      freshSt.st_dev == st.st_dev,
+                      freshSt.st_ino == st.st_ino,
+                      freshSt.st_size == st.st_size,
+                      freshSt.st_mtimespec.tv_sec == st.st_mtimespec.tv_sec,
+                      freshSt.st_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec else {
+                    errorCount += 1
+                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(name) because it changed between scan and removal")
                     continue
                 }
-                guard vals.isRegularFile == true,
-                      CleanerPolicy.isAllowedFile(targetID: target.rawValue, name: url.lastPathComponent, isSymbolicLink: vals.isSymbolicLink != false),
-                      CleanerPolicy.isContainedPath(root: pinnedRoot, candidate: url),
-                      let modified = vals.contentModificationDate,
-                      CleanerPolicy.isEligibleForCleanup(lastUsed: modified, minUnusedDays: minUnusedDays, now: now) else {
-                    continue
+                do {
+                    try fm.trashItem(at: fileURL, resultingItemURL: nil)
+                    cleanedBytes += size
+                } catch {
+                    errorCount += 1
+                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not remove \(name): \(error.localizedDescription)")
                 }
-                let size = Int64(vals.totalFileAllocatedSize ?? vals.fileSize ?? 0)
-                eligibleBytes += size
-                eligibleFiles += 1
-                if !dryRun {
-                    do {
-                        // Verify neither the root folder nor the target file changed before removing.
-                        let freshRoot = try URL(fileURLWithPath: rawRoot.path).resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileResourceIdentifierKey])
-                        guard freshRoot.isDirectory == true,
-                              freshRoot.isSymbolicLink == false,
-                              let curRootID = freshRoot.fileResourceIdentifier,
-                              curRootID.isEqual(rootID) else {
-                            errorCount += 1
-                            OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(url.lastPathComponent) because its cache folder changed during cleanup")
-                            break
-                        }
-                        let freshURL = URL(fileURLWithPath: url.path)
-                        let current = try freshURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey])
-                        let sameID: Bool
-                        if let origID = vals.fileResourceIdentifier, let curID = current.fileResourceIdentifier {
-                            sameID = curID.isEqual(origID)
-                        } else {
-                            sameID = false
-                        }
-                        guard current.isRegularFile == true,
-                              current.isSymbolicLink == false,
-                              sameID,
-                              CleanerPolicy.isContainedPath(root: pinnedRoot, candidate: freshURL),
-                              current.contentModificationDate == modified,
-                              current.fileSize == vals.fileSize else {
-                            errorCount += 1
-                            OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(url.lastPathComponent) because it changed between scan and removal")
-                            continue
-                        }
-                        if moveToTrash {
-                            try fm.trashItem(at: freshURL, resultingItemURL: nil)
-                        } else {
-                            try fm.removeItem(at: freshURL)
-                        }
-                        cleanedBytes += size
-                    } catch {
-                        errorCount += 1
-                        OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not remove \(url.lastPathComponent): \(error.localizedDescription)")
-                    }
+            } else {
+                // Permanent delete unlinks relative to the pinned O_NOFOLLOW directory descriptor.
+                if unlinkat(curFD, name, 0) == 0 {
+                    cleanedBytes += size
+                } else if errno != ENOENT {
+                    let err = errno
+                    errorCount += 1
+                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not remove \(name): POSIX error \(err)")
                 }
             }
         }
-        return CacheTargetReport(id: target, eligibleBytes: eligibleBytes, eligibleFiles: eligibleFiles, skippedBecauseBusy: false, cleanedBytes: cleanedBytes, errorCount: errorCount)
     }
 }

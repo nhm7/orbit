@@ -175,7 +175,11 @@ extension ToolID {
 
 @MainActor
 enum ToolSummaryFormatter {
-    static func cleanerSummary(store: OrbitStore, fallbackWhenOff: String) -> String {
+    static func cleanerSummary(
+        store: OrbitStore,
+        fallbackWhenOff: String,
+        fallbackWhenEmpty: String = "Nothing old to remove"
+    ) -> String {
         let cleaner = store.cleaner
         let rawHealth = store.serviceHealth(for: .cleaner)
         if rawHealth.isBusy { return rawHealth.label }
@@ -200,7 +204,12 @@ enum ToolSummaryFormatter {
 
         if cleaner.lastActionWasClean {
             if cleaner.lastCleanedBytes > 0 {
-                let verb = cleaner.lastCleanedMovedToTrash == true ? "Moved to Trash" : "Cleaned"
+                let verb: String
+                switch cleaner.lastCleanedMovedToTrash {
+                case true: verb = "Moved to Trash"
+                case false: verb = "Cleaned"
+                case nil: verb = "Removed"
+                }
                 let base = "\(verb) \(ByteCountFormatter.string(fromByteCount: cleaner.lastCleanedBytes, countStyle: .file))"
                 if errorCount > 0 {
                     return "\(base) · \(errorCount) error\(errorCount == 1 ? "" : "s")"
@@ -227,6 +236,6 @@ enum ToolSummaryFormatter {
         if skippedBusy {
             return "Skipped — app appears to be running."
         }
-        return store.isEnabled(.cleaner) ? rawHealth.label : fallbackWhenOff
+        return cleaner.lastRunAt != nil ? fallbackWhenEmpty : (store.isEnabled(.cleaner) ? rawHealth.label : fallbackWhenOff)
     }
 }

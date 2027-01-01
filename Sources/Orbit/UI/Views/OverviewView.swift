@@ -50,41 +50,43 @@ private struct OverviewToolCard: View {
     let tool: ToolID
 
     private var summaryText: String {
-        let rawHealth = store.serviceHealth(for: tool)
         switch tool {
         case .cloudSync:
-            if store.isEnabled(.cloudSync) {
-                if case .warning(let msg) = rawHealth { return msg }
-                if case .error(let msg) = rawHealth { return msg }
-            }
             if let summary = store.cloudSync.lastSummary,
                summary.abortedMessage != nil || summary.errors > 0 || summary.totalChanges > 0 {
                 return summary.compactDescription
             }
             return tool.subtitle
         case .power:
-            if store.power.isAsserting {
+            if store.isEnabled(.power) || store.power.isAsserting {
                 return store.power.activeSummary
             }
             return tool.subtitle
         case .upgrade:
+            let scoped = store.upgrade.enabledItems
+            let failedCount = scoped.filter { if case .failed = $0.status { return true }; return false }.count
             let ready = store.upgrade.installableEligibleItems.count
-            if let macLabel = store.upgrade.pendingMacOSUpdateLabel, store.config.upgrade.checkMacOSUpdates {
-                let downloaded = store.upgrade.isMacOSUpdateDownloaded ? " · downloaded" : ""
-                return ready > 0
-                    ? "\(ready) update\(ready == 1 ? "" : "s") ready · macOS update available\(downloaded)"
-                    : "macOS update: \(macLabel)\(downloaded)"
+            let waiting = scoped.filter { if case .coolingDown = $0.status { return true }; return false }.count
+            var parts: [String] = []
+            if failedCount > 0 {
+                parts.append(failedCount == 1 ? "1 update failed" : "\(failedCount) updates failed")
             }
             if ready > 0 {
-                return "\(ready) update\(ready == 1 ? "" : "s") ready to install."
+                parts.append("\(ready) update\(ready == 1 ? "" : "s") ready")
             }
-            let waiting = store.upgrade.enabledItems.filter { if case .coolingDown = $0.status { return true }; return false }.count
+            if let macLabel = store.upgrade.pendingMacOSUpdateLabel, store.config.upgrade.checkMacOSUpdates {
+                let downloaded = store.upgrade.isMacOSUpdateDownloaded ? " · downloaded" : ""
+                parts.append(parts.isEmpty ? "macOS update: \(macLabel)\(downloaded)" : "macOS update available\(downloaded)")
+            }
+            if !parts.isEmpty {
+                return parts.joined(separator: " · ")
+            }
             if waiting > 0 {
                 return "\(waiting) update\(waiting == 1 ? "" : "s") still in wait period."
             }
             return tool.subtitle
         case .cleaner:
-            return ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: tool.subtitle)
+            return ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: tool.subtitle, fallbackWhenEmpty: "No old files found.")
         }
     }
 

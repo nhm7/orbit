@@ -262,5 +262,24 @@ final class UpgradePolicyTests: XCTestCase {
         )
         // Very large numeric segments do not crash.
         XCTAssertEqual(UpgradePolicy.compareVersions("1.99999999999999999999999.0", "1.0.0"), 0)
+
+        // PEP 440 .postN.devM sorts after final and before .postN while staying a prerelease.
+        XCTAssertTrue(UpgradePolicy.isPrerelease("1.2.3.post1.dev1"))
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3.post1.dev1", "1.2.3"), 1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3.post1.dev1", "1.2.3.post1"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3.post1.dev1", "1.2.3.post1.dev2"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3.post1.dev1", "1.2.3.post2"), -1)
+
+        // Anchored prerelease tag regex avoids matching single letters inside words like backport/arm64/core.
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3-backport.1", "1.2.3-alpha.1"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3-arm64", "1.2.3-beta.1"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3-core.1", "1.2.3-rc.1"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a1-dev1", "1.2.3a1"), -1)
+
+        // Prefer line mentioning Claude Code when warning lines precede the version.
+        XCTAssertEqual(
+            UpgradePolicy.parseClaudeVersion(from: "Warning: Node 20.11.0 is deprecated\n2.1.12 (Claude Code)"),
+            "2.1.12"
+        )
     }
 }

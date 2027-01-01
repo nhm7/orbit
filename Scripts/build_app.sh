@@ -28,14 +28,14 @@ if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?([+-][0-9A-Za-z.-]+)?$ ]]; the
   echo "Error: invalid VERSION '${VERSION}'" >&2
   exit 1
 fi
-if [[ ! "${BUILD_NUMBER}" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+if [[ ! "${BUILD_NUMBER}" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
   echo "Error: invalid BUILD_NUMBER '${BUILD_NUMBER}'" >&2
   exit 1
 fi
 
 echo "Building ${APP_NAME} v${VERSION} (arm64, macOS 26+)..."
 swift build -c release --arch arm64
-BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path)"
+BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path 2>/dev/null | tail -n 1)"
 BINARY_PATH="${BIN_DIR}/${APP_NAME}"
 if [[ ! -f "${BINARY_PATH}" ]]; then
   BINARY_PATH=".build/arm64-apple-macosx/release/${APP_NAME}"
@@ -84,6 +84,7 @@ codesign --verify --deep --strict "${APP_BUNDLE}"
 # 1. ZIP archive (used by Homebrew Cask)
 ARCHIVE_NAME="${APP_NAME}-${VERSION}-arm64-macos.zip"
 ditto -c -k --keepParent "${APP_BUNDLE}" "${DIST_DIR}/${ARCHIVE_NAME}"
+unzip -tq "${DIST_DIR}/${ARCHIVE_NAME}" >/dev/null
 (cd "${DIST_DIR}" && shasum -a 256 "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
 cat "${DIST_DIR}/${ARCHIVE_NAME}.sha256"
 
@@ -96,6 +97,5 @@ hdiutil create -volname "${APP_NAME}" -srcfolder "${DMG_STAGING}" -ov -format UD
 hdiutil verify "${DIST_DIR}/${DMG_NAME}"
 (cd "${DIST_DIR}" && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
 cat "${DIST_DIR}/${DMG_NAME}.sha256"
-rm -rf "${DMG_STAGING}"
 
 echo "Built ${DIST_DIR}/${ARCHIVE_NAME} and ${DIST_DIR}/${DMG_NAME}"

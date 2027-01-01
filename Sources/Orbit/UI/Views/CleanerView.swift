@@ -282,12 +282,24 @@ struct CleanerView: View {
                         .font(.caption)
                         .foregroundStyle(OrbitTheme.statusAmber)
                 } else if let lastRun = store.cleaner.lastRunAt {
-                    let verb = store.cleaner.lastActionWasClean
-                        ? (store.cleaner.lastCleanedMovedToTrash == true ? "Last moved to Trash" : "Last cleaned")
-                        : "Last scanned"
-                    let modeNote = store.cleaner.lastActionWasClean
-                        ? (store.cleaner.lastCleanedMovedToTrash == true ? "moved to Trash" : "deleted immediately")
-                        : (store.config.cleaner.moveToTrash ? "moves to Trash first" : "deletes immediately")
+                    let verb: String
+                    let modeNote: String
+                    if store.cleaner.lastActionWasClean {
+                        switch store.cleaner.lastCleanedMovedToTrash {
+                        case true:
+                            verb = "Last moved to Trash"
+                            modeNote = "moved to Trash"
+                        case false:
+                            verb = "Last cleaned"
+                            modeNote = "deleted immediately"
+                        case nil:
+                            verb = "Last cleanup"
+                            modeNote = "result incomplete"
+                        }
+                    } else {
+                        verb = "Last scanned"
+                        modeNote = store.config.cleaner.moveToTrash ? "moves to Trash first" : "deletes immediately"
+                    }
                     Text("\(verb) \(lastRun.formatted(date: .abbreviated, time: .shortened)) · \(modeNote).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -343,7 +355,7 @@ struct CleanerView: View {
             Button {
                 showCleanConfirm = true
             } label: {
-                Label("Clean Old Files", systemImage: "trash")
+                Label("Clean Old Files…", systemImage: "trash")
             }
             .buttonStyle(.borderedProminent)
             .tint(OrbitTheme.cleanerButtonTint)
@@ -361,7 +373,12 @@ struct CleanerView: View {
                     .foregroundStyle(OrbitTheme.statusAmber)
             } else if store.cleaner.lastActionWasClean {
                 if report.cleanedBytes > 0 {
-                    let verb = store.cleaner.lastCleanedMovedToTrash == true ? "Trashed" : "Cleaned"
+                    let verb: String
+                    switch store.cleaner.lastCleanedMovedToTrash {
+                    case true: verb = "Trashed"
+                    case false: verb = "Cleaned"
+                    case nil: verb = "Removed"
+                    }
                     Text("\(verb) \(ByteCountFormatter.string(fromByteCount: report.cleanedBytes, countStyle: .file))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(OrbitTheme.statusGreen)
@@ -375,9 +392,9 @@ struct CleanerView: View {
                         .foregroundStyle(.secondary)
                 }
             } else if report.eligibleFiles == 0 && report.eligibleBytes == 0 {
-                Text("Nothing old")
+                Text(report.errorCount > 0 ? "Scan incomplete" : "Nothing old")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(report.errorCount > 0 ? OrbitTheme.statusAmber : .secondary)
             } else {
                 Text("\(ByteCountFormatter.string(fromByteCount: report.eligibleBytes, countStyle: .file)) (\(report.eligibleFiles) file\(report.eligibleFiles == 1 ? "" : "s"))")
                     .font(.caption.monospacedDigit())
@@ -393,7 +410,6 @@ struct CleanerView: View {
     }
 
     private var headlineText: String {
-        let fallback = (store.cleaner.lastRunAt != nil && !isScanStale) ? "Nothing old to remove" : "Ready to scan"
-        return ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: fallback)
+        ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: "Ready to scan", fallbackWhenEmpty: "Nothing old to remove")
     }
 }

@@ -236,10 +236,10 @@ final class UpgradeService: ObservableObject {
     var notificationsEnabledProvider: (() -> Bool)?
 
     private let scheduler = EnergyScheduler()
-    private var activeTask: Task<Void, Never>?
+    private var activeRunCancel: (@Sendable () -> Void)?
     private var activeRunID: UUID?
     private var activeRunIsScheduled = false
-    private var lastCheckWasCancelled = false
+    private var lastScheduledIntervalHours: Int?
     private var isRunning = false
     private var isEnabled = false
     private var activeConfig: UpgradeConfig = .default
@@ -284,33 +284,38 @@ final class UpgradeService: ObservableObject {
     func apply(enabled: Bool, config: UpgradeConfig) {
         activeConfig = config
         isEnabled = enabled
-        scheduler.cancel(identifier: "upgrade.check")
         guard enabled else {
+            scheduler.cancel(identifier: "upgrade.check")
+            lastScheduledIntervalHours = nil
             if activeRunIsScheduled {
-                activeTask?.cancel()
+                activeRunCancel?()
             }
             if !isRunning { health = .off }
             return
         }
         let safeHours = min(max(1, config.checkIntervalHours), 24 * 365)
-        let interval = TimeInterval(safeHours) * 3600.0
-        scheduler.schedule(identifier: "upgrade.check", interval: interval, toleranceRatio: 0.25, qos: .background) { [weak self] in
-            guard let self else { return }
-            let cfg: UpgradeConfig? = await MainActor.run {
-                self.isEnabled ? self.activeConfig : nil
+        if lastScheduledIntervalHours != safeHours {
+            let interval = TimeInterval(safeHours) * 3600.0
+            scheduler.schedule(identifier: "upgrade.check", interval: interval, toleranceRatio: 0.25, qos: .background) { [weak self] in
+                guard let self else { return }
+                let cfg: UpgradeConfig? = await MainActor.run {
+                    self.isEnabled ? self.activeConfig : nil
+                }
+                guard let cfg else { return }
+                if cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
+                    OrbitLogger.shared.log(.info, category: "Upgrades", "Skipped scheduled check while on battery power")
+                    return
+                }
+                let completed = await self.checkForUpdates(config: cfg, allowMacOSAutoDownload: true, isScheduled: true)
+                guard completed else { return }
+                let autoConfig: UpgradeConfig? = await MainActor.run {
+                    (self.isEnabled && self.activeConfig.autoUpgradeEnabled) ? self.activeConfig : nil
+                }
+                if let autoConfig {
+                    await self.upgradeEligible(config: autoConfig, automatic: true, isScheduled: true)
+                }
             }
-            guard let cfg else { return }
-            if cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
-                OrbitLogger.shared.log(.info, category: "Upgrades", "Skipped scheduled check while on battery power")
-                return
-            }
-            await self.checkForUpdates(config: cfg, allowMacOSAutoDownload: true, isScheduled: true)
-            let autoConfig: UpgradeConfig? = await MainActor.run {
-                (self.isEnabled && self.activeConfig.autoUpgradeEnabled && !self.lastCheckWasCancelled) ? self.activeConfig : nil
-            }
-            if let autoConfig {
-                await self.upgradeEligible(config: autoConfig, automatic: true, isScheduled: true)
-            }
+            lastScheduledIntervalHours = safeHours
         }
         if !isRunning { updateHealthFromItems() }
     }
@@ -319,42 +324,43 @@ final class UpgradeService: ObservableObject {
         isEnabled = false
         activeRunID = nil
         activeRunIsScheduled = false
-        activeTask?.cancel()
-        activeTask = nil
+        activeRunCancel?()
+        activeRunCancel = nil
         isRunning = false
         scheduler.cancel(identifier: "upgrade.check")
+        lastScheduledIntervalHours = nil
         health = .off
     }
 
     func cancelActiveRun() {
-        activeTask?.cancel()
+        activeRunCancel?()
     }
 
-    func checkForUpdates(config: UpgradeConfig? = nil, allowMacOSAutoDownload: Bool = false, isScheduled: Bool = false) async {
-        guard !isRunning else { return }
+    @discardableResult
+    func checkForUpdates(config: UpgradeConfig? = nil, allowMacOSAutoDownload: Bool = false, isScheduled: Bool = false) async -> Bool {
+        if isScheduled && !isEnabled { return false }
+        guard !isRunning else { return false }
         let initialConfig = config ?? activeConfig
         let runID = UUID()
         activeRunID = runID
         activeRunIsScheduled = isScheduled
-        lastCheckWasCancelled = false
         isRunning = true
         statusMessage = nil
         statusIsWarning = false
         health = .working("Checking…")
 
-        let task = Task { [weak self] () -> Void in
-            guard let self else { return }
+        let task = Task { [weak self] () -> Bool in
+            guard let self else { return false }
             var cfg = initialConfig
             var checkHadWarnings = false
             var startedMacOSDownload = false
             defer {
                 if self.activeRunID == runID {
                     self.isRunning = false
-                    self.activeTask = nil
+                    self.activeRunCancel = nil
                     self.activeRunID = nil
                     self.activeRunIsScheduled = false
                     if Task.isCancelled {
-                        self.lastCheckWasCancelled = true
                         let cancelNote = startedMacOSDownload ? "macOS download cancelled." : "Update check cancelled."
                         if checkHadWarnings {
                             self.appendStatusMessage(cancelNote, isWarning: true)
@@ -373,7 +379,7 @@ final class UpgradeService: ObservableObject {
             }
 
             await self.detectInstalledSources()
-            guard self.activeRunID == runID, !Task.isCancelled else { return }
+            guard self.activeRunID == runID, !Task.isCancelled else { return false }
 
             var discovered: [UpgradeItem] = []
             var checkWarnings: [String] = []
@@ -386,7 +392,7 @@ final class UpgradeService: ObservableObject {
                     cooldownHours: cfg.cooldownHours,
                     existingFirstSeen: cfg.firstSeenHomebrewVersions
                 )
-                guard self.activeRunID == runID, !Task.isCancelled else { return }
+                guard self.activeRunID == runID, !Task.isCancelled else { return false }
                 discovered.append(contentsOf: brewItems)
                 if updatedFirstSeen != cfg.firstSeenHomebrewVersions {
                     cfg.firstSeenHomebrewVersions = updatedFirstSeen
@@ -401,7 +407,7 @@ final class UpgradeService: ObservableObject {
                     installMethod: self.claudeCodeInstallMethod,
                     cooldownHours: cfg.cooldownHours
                 )
-                guard self.activeRunID == runID, !Task.isCancelled else { return }
+                guard self.activeRunID == runID, !Task.isCancelled else { return false }
                 if let item = result.item { discovered.append(item) }
                 if result.failed {
                     let msg = "Couldn't check Claude Code updates."
@@ -412,7 +418,7 @@ final class UpgradeService: ObservableObject {
 
             if cfg.manageNpmGlobal && self.installedSources.contains(.npmGlobal) {
                 let (npmItems, warning) = await self.checkGlobalNpm(cooldownHours: cfg.cooldownHours)
-                guard self.activeRunID == runID, !Task.isCancelled else { return }
+                guard self.activeRunID == runID, !Task.isCancelled else { return false }
                 discovered.append(contentsOf: npmItems)
                 if let warning {
                     checkWarnings.append(warning)
@@ -422,7 +428,7 @@ final class UpgradeService: ObservableObject {
 
             if cfg.manageUvTools && self.installedSources.contains(.uvTools) {
                 let (uvItems, warning) = await self.checkUvTools(cooldownHours: cfg.cooldownHours)
-                guard self.activeRunID == runID, !Task.isCancelled else { return }
+                guard self.activeRunID == runID, !Task.isCancelled else { return false }
                 discovered.append(contentsOf: uvItems)
                 if let warning {
                     checkWarnings.append(warning)
@@ -439,7 +445,8 @@ final class UpgradeService: ObservableObject {
                         && (!self.activeConfig.onlyOnACPower || EnergyScheduler.isOnACPower())
                 }
                 let (updatedCfg, wantsDownload, warning) = await self.checkMacOS(config: cfg, allowAutoDownload: canAutoDownloadNow())
-                guard self.activeRunID == runID, !Task.isCancelled else { return }
+                guard self.activeRunID == runID else { return false }
+                // Persist notification/first-seen timestamps even if cancelled right after delivery to prevent duplicates.
                 if updatedCfg != cfg {
                     cfg = updatedCfg
                     self.activeConfig.firstSeenMacOSUpdate = updatedCfg.firstSeenMacOSUpdate
@@ -450,6 +457,7 @@ final class UpgradeService: ObservableObject {
                     self.activeConfig.lastMacOSDownloadAttemptAt = updatedCfg.lastMacOSDownloadAttemptAt
                     self.onConfigPersist?(self.activeConfig)
                 }
+                guard !Task.isCancelled else { return false }
                 // Re-check power and user toggles after softwareupdate --list finishes.
                 shouldAutoDownloadMacOS = wantsDownload && canAutoDownloadNow()
                 if let warning {
@@ -472,26 +480,25 @@ final class UpgradeService: ObservableObject {
             if shouldAutoDownloadMacOS {
                 startedMacOSDownload = true
                 await self.performMacOSUpdateDownload(label: self.pendingMacOSUpdateLabel, openSettingsOnFailure: false)
+                if Task.isCancelled { return false }
             }
 
             let scoped = self.enabledItems
             let eligibleCount = self.installableEligibleItems.count
             let waitingCount = scoped.filter { if case .coolingDown = $0.status { return true }; return false }.count
             OrbitLogger.shared.log(.info, category: "Upgrades", "Check finished: \(eligibleCount) ready, \(waitingCount) waiting")
+            return true
         }
-        activeTask = task
-        await withTaskCancellationHandler {
+        activeRunCancel = { task.cancel() }
+        return await withTaskCancellationHandler {
             await task.value
         } onCancel: {
-            Task { @MainActor [weak self] in
-                if self?.activeRunID == runID {
-                    self?.cancelActiveRun()
-                }
-            }
+            task.cancel()
         }
     }
 
     func upgradeEligible(config: UpgradeConfig? = nil, ignoreBattery: Bool = false, automatic: Bool = false, isScheduled: Bool = false) async {
+        if isScheduled && !isEnabled { return }
         let cfg = config ?? activeConfig
         guard !isRunning else { return }
         if !ignoreBattery && cfg.onlyOnACPower && !EnergyScheduler.isOnACPower() {
@@ -514,7 +521,7 @@ final class UpgradeService: ObservableObject {
             defer {
                 if self.activeRunID == runID {
                     self.isRunning = false
-                    self.activeTask = nil
+                    self.activeRunCancel = nil
                     self.activeRunID = nil
                     self.activeRunIsScheduled = false
                     if Task.isCancelled {
@@ -586,15 +593,11 @@ final class UpgradeService: ObservableObject {
                 }
             }
         }
-        activeTask = task
+        activeRunCancel = { task.cancel() }
         await withTaskCancellationHandler {
             await task.value
         } onCancel: {
-            Task { @MainActor [weak self] in
-                if self?.activeRunID == runID {
-                    self?.cancelActiveRun()
-                }
-            }
+            task.cancel()
         }
     }
 
@@ -619,7 +622,7 @@ final class UpgradeService: ObservableObject {
             defer {
                 if self.activeRunID == runID {
                     self.isRunning = false
-                    self.activeTask = nil
+                    self.activeRunCancel = nil
                     self.activeRunID = nil
                     self.activeRunIsScheduled = false
                     if Task.isCancelled {
@@ -631,15 +634,11 @@ final class UpgradeService: ObservableObject {
             }
             await self.performMacOSUpdateDownload(label: self.pendingMacOSUpdateLabel, openSettingsOnFailure: true)
         }
-        activeTask = task
+        activeRunCancel = { task.cancel() }
         await withTaskCancellationHandler {
             await task.value
         } onCancel: {
-            Task { @MainActor [weak self] in
-                if self?.activeRunID == runID {
-                    self?.cancelActiveRun()
-                }
-            }
+            task.cancel()
         }
     }
 
@@ -650,7 +649,13 @@ final class UpgradeService: ObservableObject {
         onConfigPersist?(cfg)
 
         health = .working("Downloading macOS update…")
-        let result = await ProcessRunner.run("/usr/sbin/softwareupdate", arguments: ["--download", "--recommended"], timeout: 600)
+        let args: [String]
+        if let label, !label.isEmpty, !label.hasPrefix("-") {
+            args = ["--download", label]
+        } else {
+            args = ["--download", "--recommended"]
+        }
+        let result = await ProcessRunner.run("/usr/sbin/softwareupdate", arguments: args, timeout: 3600)
         if Task.isCancelled { return }
         if result.succeeded {
             if let label {
@@ -750,7 +755,7 @@ final class UpgradeService: ObservableObject {
             guard UpgradePolicy.isSafePackageSpec(name),
                   UpgradePolicy.compareVersions(latest, installed) > 0 else { return }
             let key = "\(id)@\(latest)"
-            let seenAt = existingFirstSeen[key] ?? now
+            let seenAt = existingFirstSeen[key].map { min($0, now) } ?? now
             nextFirstSeen[key] = seenAt
 
             let decision = UpgradePolicy.evaluateCooldown(
@@ -908,9 +913,10 @@ final class UpgradeService: ObservableObject {
             let publishedVersions = json["versions"] as? [String: Any]
             guard UpgradePolicy.compareVersions(latest, current) > 0 else { return (nil, false) }
             let datedVersions: [(version: String, publishedAt: Date)] = times.compactMap { version, rawDate in
+                let isDeprecated = (publishedVersions?[version] as? [String: Any])?["deprecated"] != nil
                 guard version != "created", version != "modified", version != "unpublished",
                       let dateStr = rawDate as? String,
-                      (publishedVersions == nil || publishedVersions?[version] != nil),
+                      (publishedVersions == nil || (publishedVersions?[version] != nil && !isDeprecated)),
                       UpgradePolicy.compareVersions(version, current) > 0,
                       UpgradePolicy.compareVersions(version, latest) <= 0,
                       !UpgradePolicy.isPrerelease(version),
@@ -1034,7 +1040,7 @@ final class UpgradeService: ObservableObject {
         cooldownHours: Int
     ) -> UpgradeItem? {
         let now = Date()
-        let latestDate = datedVersions.first(where: { $0.version == latestVersion })?.publishedAt
+        let latestDate = datedVersions.first(where: { $0.version == latestVersion || UpgradePolicy.compareVersions($0.version, latestVersion) == 0 })?.publishedAt
         if let safe = UpgradePolicy.selectSafeVersion(datedVersions: datedVersions, currentVersion: currentVersion, cooldownHours: cooldownHours, latestVersion: latestVersion, now: now) {
             return UpgradeItem(
                 id: id,
@@ -1085,37 +1091,56 @@ final class UpgradeService: ObservableObject {
             return (cfg, false, nil)
         }
 
+        let now = Date()
         pendingMacOSUpdateLabel = label
         let firstSeen: Date
         if cfg.firstSeenMacOSUpdateLabel == label, let existing = cfg.firstSeenMacOSUpdate {
-            firstSeen = existing
+            if existing > now {
+                firstSeen = now
+                cfg.firstSeenMacOSUpdate = now
+            } else {
+                firstSeen = existing
+            }
         } else {
-            firstSeen = Date()
+            firstSeen = now
             cfg.firstSeenMacOSUpdateLabel = label
             cfg.firstSeenMacOSUpdate = firstSeen
         }
 
-        let days = max(0, Calendar.current.dateComponents([.day], from: firstSeen, to: Date()).day ?? 0)
+        let days = max(0, Calendar.current.dateComponents([.day], from: firstSeen, to: now).day ?? 0)
         macOSUpdateDaysSeen = days
 
         if allowAutoDownload && days >= cfg.macOSReminderDays && cfg.autoInitiateMacOSUpdate {
             let alreadyDownloaded = cfg.lastDownloadedMacOSUpdateLabel == label
-            let attemptedRecently = cfg.lastMacOSDownloadAttemptAt.map {
-                let elapsed = Date().timeIntervalSince($0)
-                return elapsed >= 0 && elapsed < 86_400
-            } ?? false
+            let attemptedRecently: Bool
+            if let lastAttempt = cfg.lastMacOSDownloadAttemptAt {
+                if lastAttempt > now {
+                    // Backward clock jump: clamp conservatively so retries pause instead of looping immediately.
+                    cfg.lastMacOSDownloadAttemptAt = now
+                    attemptedRecently = true
+                } else {
+                    attemptedRecently = now.timeIntervalSince(lastAttempt) < 86_400
+                }
+            } else {
+                attemptedRecently = false
+            }
             if !alreadyDownloaded && !attemptedRecently {
                 return (cfg, true, nil)
             }
         }
 
         if days >= cfg.macOSReminderDays {
-            let alreadyNotifiedRecently: Bool = {
-                guard cfg.lastNotifiedMacOSUpdateLabel == label,
-                      let last = cfg.lastNotifiedMacOSUpdateAt else { return false }
-                let elapsed = Date().timeIntervalSince(last)
-                return elapsed >= 0 && elapsed < 86_400
-            }()
+            let alreadyNotifiedRecently: Bool
+            if cfg.lastNotifiedMacOSUpdateLabel == label, let last = cfg.lastNotifiedMacOSUpdateAt {
+                if last > now {
+                    cfg.lastNotifiedMacOSUpdateAt = now
+                    alreadyNotifiedRecently = true
+                } else {
+                    alreadyNotifiedRecently = now.timeIntervalSince(last) < 86_400
+                }
+            } else {
+                alreadyNotifiedRecently = false
+            }
             if !alreadyNotifiedRecently {
                 let dayWord = days == 1 ? "day" : "days"
                 let delivered = await NotificationService.shared.send(

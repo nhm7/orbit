@@ -176,7 +176,16 @@ private struct MenuBarToolRow: View {
     }
 
     private var statusColor: Color {
-        switch store.serviceHealth(for: tool) {
+        let rawHealth = store.serviceHealth(for: tool)
+        if !store.isEnabled(tool) && (tool == .cleaner || tool == .upgrade) {
+            if case .warning = rawHealth {
+                return .secondary
+            }
+            if case .error = rawHealth {
+                return .secondary
+            }
+        }
+        switch rawHealth {
         case .warning: return OrbitTheme.statusAmber
         case .error: return OrbitTheme.alertCoral
         default: return .secondary
@@ -216,25 +225,32 @@ private struct MenuBarToolRow: View {
             let failedCount = scoped.filter { if case .failed = $0.status { return true }; return false }.count
             let readyCount = store.upgrade.installableEligibleItems.count
             let waitingCount = scoped.filter { if case .coolingDown = $0.status { return true }; return false }.count
+            let hasMacOSUpdate = store.config.upgrade.checkMacOSUpdates && store.upgrade.pendingMacOSUpdateLabel != nil
+            var parts: [String] = []
             if failedCount > 0 {
-                let failPart = failedCount == 1 ? "1 failed" : "\(failedCount) failed"
-                return readyCount > 0 ? "\(readyCount) ready · \(failPart)" : failPart
+                parts.append(failedCount == 1 ? "1 failed" : "\(failedCount) failed")
             }
             if readyCount > 0 {
-                return waitingCount > 0 ? "\(readyCount) ready · \(waitingCount) waiting" : "\(readyCount) ready to update"
+                parts.append("\(readyCount) ready")
+            }
+            if hasMacOSUpdate {
+                let downloaded = store.upgrade.isMacOSUpdateDownloaded ? " (downloaded)" : ""
+                parts.append("macOS update\(downloaded)")
+            }
+            if !parts.isEmpty {
+                if failedCount == 0 && !hasMacOSUpdate && waitingCount > 0 {
+                    parts.append("\(waitingCount) waiting")
+                }
+                return parts.joined(separator: " · ")
             }
             if case .error(let msg) = rawHealth { return msg }
-            if store.config.upgrade.checkMacOSUpdates, store.upgrade.pendingMacOSUpdateLabel != nil {
-                let downloaded = store.upgrade.isMacOSUpdateDownloaded ? " · downloaded" : ""
-                return "macOS update available\(downloaded)"
-            }
             if case .warning(let msg) = rawHealth { return msg }
             if waitingCount > 0 {
                 return "\(waitingCount) waiting"
             }
             return store.isEnabled(tool) ? rawHealth.label : "Off"
         case .cleaner:
-            return ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: "Off")
+            return ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: "Off", fallbackWhenEmpty: "No old files found")
         }
     }
 
@@ -263,7 +279,7 @@ private struct MenuBarToolRow: View {
                 if busy {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Image(systemName: "arrow.clockwise").font(.caption)
+                    Image(systemName: store.config.cloudSync.dryRun ? "eye" : "arrow.clockwise").font(.caption)
                 }
             }
             .buttonStyle(.borderless)

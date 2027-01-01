@@ -93,6 +93,7 @@ final class PowerManager: ObservableObject {
     @Published private(set) var pmsetSnapshot = ParsedPmset()
     @Published private(set) var hasSavedACSnapshot = false
     @Published private(set) var savedACSnapshot: PmsetACSnapshot?
+    var canRestoreSavedACSnapshot: Bool { savedACSnapshot?.restoreArguments() != nil }
     @Published private(set) var isRefreshingSnapshot = false
     @Published private(set) var applyingSystemAction: SystemProfileAction?
     var isApplyingSystemProfile: Bool { applyingSystemAction != nil }
@@ -141,9 +142,9 @@ final class PowerManager: ObservableObject {
         activeConfig = config
         savedACSnapshot = config.previousACSnapshot
         hasSavedACSnapshot = config.previousACSnapshot != nil
-        releaseAssertions()
 
         guard enabled else {
+            releaseAssertions()
             activeSummary = "Keep Awake is off."
             health = .off
             if config.activeUntil != nil {
@@ -168,6 +169,7 @@ final class PowerManager: ObservableObject {
         }
 
         if !wantDisplay && !wantSystem {
+            releaseAssertions()
             activeSummary = "Choose at least one option below to keep awake."
             health = .warning("Select an option")
             if config.activeUntil != nil {
@@ -196,10 +198,21 @@ final class PowerManager: ObservableObject {
             shouldPersistDeadline = true
         }
 
-        var acquiredAny = false
         var failedCode: IOReturn?
+        let assertionsChanged = (hasSystemAssertion != wantSystem) || (hasDisplayAssertion != wantDisplay)
 
-        if wantSystem {
+        if !wantSystem && hasSystemAssertion {
+            IOPMAssertionRelease(systemAssertionID)
+            hasSystemAssertion = false
+            systemAssertionID = 0
+        }
+        if !wantDisplay && hasDisplayAssertion {
+            IOPMAssertionRelease(displayAssertionID)
+            hasDisplayAssertion = false
+            displayAssertionID = 0
+        }
+
+        if wantSystem && !hasSystemAssertion {
             let result = IOPMAssertionCreateWithName(
                 kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -208,13 +221,12 @@ final class PowerManager: ObservableObject {
             )
             if result == kIOReturnSuccess {
                 hasSystemAssertion = true
-                acquiredAny = true
             } else {
                 failedCode = result
             }
         }
 
-        if wantDisplay {
+        if wantDisplay && !hasDisplayAssertion {
             let result = IOPMAssertionCreateWithName(
                 kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -223,7 +235,6 @@ final class PowerManager: ObservableObject {
             )
             if result == kIOReturnSuccess {
                 hasDisplayAssertion = true
-                acquiredAny = true
             } else {
                 failedCode = result
                 if hasSystemAssertion {
@@ -232,14 +243,21 @@ final class PowerManager: ObservableObject {
             }
         }
 
+        let acquiredAny = hasSystemAssertion || hasDisplayAssertion
         isAsserting = acquiredAny
         if acquiredAny {
             if shouldPersistDeadline {
                 activeConfig.activeUntil = targetDeadline
                 onActiveUntilChanged?(targetDeadline)
             }
-            if let deadline = targetDeadline {
-                scheduleExpiration(at: deadline)
+            if targetDeadline != activeUntil {
+                expirationTimer?.invalidate()
+                expirationTimer = nil
+                if let deadline = targetDeadline {
+                    scheduleExpiration(at: deadline)
+                } else {
+                    activeUntil = nil
+                }
             }
             if hasSystemAssertion && hasDisplayAssertion {
                 activeSummary = "Active — keeping your Mac and screen awake."
@@ -258,8 +276,13 @@ final class PowerManager: ObservableObject {
                     : "Active — keeping your screen awake."
                 health = .active("Screen awake")
             }
-            OrbitLogger.shared.log(.info, category: "Keep Awake", activeSummary)
+            if assertionsChanged {
+                OrbitLogger.shared.log(.info, category: "Keep Awake", activeSummary)
+            }
         } else {
+            expirationTimer?.invalidate()
+            expirationTimer = nil
+            activeUntil = nil
             if activeConfig.activeUntil != nil {
                 activeConfig.activeUntil = nil
                 onActiveUntilChanged?(nil)
@@ -333,7 +356,6 @@ final class PowerManager: ObservableObject {
         defer { isRefreshingSnapshot = false }
         let result = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
         guard result.succeeded, !result.stdout.isEmpty else {
-            pmsetSnapshot = ParsedPmset()
             snapshotReadFailed = true
             let detail = result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr
             OrbitLogger.shared.log(.warning, category: "Keep Awake", "Could not read pmset -g custom: \(detail)")

@@ -4,6 +4,7 @@ import AppKit
 final class OrbitAppDelegate: NSObject, NSApplicationDelegate {
     var confirmTerminate: (() -> Bool)?
     var onTerminate: (() -> Void)?
+    var onOpenMainWindow: (() -> Void)?
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let confirmTerminate else { return .terminateNow }
@@ -12,6 +13,41 @@ final class OrbitAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         onTerminate?()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            onOpenMainWindow?()
+        }
+        return true
+    }
+}
+
+private struct MenuBarLabelView: View {
+    @EnvironmentObject private var store: OrbitStore
+    @Environment(\.openWindow) private var openWindow
+    let appDelegate: OrbitAppDelegate
+
+    private var accessibilityLabel: String {
+        if store.needsAttention {
+            return "Orbit — Needs attention"
+        }
+        return store.hasAnyActiveTool ? "Orbit — Tools active" : "Orbit"
+    }
+
+    var body: some View {
+        Image(nsImage: OrbitMenuBarIcon.image(active: store.hasAnyActiveTool, needsAttention: store.needsAttention))
+            .accessibilityLabel(accessibilityLabel)
+            .onAppear {
+                let open = openWindow
+                let handler: () -> Void = {
+                    store.updateDockIconVisibility(windowOpen: true)
+                    open(id: "main")
+                    NSApp.activate()
+                }
+                store.onOpenMainWindow = handler
+                appDelegate.onOpenMainWindow = handler
+            }
     }
 }
 
@@ -45,13 +81,6 @@ struct OrbitApp: App {
         }
     }
 
-    private var menuBarAccessibilityLabel: String {
-        if store.needsAttention {
-            return "Orbit — Needs attention"
-        }
-        return store.hasAnyActiveTool ? "Orbit — Tools active" : "Orbit"
-    }
-
     var body: some Scene {
         Window("Orbit", id: "main") {
             MainWindowView()
@@ -59,7 +88,13 @@ struct OrbitApp: App {
                 .frame(minWidth: 780, minHeight: 540)
                 .onAppear {
                     let open = openWindow
-                    store.onOpenMainWindow = { open(id: "main") }
+                    let handler: () -> Void = {
+                        store.updateDockIconVisibility(windowOpen: true)
+                        open(id: "main")
+                        NSApp.activate()
+                    }
+                    store.onOpenMainWindow = handler
+                    appDelegate.onOpenMainWindow = handler
                     store.refreshPowerSource()
                     store.updateDockIconVisibility(windowOpen: true)
                 }
@@ -94,8 +129,8 @@ struct OrbitApp: App {
             MenuBarView()
                 .environmentObject(store)
         } label: {
-            Image(nsImage: OrbitMenuBarIcon.image(active: store.hasAnyActiveTool, needsAttention: store.needsAttention))
-                .accessibilityLabel(menuBarAccessibilityLabel)
+            MenuBarLabelView(appDelegate: appDelegate)
+                .environmentObject(store)
         }
         .menuBarExtraStyle(.window)
     }

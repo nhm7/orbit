@@ -26,6 +26,7 @@ enum GoogleDriveAPIError: LocalizedError, Sendable {
     case duplicateName(String)
     case localFileChanged
     case remoteFileChanged(String)
+    case rootFolderUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -43,12 +44,14 @@ enum GoogleDriveAPIError: LocalizedError, Sendable {
             return "A local file changed during sync; it was left in place."
         case .remoteFileChanged(let name):
             return "'\(name)' changed on Google Drive during sync; it will retry next pass."
+        case .rootFolderUnavailable:
+            return "The selected Google Drive folder was deleted, moved to Trash, or is no longer a folder. Choose a folder again."
         }
     }
 }
 
 /// Zero-dependency Google Drive REST API v3 client using streaming URLSession transfers,
-/// query escaping, duplicate detection, 401 token refresh, retry/backoff, and safe path validation.
+/// query escaping, duplicate detection, 401 token refresh, retry/backoff, resumable HTTP 308 uploads, and safe path validation.
 enum GoogleDriveClient {
     static let folderMimeType = "application/vnd.google-apps.folder"
     typealias TokenProvider = @Sendable () -> String
@@ -60,6 +63,15 @@ enum GoogleDriveClient {
         cfg.httpCookieStorage = nil
         cfg.timeoutIntervalForRequest = 45
         cfg.timeoutIntervalForResource = 600
+        return URLSession(configuration: cfg)
+    }()
+
+    private static let transferSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 3600
         return URLSession(configuration: cfg)
     }()
 
@@ -84,7 +96,7 @@ enum GoogleDriveClient {
             }
             var items = [
                 URLQueryItem(name: "q", value: "'\(safeParent)' in parents and mimeType = '\(folderMimeType)' and trashed = false"),
-                URLQueryItem(name: "fields", value: "nextPageToken,files(id,name)"),
+                URLQueryItem(name: "fields", value: "nextPageToken,incompleteSearch,files(id,name)"),
                 URLQueryItem(name: "pageSize", value: "200")
             ]
             if let pageToken {
@@ -97,6 +109,9 @@ enum GoogleDriveClient {
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let files = json["files"] as? [[String: Any]] else {
                 throw GoogleDriveAPIError.invalidResponse
+            }
+            if (json["incompleteSearch"] as? Bool) == true {
+                throw GoogleDriveAPIError.incompleteListing
             }
             for f in files {
                 if let id = f["id"] as? String,
@@ -121,6 +136,29 @@ enum GoogleDriveClient {
 
     // MARK: - Recursive Tree Listing
 
+    private static func verifyRootFolderAvailable(
+        rootFolderID: String,
+        tokenProvider: TokenProvider,
+        tokenRefresher: TokenRefresher?
+    ) async throws {
+        guard rootFolderID != "root" else { return }
+        let encodedID = DriveHelpers.encodePathSegment(rootFolderID)
+        guard let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(encodedID)?fields=id,trashed,mimeType") else {
+            throw GoogleDriveAPIError.invalidResponse
+        }
+        do {
+            let (data, _) = try await authorizedRequest(url: url, accessToken: tokenProvider(), tokenRefresher: tokenRefresher)
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw GoogleDriveAPIError.invalidResponse
+            }
+            if (json["trashed"] as? Bool) == true || (json["mimeType"] as? String) != folderMimeType {
+                throw GoogleDriveAPIError.rootFolderUnavailable
+            }
+        } catch GoogleDriveAPIError.httpError(404, _) {
+            throw GoogleDriveAPIError.rootFolderUnavailable
+        }
+    }
+
     static func listTree(
         rootFolderID: String,
         accessToken: String,
@@ -135,6 +173,8 @@ enum GoogleDriveClient {
         var nativePaths = Set<String>()
         var visitedFolderIDs: Set<String> = [rootFolderID]
         let currentToken: TokenProvider = tokenProvider ?? { accessToken }
+
+        try await verifyRootFolderAvailable(rootFolderID: rootFolderID, tokenProvider: currentToken, tokenRefresher: tokenRefresher)
 
         var queue: [(id: String, prefix: String)] = [(rootFolderID, "")]
         var cursor = 0
@@ -293,10 +333,10 @@ enum GoogleDriveClient {
             ]
             guard let url = comps.url else { throw GoogleDriveAPIError.invalidResponse }
             let (data, _) = try await authorizedRequest(url: url, accessToken: currentTokenProvider(), tokenRefresher: tokenRefresher)
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let changes = json["changes"] as? [[String: Any]] else {
                 throw GoogleDriveAPIError.invalidResponse
             }
-            let changes = (json["changes"] as? [[String: Any]]) ?? []
             if !changes.isEmpty {
                 foundChanges = true
                 // Caller triggers a full sync and ignores newPageToken when hasChanges is true.
@@ -477,8 +517,81 @@ enum GoogleDriveClient {
         }
     }
 
-    /// Uses Google Drive's resumable upload protocol with `URLSession.upload(for:fromFile:)`
-    /// so large files never load into RAM.
+    private enum UploadProgressResult {
+        case completed((id: String?, modifiedTime: Date?, md5Checksum: String?, size: Int64?))
+        case resumeAt(Int64)
+        case expired
+    }
+
+    private static func parseUploadedFileResponse(_ data: Data) -> (id: String?, modifiedTime: Date?, md5Checksum: String?, size: Int64?) {
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let remoteID = json["id"] as? String
+            let modDate = (json["modifiedTime"] as? String).flatMap(DriveHelpers.parseRFC3339)
+            let md5 = json["md5Checksum"] as? String
+            let size = (json["size"] as? String).flatMap(Int64.init)
+            return (remoteID, modDate, md5, size)
+        }
+        return (nil, nil, nil, nil)
+    }
+
+    private static func startResumableSession(
+        initURL: URL,
+        method: String,
+        metadata: [String: Any],
+        mimeType: String,
+        totalSize: Int64,
+        tokenProvider: TokenProvider,
+        tokenRefresher: TokenRefresher?
+    ) async throws -> URL {
+        var initRequest = URLRequest(url: initURL)
+        initRequest.httpMethod = method
+        initRequest.setValue("Bearer \(tokenProvider())", forHTTPHeaderField: "Authorization")
+        initRequest.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        initRequest.setValue(mimeType, forHTTPHeaderField: "X-Upload-Content-Type")
+        if totalSize >= 0 {
+            initRequest.setValue(String(totalSize), forHTTPHeaderField: "X-Upload-Content-Length")
+        }
+        initRequest.httpBody = try JSONSerialization.data(withJSONObject: metadata)
+
+        let (_, initResponse) = try await performWithRetry(initRequest, tokenRefresher: tokenRefresher)
+        guard let sessionURLString = initResponse.value(forHTTPHeaderField: "Location"),
+              let sessionURL = URL(string: sessionURLString),
+              sessionURL.scheme?.lowercased() == "https",
+              let host = sessionURL.host?.lowercased(),
+              host == "googleapis.com" || host.hasSuffix(".googleapis.com") else {
+            throw GoogleDriveAPIError.invalidResponse
+        }
+        return sessionURL
+    }
+
+    private static func queryUploadProgress(sessionURL: URL, totalSize: Int64) async throws -> UploadProgressResult {
+        var statusRequest = URLRequest(url: sessionURL)
+        statusRequest.httpMethod = "PUT"
+        statusRequest.setValue("0", forHTTPHeaderField: "Content-Length")
+        statusRequest.setValue("bytes */\(totalSize)", forHTTPHeaderField: "Content-Range")
+        let (data, response) = try await transferSession.upload(for: statusRequest, from: Data())
+        guard let http = response as? HTTPURLResponse else {
+            throw GoogleDriveAPIError.invalidResponse
+        }
+        if (200...299).contains(http.statusCode) {
+            return .completed(parseUploadedFileResponse(data))
+        }
+        if http.statusCode == 308 {
+            if let endByte = DriveHelpers.parseUploadedRangeEnd(http.value(forHTTPHeaderField: "Range")),
+               endByte < totalSize {
+                return .resumeAt(endByte + 1)
+            }
+            return .resumeAt(0)
+        }
+        if http.statusCode == 404 || http.statusCode == 410 {
+            return .expired
+        }
+        let msg = parseErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+        throw GoogleDriveAPIError.httpError(http.statusCode, msg)
+    }
+
+    /// Uses Google Drive's resumable upload protocol with bounded 16 MiB chunks for large files,
+    /// HTTP 308 byte-range recovery, transient error retries, and session restart on 404/410.
     @discardableResult
     static func uploadFile(
         localURL: URL,
@@ -526,55 +639,175 @@ enum GoogleDriveClient {
         }
 
         let mimeType = DriveHelpers.mimeType(forFilename: name)
-        var initRequest = URLRequest(url: initURL)
-        initRequest.httpMethod = method
-        initRequest.setValue("Bearer \(currentToken())", forHTTPHeaderField: "Authorization")
-        initRequest.setValue("application/json; charset=UTF-8", forHTTPHeaderField: "Content-Type")
-        initRequest.setValue(mimeType, forHTTPHeaderField: "X-Upload-Content-Type")
-        if let size = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? NSNumber)?.int64Value, size >= 0 {
-            initRequest.setValue(String(size), forHTTPHeaderField: "X-Upload-Content-Length")
-        }
-        initRequest.httpBody = try JSONSerialization.data(withJSONObject: metadata)
-
-        let (_, initResponse) = try await performWithRetry(initRequest, tokenRefresher: tokenRefresher)
-        guard let sessionURLString = initResponse.value(forHTTPHeaderField: "Location"),
-              let sessionURL = URL(string: sessionURLString),
-              sessionURL.scheme?.lowercased() == "https",
-              let host = sessionURL.host?.lowercased(),
-              host == "googleapis.com" || host.hasSuffix(".googleapis.com") else {
-            throw GoogleDriveAPIError.invalidResponse
-        }
-
-        var uploadRequest = URLRequest(url: sessionURL)
-        uploadRequest.httpMethod = "PUT"
-        uploadRequest.setValue(mimeType, forHTTPHeaderField: "Content-Type")
-
-        var attempt = 0
+        let totalSize: Int64 = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? NSNumber)?.int64Value ?? -1
+        let chunkSize: Int64 = 16 * 1024 * 1024 // 16 MiB (64 × 256 KiB Drive granularity)
         let maxAttempts = 3
+        let maxSessionRestarts = 1
+
+        var sessionRestarts = 0
+        var sessionURL = try await startResumableSession(
+            initURL: initURL,
+            method: method,
+            metadata: metadata,
+            mimeType: mimeType,
+            totalSize: totalSize,
+            tokenProvider: currentToken,
+            tokenRefresher: tokenRefresher
+        )
+        var offset: Int64 = 0
+        var consecutiveFailures = 0
+
         while true {
-            attempt += 1
             try Task.checkCancellation()
-            let (data, response) = try await session.upload(for: uploadRequest, fromFile: localURL)
-            guard let http = response as? HTTPURLResponse else {
-                throw GoogleDriveAPIError.invalidResponse
-            }
-            if (200...299).contains(http.statusCode) {
-                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    let remoteID = json["id"] as? String
-                    let modDate = (json["modifiedTime"] as? String).flatMap(DriveHelpers.parseRFC3339)
-                    let md5 = json["md5Checksum"] as? String
-                    let size = (json["size"] as? String).flatMap(Int64.init)
-                    return (remoteID, modDate, md5, size)
+            let resultData: Data
+            let resultHTTP: HTTPURLResponse
+            do {
+                if totalSize <= 0 || (offset == 0 && totalSize <= chunkSize) {
+                    var uploadRequest = URLRequest(url: sessionURL)
+                    uploadRequest.httpMethod = "PUT"
+                    uploadRequest.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+                    let (data, response) = try await transferSession.upload(for: uploadRequest, fromFile: localURL)
+                    guard let http = response as? HTTPURLResponse else {
+                        throw GoogleDriveAPIError.invalidResponse
+                    }
+                    resultData = data
+                    resultHTTP = http
+                } else {
+                    let end = min(offset + chunkSize, totalSize) - 1
+                    let len = Int(end - offset + 1)
+                    let handle = try FileHandle(forReadingFrom: localURL)
+                    defer { try? handle.close() }
+                    try handle.seek(toOffset: UInt64(offset))
+                    guard let chunk = try handle.read(upToCount: len), chunk.count == len else {
+                        throw GoogleDriveAPIError.localFileChanged
+                    }
+                    var chunkRequest = URLRequest(url: sessionURL)
+                    chunkRequest.httpMethod = "PUT"
+                    chunkRequest.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+                    chunkRequest.setValue("bytes \(offset)-\(end)/\(totalSize)", forHTTPHeaderField: "Content-Range")
+                    let (data, response) = try await transferSession.upload(for: chunkRequest, from: chunk)
+                    guard let http = response as? HTTPURLResponse else {
+                        throw GoogleDriveAPIError.invalidResponse
+                    }
+                    resultData = data
+                    resultHTTP = http
                 }
-                return (nil, nil, nil, nil)
+            } catch {
+                if isTransientNetworkError(error) && consecutiveFailures + 1 < maxAttempts {
+                    consecutiveFailures += 1
+                    let delay = min(30.0, Double(1 << (consecutiveFailures - 1)) + Double.random(in: 0...0.5))
+                    try await Task.sleep(for: .seconds(delay))
+                    if totalSize > 0 {
+                        if let progress = try? await queryUploadProgress(sessionURL: sessionURL, totalSize: totalSize) {
+                            switch progress {
+                            case .completed(let parsed):
+                                return parsed
+                            case .resumeAt(let nextOffset):
+                                if nextOffset > offset { consecutiveFailures = 0 }
+                                offset = min(nextOffset, max(0, totalSize - 1))
+                            case .expired:
+                                guard sessionRestarts < maxSessionRestarts else { throw error }
+                                sessionRestarts += 1
+                                sessionURL = try await startResumableSession(
+                                    initURL: initURL, method: method, metadata: metadata, mimeType: mimeType,
+                                    totalSize: totalSize, tokenProvider: currentToken, tokenRefresher: tokenRefresher
+                                )
+                                offset = 0
+                            }
+                        }
+                    }
+                    continue
+                }
+                throw error
             }
-            if isRetryable(statusCode: http.statusCode, data: data) && attempt < maxAttempts {
-                let delay = retryDelaySeconds(attempt: attempt, response: http)
-                try await Task.sleep(for: .seconds(delay))
+
+            if (200...299).contains(resultHTTP.statusCode) {
+                return parseUploadedFileResponse(resultData)
+            }
+            if resultHTTP.statusCode == 308 {
+                let nextOffset: Int64
+                if totalSize > 0,
+                   let endByte = DriveHelpers.parseUploadedRangeEnd(resultHTTP.value(forHTTPHeaderField: "Range")),
+                   endByte < totalSize {
+                    nextOffset = endByte + 1
+                } else {
+                    nextOffset = 0
+                }
+                if totalSize > 0 && nextOffset >= totalSize {
+                    consecutiveFailures += 1
+                    guard consecutiveFailures < maxAttempts else {
+                        throw GoogleDriveAPIError.httpError(308, "Upload did not finalize.")
+                    }
+                    let delay = min(30.0, Double(1 << (consecutiveFailures - 1)) + Double.random(in: 0...0.5))
+                    try await Task.sleep(for: .seconds(delay))
+                    switch try await queryUploadProgress(sessionURL: sessionURL, totalSize: totalSize) {
+                    case .completed(let parsed):
+                        return parsed
+                    case .resumeAt(let probed):
+                        offset = min(probed, max(0, totalSize - 1))
+                    case .expired:
+                        guard sessionRestarts < maxSessionRestarts else {
+                            throw GoogleDriveAPIError.httpError(410, "Upload session expired.")
+                        }
+                        sessionRestarts += 1
+                        sessionURL = try await startResumableSession(
+                            initURL: initURL, method: method, metadata: metadata, mimeType: mimeType,
+                            totalSize: totalSize, tokenProvider: currentToken, tokenRefresher: tokenRefresher
+                        )
+                        offset = 0
+                    }
+                    continue
+                }
+                if nextOffset > offset {
+                    offset = nextOffset
+                    consecutiveFailures = 0
+                } else {
+                    consecutiveFailures += 1
+                    guard consecutiveFailures < maxAttempts else {
+                        throw GoogleDriveAPIError.httpError(308, "Upload did not make forward progress.")
+                    }
+                }
                 continue
             }
-            let msg = parseErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
-            throw GoogleDriveAPIError.httpError(http.statusCode, msg)
+            if (resultHTTP.statusCode == 404 || resultHTTP.statusCode == 410), sessionRestarts < maxSessionRestarts {
+                sessionRestarts += 1
+                sessionURL = try await startResumableSession(
+                    initURL: initURL, method: method, metadata: metadata, mimeType: mimeType,
+                    totalSize: totalSize, tokenProvider: currentToken, tokenRefresher: tokenRefresher
+                )
+                offset = 0
+                consecutiveFailures = 0
+                continue
+            }
+            if isRetryable(statusCode: resultHTTP.statusCode, data: resultData) && consecutiveFailures + 1 < maxAttempts {
+                consecutiveFailures += 1
+                let delay = retryDelaySeconds(attempt: consecutiveFailures, response: resultHTTP)
+                try await Task.sleep(for: .seconds(delay))
+                if totalSize > 0 {
+                    if let progress = try? await queryUploadProgress(sessionURL: sessionURL, totalSize: totalSize) {
+                        switch progress {
+                        case .completed(let parsed):
+                            return parsed
+                        case .resumeAt(let nextOffset):
+                            if nextOffset > offset { consecutiveFailures = 0 }
+                            offset = min(nextOffset, max(0, totalSize - 1))
+                        case .expired:
+                            guard sessionRestarts < maxSessionRestarts else {
+                                throw GoogleDriveAPIError.httpError(410, "Upload session expired.")
+                            }
+                            sessionRestarts += 1
+                            sessionURL = try await startResumableSession(
+                                initURL: initURL, method: method, metadata: metadata, mimeType: mimeType,
+                                totalSize: totalSize, tokenProvider: currentToken, tokenRefresher: tokenRefresher
+                            )
+                            offset = 0
+                        }
+                    }
+                }
+                continue
+            }
+            let msg = parseErrorMessage(from: resultData) ?? HTTPURLResponse.localizedString(forStatusCode: resultHTTP.statusCode)
+            throw GoogleDriveAPIError.httpError(resultHTTP.statusCode, msg)
         }
     }
 
@@ -617,7 +850,7 @@ enum GoogleDriveClient {
             let tempURL: URL
             let response: URLResponse
             do {
-                (tempURL, response) = try await session.download(for: request)
+                (tempURL, response) = try await transferSession.download(for: request)
             } catch {
                 if isTransientNetworkError(error) && attempt < maxAttempts {
                     let delay = min(30, Double(1 << (attempt - 1)) + Double.random(in: 0...0.5))

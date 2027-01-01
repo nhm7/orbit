@@ -59,11 +59,10 @@ flowchart LR
 
 ## Apple HIG Design Tokens
 
-Color restraint keeps the interface calm and WCAG AA legible in Light, Dark, and High Contrast appearances (`Sources/Orbit/Core/OrbitTheme.swift`):
+Color restraint keeps the interface calm and legible in Light, Dark, and High Contrast appearances (`Sources/Orbit/Core/OrbitTheme.swift`; package targets Swift tools 6.2 in `.v5` language mode while strict-concurrency cleanup progresses):
 
 | Token | Role |
 | :--- | :--- |
-| `orbitAccent` (`Color.accentColor`) | Primary system accent |
 | `syncBlue` / `syncButtonTint` | Cloud Sync badges & accessible prominent button fill |
 | `powerOrange` / `powerButtonTint` | Keep Awake badges & accessible prominent button fill |
 | `upgradeIndigo` / `upgradeButtonTint` / `upgradeIndigoText` | Upgrades badges, button fill, & adaptive badge text |

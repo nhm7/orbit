@@ -41,7 +41,7 @@ public enum DriveHelpers {
             }
             lock.lock()
             defer { lock.unlock() }
-            return withFractional.date(from: raw) ?? standard.date(from: raw)
+            return standard.date(from: raw)
         }
 
         func format(_ date: Date) -> String {
@@ -237,5 +237,22 @@ public enum DriveHelpers {
     public static func isEntireICloudDrive(path: String) -> Bool {
         guard !path.isEmpty, let remainder = iCloudDocsRemainder(for: path) else { return false }
         return remainder.isEmpty
+    }
+
+    /// Parses the last uploaded byte index from a Google Drive resumable-upload `Range` header
+    /// (for example, `"bytes=0-1048575"` returns `1048575`). Returns `nil` for missing or malformed headers.
+    public static func parseUploadedRangeEnd(_ rangeHeader: String?) -> Int64? {
+        guard let raw = rangeHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.lowercased().hasPrefix("bytes=0-") else {
+            return nil
+        }
+        let endStr = raw.dropFirst("bytes=0-".count)
+        guard !endStr.isEmpty,
+              endStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let endByte = Int64(endStr),
+              endByte >= 0 else {
+            return nil
+        }
+        return endByte
     }
 }

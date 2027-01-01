@@ -66,14 +66,16 @@ public enum UpgradePolicy {
     }
 
     private static let postSuffixPattern = #"(?:[.-]|(?<=\d))post(\d*)\z"#
+    private static let postWithDevPattern = #"(?:[.-]|(?<=\d))post(\d*)\.dev(\d*)\z"#
     private static let pep440PreCheckPattern = #"(?:(?:\d|\.)(?:dev|alpha|beta|preview|pre|rc|nightly|canary|a|b|c)(?:\.?\d+)*)\z"#
     private static let pep440PreStripPattern = #"(?:\.(?:dev|nightly|canary|alpha|beta|preview|pre|rc|a|b|c)(?:[.\-\d]|$)|(?<=\d)(?:dev|nightly|canary|alpha|beta|preview|pre|rc|a|b|c)(?:[.\-\d]|$)).*\z"#
-    private static let preTagExtractPattern = #"(?:^|[.\-_\d])(dev|nightly|canary|alpha|beta|preview|pre|rc|a|b|c)[.\-]?(\d*(?:\.\d+)*)"#
+    private static let preTagExtractPattern = #"(?:^|[.\-_\d])(dev|nightly|canary|alpha|beta|preview|pre|rc|a|b|c)(?=[.\-\d]|$)[.\-]?(\d*(?:\.\d+)*)"#
     private static let safePackageSpecPattern = #"\A[@A-Za-z0-9._/\[\],+-]+\z"#
     private static let safeExtraPattern = #"\A[A-Za-z0-9._-]+\z"#
     private static let safeVersionPattern = #"\A[A-Za-z0-9._!+,-]+\z"#
     private static let uvNonDottedVersionPattern = #"\A\d+(?:a|b|c|rc|pre|preview|alpha|beta|dev|post|nightly|canary)\d*\z"#
     private static let postSuffixRegex = try! NSRegularExpression(pattern: postSuffixPattern)
+    private static let postWithDevRegex = try! NSRegularExpression(pattern: postWithDevPattern)
     private static let preTagExtractRegex = try! NSRegularExpression(pattern: preTagExtractPattern)
 
     public enum ClaudeCodeInstallMethod: Equatable, Sendable {
@@ -102,19 +104,27 @@ public enum UpgradePolicy {
     private static let claudeVersionRegex = try! NSRegularExpression(pattern: #"\b[vV]?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\b"#)
 
     /// Extracts the semantic version string from `claude --version` output.
+    /// Prefers a line mentioning "Claude Code" so leading warning lines never win.
     public static func parseClaudeVersion(from output: String) -> String? {
-        guard let match = claudeVersionRegex.firstMatch(in: output, range: NSRange(output.startIndex..., in: output)),
-              match.numberOfRanges >= 2,
-              let range = Range(match.range(at: 1), in: output) else {
-            return nil
+        let lines = output.split(whereSeparator: { $0.isNewline }).map(String.init)
+        let prioritized = lines.filter { $0.localizedCaseInsensitiveContains("claude code") } + lines.reversed()
+        for line in prioritized {
+            guard let match = claudeVersionRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                  match.numberOfRanges >= 2,
+                  let range = Range(match.range(at: 1), in: line) else {
+                continue
+            }
+            let version = String(line[range])
+            if isSafeVersion(version) {
+                return version
+            }
         }
-        let version = String(output[range])
-        return isSafeVersion(version) ? version : nil
+        return nil
     }
 
     /// Detects semver and PEP 440 prereleases (including dot-separated tags like `1.0.0.rc.1`)
     /// without false-positiving on post-releases or build metadata.
-    /// Prereleases carrying a `.post` suffix (e.g. `1.0.0a1.post1`) remain classified as prereleases.
+    /// Prereleases carrying a `.post` suffix (e.g. `1.0.0a1.post1`) or `.postN.devM` remain classified as prereleases.
     public static func isPrerelease(_ version: String) -> Bool {
         let (_, stripped) = stripEpochAndPost(version)
         if stripped.contains("-") {
@@ -123,10 +133,10 @@ public enum UpgradePolicy {
         return stripped.range(of: pep440PreCheckPattern, options: .regularExpression) != nil
     }
 
-    /// Compares dotted numeric, PEP 440 epoch/pre/post, Homebrew `_rev`/cask `,build`, and semver version strings.
+    /// Compares dotted numeric, PEP 440 epoch/pre/post/post.dev, Homebrew `_rev`/cask `,build`, and semver version strings.
     public static func compareVersions(_ lhs: String, _ rhs: String) -> Int {
-        let (aEpoch, aBody) = stripEpochAndPost(lhs)
-        let (bEpoch, bBody) = stripEpochAndPost(rhs)
+        let (aEpoch, aBody, aPost, aPostDev) = decomposeForComparison(lhs)
+        let (bEpoch, bBody, bPost, bPostDev) = decomposeForComparison(rhs)
         if aEpoch != bEpoch { return aEpoch < bEpoch ? -1 : 1 }
 
         let a = releaseNumericParts(aBody)
@@ -168,9 +178,17 @@ public enum UpgradePolicy {
             break
         }
 
-        let aPost = postReleaseNumber(lhs) ?? -1
-        let bPost = postReleaseNumber(rhs) ?? -1
         if aPost != bPost { return aPost < bPost ? -1 : 1 }
+        switch (aPostDev, bPostDev) {
+        case let (ad?, bd?):
+            if ad != bd { return ad < bd ? -1 : 1 }
+        case (_?, nil):
+            return -1
+        case (nil, _?):
+            return 1
+        case (nil, nil):
+            break
+        }
 
         let aRev = revisionParts(aBody)
         let bRev = revisionParts(bBody)
@@ -316,8 +334,35 @@ public enum UpgradePolicy {
             epoch = 0
             rawBody = trimmed
         }
-        let withoutPost = rawBody.replacingOccurrences(of: postSuffixPattern, with: "", options: .regularExpression)
+        let range = NSRange(rawBody.startIndex..., in: rawBody)
+        let withoutPost = postSuffixRegex.stringByReplacingMatches(in: rawBody, range: range, withTemplate: "")
         return (epoch, withoutPost)
+    }
+
+    private static func decomposeForComparison(_ version: String) -> (epoch: Int, body: String, post: Int, postDev: Int?) {
+        let (epoch, body) = stripEpochAndPost(version)
+        let normalized = normalizeVersionBody(version)
+        let trimmedBody: String
+        if let bang = normalized.firstIndex(of: "!"),
+           let parsedEpoch = Int(normalized[..<bang]), parsedEpoch >= 0 {
+            trimmedBody = String(normalized[normalized.index(after: bang)...])
+        } else {
+            trimmedBody = normalized
+        }
+        let fullRange = NSRange(trimmedBody.startIndex..., in: trimmedBody)
+        if let match = postWithDevRegex.firstMatch(in: trimmedBody, range: fullRange),
+           match.numberOfRanges >= 3,
+           let matchRange = Range(match.range, in: trimmedBody),
+           let postRange = Range(match.range(at: 1), in: trimmedBody),
+           let devRange = Range(match.range(at: 2), in: trimmedBody) {
+            let postDigits = String(trimmedBody[postRange])
+            let devDigits = String(trimmedBody[devRange])
+            let postNum = postDigits.isEmpty ? 0 : (Int(postDigits) ?? 0)
+            let devNum = devDigits.isEmpty ? 0 : (Int(devDigits) ?? 0)
+            return (epoch, String(trimmedBody[..<matchRange.lowerBound]), postNum, devNum)
+        }
+        let postNum = postReleaseNumber(version) ?? -1
+        return (epoch, body, postNum, nil)
     }
 
     private static func postReleaseNumber(_ version: String) -> Int? {
@@ -370,7 +415,12 @@ public enum UpgradePolicy {
         guard isPrerelease(body) else { return nil }
         let searchText: String
         if let dashIdx = body.firstIndex(of: "-") {
-            searchText = String(body[body.index(after: dashIdx)...])
+            let prefix = String(body[..<dashIdx])
+            if prefix.range(of: pep440PreCheckPattern, options: .regularExpression) != nil {
+                searchText = body
+            } else {
+                searchText = String(body[body.index(after: dashIdx)...])
+            }
         } else {
             searchText = body
         }

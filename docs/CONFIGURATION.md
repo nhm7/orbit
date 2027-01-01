@@ -59,25 +59,25 @@ Under **Keep Mac awake when Orbit is not running**, Orbit inspects plugged-in `p
 
 ## Upgrades
 
-Only tools detected on this Mac are shown. A manual Homebrew update can install a newer version than the one Orbit checked; npm, uv, and npm-installed Claude Code install the checked version. Native Claude Code installs are checked read-only (update with `claude update`), and Homebrew cask Claude Code installs are tracked under Homebrew Apps to avoid duplicates.
+Only tools detected on this Mac are shown. A manual Homebrew update can install a newer version than the one Orbit checked; npm, uv, and npm-installed Claude Code install the checked version (deprecated npm versions are skipped). Native and unrecognized Claude Code installs are checked read-only (update with `claude update`), and Homebrew cask Claude Code installs are tracked under Homebrew Apps to avoid duplicates.
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
 | `cooldownHours` | `24` | Waits this long before installing new releases (`0` = no wait). For Homebrew, the timer starts when Orbit first sees each update (`firstSeenHomebrewVersions`). |
 | `checkIntervalHours` | `12` | Background check frequency (clamped between `1` and `8760`) |
-| `autoUpgradeEnabled` | `false` | Automatically install eligible npm and uv updates after non-cancelled checks. Homebrew and Claude Code remain manual. |
+| `autoUpgradeEnabled` | `false` | Automatically install eligible npm and uv updates after completed checks. Homebrew and Claude Code remain manual. |
 | `manageHomebrew` / `manageHomebrewCasks` | `true` | Check Homebrew formulae / desktop apps (casks) |
-| `manageClaudeCode` / `manageNpmGlobal` / `manageUvTools` | `true` | Check Claude Code CLI (`npm`, native read-only, or via Homebrew Apps), global npm packages, and `uv` tools |
+| `manageClaudeCode` / `manageNpmGlobal` / `manageUvTools` | `true` | Check Claude Code CLI (`npm`, native/unknown read-only, or via Homebrew Apps), global npm packages, and `uv` tools |
 | `checkMacOSUpdates` | `true` | Check waiting macOS system updates |
 | `onlyOnACPower` | `true` | Defer scheduled checks and installs on battery |
 | `macOSReminderDays` | `5` | Days before warning/notifying about a waiting macOS update (notification throttle only advances when macOS permits delivery) |
-| `autoInitiateMacOSUpdate` | `false` | Auto-download waiting macOS updates during scheduled checks after reminder threshold (retries after 24 hours if a previous attempt failed) |
+| `autoInitiateMacOSUpdate` | `false` | Auto-download waiting macOS updates during scheduled checks after reminder threshold (throttles follow-up attempts for 24 hours after any download attempt starts) |
 
 ## Cleaner
 
-Cleaner supports only Claude Code temporary files (`$CLAUDE_CONFIG_DIR/debug` and `shell-snapshots`, defaulting to `~/.claude/debug` and `~/.claude/shell-snapshots`) and Cargo `.crate` archives (`$CARGO_HOME/registry/cache`, defaulting to `~/.cargo/registry/cache`, case-insensitive). Other cache targets and Xcode DerivedData from older versions are no longer cleaned, even if they remain selected in an older settings file. Their own tools may offer separate cleanup commands.
+Cleaner supports only Claude Code temporary files (`$CLAUDE_CONFIG_DIR/debug` and `shell-snapshots`, defaulting to `~/.claude/debug` and `~/.claude/shell-snapshots`) and Cargo `.crate` archives (`$CARGO_HOME/registry/cache`, defaulting to `~/.cargo/registry/cache`, case-insensitive). Environment overrides must be absolute paths starting with `/`. Other cache targets and Xcode DerivedData from older versions are no longer cleaned, even if they remain selected in an older settings file. Their own tools may offer separate cleanup commands.
 
-Turning **Automatic cleanup** on schedules recurring cleanup. Orbit filters supported files by modification date and skips detected running tools for the current user (failing closed if process detection fails). Scan results are estimates: files and cache folders are re-checked before removal. Trash is the default; switching to permanent deletion prompts for confirmation.
+Turning **Automatic cleanup** on schedules recurring cleanup. Orbit filters supported files by modification date and skips detected running tools for the current user (failing closed if process detection fails). Permanent deletion traverses and unlinks via `O_NOFOLLOW`/`openat`/`unlinkat`; Trash moves re-verify the pinned cache folder and file metadata before calling macOS Trash. Trash is the default; switching to permanent deletion prompts for confirmation.
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |

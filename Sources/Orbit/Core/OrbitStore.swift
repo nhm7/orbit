@@ -70,9 +70,9 @@ final class OrbitStore: ObservableObject {
         NotificationService.shared.onOpenSoftwareUpdate = { [weak self] in
             guard let self else { return }
             self.selectedSidebarItem = .tool(.upgrade)
-            self.updateDockIconVisibility(windowOpen: true)
-            self.onOpenMainWindow?()
-            NSApp.activate()
+            if let openMain = self.onOpenMainWindow {
+                openMain()
+            }
             self.upgrade.openMacOSSoftwareUpdateSettings()
         }
 
@@ -126,12 +126,12 @@ final class OrbitStore: ObservableObject {
         }
     }
 
-    func saveAndApply(_ tool: ToolID? = nil) {
+    func saveAndApply(_ tool: ToolID? = nil, preservePowerDeadline: Bool = false) {
         ConfigStore.save(config)
         if let tool {
-            applyService(tool)
+            applyService(tool, preservePowerDeadline: preservePowerDeadline)
         } else {
-            applyAllServices()
+            applyAllServices(preservePowerDeadline: preservePowerDeadline)
         }
     }
 
@@ -217,7 +217,11 @@ final class OrbitStore: ObservableObject {
 
     var hasAnyActiveTool: Bool {
         ToolID.allCases.contains { id in
-            id == .power ? (isEnabled(.power) && power.isAsserting) : isEnabled(id)
+            switch id {
+            case .power: return isEnabled(.power) && power.isAsserting
+            case .cloudSync: return isEnabled(.cloudSync) && cloudSync.isWatching
+            case .upgrade, .cleaner: return isEnabled(id)
+            }
         }
     }
 
@@ -231,11 +235,17 @@ final class OrbitStore: ObservableObject {
 
     /// Shared warning text for quitting via menu bar, Cmd-Q, or the Dock.
     func quitConfirmationMessage() -> String? {
-        guard hasAnyBusyTool || power.isAsserting else { return nil }
+        let busyTools = ToolID.allCases.filter { isBusy(for: $0) }.map(\.title)
+        guard !busyTools.isEmpty || power.isAsserting else { return nil }
         var reasons: [String] = []
-        if hasAnyBusyTool { reasons.append("A background task is currently running") }
-        if power.isAsserting { reasons.append("Keep Awake is active") }
-        return reasons.joined(separator: " and ") + ". Quitting stops it."
+        if !busyTools.isEmpty {
+            reasons.append("\(busyTools.joined(separator: ", ")) \(busyTools.count == 1 ? "is" : "are") currently running")
+        }
+        if power.isAsserting {
+            reasons.append("Keep Awake is active")
+        }
+        let pronoun = (reasons.count > 1 || busyTools.count > 1) ? "them" : "it"
+        return reasons.joined(separator: " and ") + ". Quitting stops \(pronoun)."
     }
 
     func shutdown() {

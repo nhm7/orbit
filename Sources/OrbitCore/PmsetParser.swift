@@ -21,6 +21,8 @@ public struct ParsedPmset: Equatable, Sendable {
         self.autoRestartOnPowerLoss = autoRestartOnPowerLoss
     }
 
+    private static let maxReasonableMinutes = 525_600 // 1 year
+
     fileprivate static func extractACSectionLines(from rawOutput: String) -> [String]? {
         let lines = rawOutput.split(whereSeparator: { $0.isNewline }).map(String.init)
         let loweredLines = lines.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
@@ -30,7 +32,8 @@ public struct ParsedPmset: Equatable, Sendable {
         var section: [String] = []
         for line in lines[(acIndex + 1)...] {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasSuffix(":") { break }
+            let isIndented = line.first?.isWhitespace == true
+            if !isIndented && trimmed.hasSuffix(":") { break }
             section.append(trimmed)
         }
         return section
@@ -61,15 +64,15 @@ public struct ParsedPmset: Equatable, Sendable {
             let value = String(parts[1])
             switch key {
             case "sleep":
-                if let mins = Int(value), mins >= 0 {
+                if let mins = Int(value), mins >= 0, mins <= maxReasonableMinutes {
                     result.sleepMinutes = mins == 0 ? "Never" : "\(mins) min"
                 }
             case "disksleep":
-                if let mins = Int(value), mins >= 0 {
+                if let mins = Int(value), mins >= 0, mins <= maxReasonableMinutes {
                     result.diskSleepMinutes = mins == 0 ? "Never" : "\(mins) min"
                 }
             case "displaysleep":
-                if let mins = Int(value), mins >= 0 {
+                if let mins = Int(value), mins >= 0, mins <= maxReasonableMinutes {
                     result.displaySleepMinutes = mins == 0 ? "Never" : "\(mins) min"
                 }
             case "womp":
