@@ -289,7 +289,7 @@ public struct SyncManifest: Codable, Equatable, Sendable {
             if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
                 for candidate in existing where candidate.lastPathComponent.hasPrefix(prefix) && candidate.pathExtension == "bak" {
                     if let existingData = try? Data(contentsOf: candidate), existingData == data {
-                        return candidate
+                        return dir.appendingPathComponent(candidate.lastPathComponent)
                     }
                 }
             }
