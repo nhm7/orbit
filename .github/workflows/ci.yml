@@ -74,10 +74,28 @@ jobs:
         run: swift --version
 
       - name: Run XCTest suite (OrbitCoreTests)
-        run: swift test
+        run: |
+          set -o pipefail
+          if ! swift test 2>&1 | tee /tmp/swift_test.log; then
+            SUMMARY="$({ grep -iE 'error:|XCTAssert|failed|fatal|undefined symbol|linker command failed' /tmp/swift_test.log || true; } | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            if [[ -z "$SUMMARY" ]]; then
+              SUMMARY="$(tail -n 15 /tmp/swift_test.log | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            fi
+            echo "::error title=macOS test/compile failed::${SUMMARY}"
+            exit 1
+          fi
 
       - name: Build release binary (arm64)
-        run: swift build -c release --arch arm64
+        run: |
+          set -o pipefail
+          if ! swift build -c release --arch arm64 2>&1 | tee /tmp/swift_build.log; then
+            SUMMARY="$({ grep -iE 'error:|failed|fatal|undefined symbol|linker command failed' /tmp/swift_build.log || true; } | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            if [[ -z "$SUMMARY" ]]; then
+              SUMMARY="$(tail -n 15 /tmp/swift_build.log | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            fi
+            echo "::error title=macOS release build failed::${SUMMARY}"
+            exit 1
+          fi
 
   release:
     name: Package, Release & Update Cask

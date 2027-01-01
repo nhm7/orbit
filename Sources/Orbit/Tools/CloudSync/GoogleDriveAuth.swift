@@ -411,9 +411,11 @@ final class GoogleDriveAuth: ObservableObject {
         let portBox = OSAllocatedUnfairLock<UInt16>(initialState: 0)
         let finishedBox = OSAllocatedUnfairLock<Bool>(initialState: false)
         let timeoutWork = OSAllocatedUnfairLock<DispatchWorkItem?>(initialState: nil)
-        let finishState = OSAllocatedUnfairLock<(cancelled: Bool, finish: (@Sendable (Result<(code: String, port: UInt16), Error>) -> Void)?)>(
-            initialState: (cancelled: false, finish: nil)
-        )
+        struct CallbackFinishState: Sendable {
+            var cancelled = false
+            var finish: (@Sendable (Result<(code: String, port: UInt16), Error>) -> Void)?
+        }
+        let finishState = OSAllocatedUnfairLock<CallbackFinishState>(initialState: CallbackFinishState())
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
