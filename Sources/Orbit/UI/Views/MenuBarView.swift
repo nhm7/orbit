@@ -18,6 +18,30 @@ struct MenuBarView: View {
             }
             .padding(.horizontal, 4)
 
+            if store.configReadOnlyMessage != nil {
+                Button {
+                    openMainWindow(tab: .settings)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "lock.trianglebadge.exclamationmark")
+                            .foregroundStyle(OrbitTheme.statusAmber)
+                            .accessibilityHidden(true)
+                        Text("Settings are read-only — changes won't be saved.")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(OrbitTheme.statusAmber)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(OrbitTheme.statusAmber.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens Settings to view details")
+            }
+
             if store.pinnedMenuBarTools.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("No tools selected for quick access")
@@ -79,7 +103,7 @@ struct MenuBarView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .help("Stops Keep Awake, Cloud Sync, Upgrades, and Cleaner. Permanent 24×7 macOS power settings stay active.")
+                .help("Stops Keep Awake, Cloud Sync, Upgrades, and Cleaner. Any 24×7 macOS power settings you enabled stay active.")
             }
             .padding(.horizontal, 4)
         }
@@ -140,8 +164,9 @@ private struct MenuBarToolRow: View {
                 .controlSize(.mini)
                 .labelsHidden()
                 .accessibilityLabel("\(tool.title): \(tool.activationLabel)")
+                .accessibilityHint(toggleHelp)
                 .help(toggleHelp)
-                Text(tool == .power ? (store.isEnabled(.power) ? "On" : "Off") : (store.isEnabled(tool) ? "Auto" : "Manual"))
+                Text(tool == .power ? (store.isEnabled(.power) ? "On" : "Off") : (store.isEnabled(tool) ? "Auto" : "Off"))
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
@@ -200,19 +225,24 @@ private struct MenuBarToolRow: View {
                summary.abortedMessage != nil || summary.errors > 0 {
                 return summary.compactDescription
             }
-            let mode = store.config.cloudSync.dryRun ? "Test mode" : "Live"
+            let currentDryRun = store.config.cloudSync.dryRun
+            let mode = currentDryRun ? "Test mode" : "Live"
             if !store.isEnabled(tool) {
                 switch rawHealth {
                 case .warning(let msg), .error(let msg): return msg
-                default: return "Off · \(mode)"
+                default:
+                    if let summary = store.cloudSync.lastSummary {
+                        return formattedCloudSyncSummary(summary, currentDryRun: currentDryRun, prefixWhenOff: true)
+                    }
+                    return "Off · \(mode)"
                 }
             }
             if case .warning(let msg) = rawHealth { return msg }
             if case .error(let msg) = rawHealth { return msg }
             if let summary = store.cloudSync.lastSummary {
-                return "\(mode) · \(summary.compactDescription)"
+                return formattedCloudSyncSummary(summary, currentDryRun: currentDryRun, prefixWhenOff: false)
             }
-            return store.config.cloudSync.dryRun ? rawHealth.label : "Live · \(rawHealth.label)"
+            return currentDryRun ? rawHealth.label : "Live · \(rawHealth.label)"
         case .power:
             guard store.isEnabled(tool) else {
                 switch rawHealth {
@@ -235,6 +265,22 @@ private struct MenuBarToolRow: View {
         }
     }
 
+    private func formattedCloudSyncSummary(_ summary: SyncSummary, currentDryRun: Bool, prefixWhenOff: Bool) -> String {
+        let modePrefix = prefixWhenOff ? "Off · " : ""
+        if summary.wasDryRun == currentDryRun {
+            if summary.wasDryRun {
+                return "\(modePrefix)\(summary.compactDescription)"
+            }
+            return "\(modePrefix)Live · \(summary.compactDescription)"
+        }
+        // User switched Test/Live mode after the last run; clarify which mode produced the summary.
+        let body = summary.wasDryRun
+            ? summary.compactDescription
+            : "Last live sync: \(summary.compactDescription)"
+        let currentMode = currentDryRun ? "Test mode" : "Live"
+        return "\(modePrefix)\(currentMode) · \(body)"
+    }
+
     private var hasEnabledUpgradeSource: Bool {
         let enabled = store.config.upgrade.enabledSourceIDs
         return store.upgrade.installedSources.contains { enabled.contains($0.rawValue) }
@@ -252,6 +298,15 @@ private struct MenuBarToolRow: View {
         ("4 hours", 240),
         ("8 hours", 480)
     ]
+
+    private var currentPowerPresetLabel: String {
+        guard store.isEnabled(.power) else { return "Off" }
+        let minutes = store.config.power.durationMinutes
+        if let match = Self.powerPresets.first(where: { $0.minutes == minutes }) {
+            return match.label
+        }
+        return "\(minutes) min"
+    }
 
     @ViewBuilder
     private var quickActionButton: some View {
@@ -343,6 +398,7 @@ private struct MenuBarToolRow: View {
             .fixedSize()
             .help("Start Keep Awake for a set duration")
             .accessibilityLabel("Keep Awake duration presets")
+            .accessibilityValue(currentPowerPresetLabel)
         }
     }
 }

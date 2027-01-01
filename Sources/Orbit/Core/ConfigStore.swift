@@ -11,14 +11,6 @@ enum ConfigStore {
     }
     private static let readOnlyState = OSAllocatedUnfairLock<ReadOnlyState>(initialState: ReadOnlyState())
 
-    static var readOnlyDueToFailedBackup: Bool {
-        readOnlyState.withLock { $0.failedBackup }
-    }
-
-    static var readOnlyDueToNewerVersion: Int? {
-        readOnlyState.withLock { $0.newerSchemaVersion }
-    }
-
     static var readOnlyMessage: String? {
         let state = readOnlyState.withLock { $0 }
         if state.failedBackup {
@@ -157,9 +149,12 @@ enum ConfigStore {
                 cfg.cleaner = cleaner
             }
             if !skipped.isEmpty {
-                let backupNote = backupUnreadableConfig(data: data)
-                let note = backupNote.map { " (backup: \($0))" } ?? ""
-                OrbitLogger.shared.log(.warning, category: "Config", "Recovered valid config sections and defaulted invalid fields (\(skipped.joined(separator: ", ")))\(note)")
+                if let backupName = backupUnreadableConfig(data: data) {
+                    OrbitLogger.shared.log(.warning, category: "Config", "Recovered valid config sections and defaulted invalid fields (\(skipped.joined(separator: ", "))) (backup: \(backupName))")
+                } else {
+                    readOnlyState.withLock { $0.failedBackup = true }
+                    OrbitLogger.shared.log(.error, category: "Config", "Recovered valid config sections (\(skipped.joined(separator: ", "))) but backup failed. Entering read-only mode to keep existing file untouched.")
+                }
             }
             return cfg
         } catch {
@@ -183,7 +178,25 @@ enum ConfigStore {
         }
     }
 
+    private static func ensureSafeSupportDirectory() -> Bool {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: supportDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let attrs = try fm.attributesOfItem(atPath: supportDirectory.path)
+            guard attrs[.type] as? FileAttributeType != .typeSymbolicLink else {
+                OrbitLogger.shared.log(.error, category: "Config", "Refusing to write inside a symbolic link Orbit support directory")
+                return false
+            }
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: supportDirectory.path)
+            return true
+        } catch {
+            OrbitLogger.shared.log(.error, category: "Config", "Failed to prepare support directory: \(error.localizedDescription)")
+            return false
+        }
+    }
+
     private static func backupUnreadableConfig(data: Data) -> String? {
+        guard ensureSafeSupportDirectory() else { return nil }
         let fm = FileManager.default
         var backupURL = supportDirectory.appendingPathComponent("config.json.bak")
         if fm.fileExists(atPath: backupURL.path) {
@@ -232,15 +245,8 @@ enum ConfigStore {
             OrbitLogger.shared.log(.warning, category: "Config", "Skipping config save so existing config.json is not overwritten")
             return false
         }
-        let fm = FileManager.default
+        guard ensureSafeSupportDirectory() else { return false }
         do {
-            try fm.createDirectory(at: supportDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let attrs = try fm.attributesOfItem(atPath: supportDirectory.path)
-            guard attrs[.type] as? FileAttributeType != .typeSymbolicLink else {
-                OrbitLogger.shared.log(.error, category: "Config", "Refusing to write config.json through a symbolic link directory")
-                return false
-            }
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: supportDirectory.path)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .custom { date, enc in

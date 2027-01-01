@@ -70,6 +70,7 @@ struct ToolHeaderView: View {
     @EnvironmentObject private var store: OrbitStore
     let tool: ToolID
     var explanation: String? = nil
+    var onToggleEnabled: ((Bool) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -117,7 +118,13 @@ struct ToolHeaderView: View {
     private var activationToggle: some View {
         Toggle(tool.activationLabel, isOn: Binding(
             get: { store.isEnabled(tool) },
-            set: { store.setEnabled($0, for: tool) }
+            set: { newValue in
+                if let onToggleEnabled {
+                    onToggleEnabled(newValue)
+                } else {
+                    store.setEnabled(newValue, for: tool)
+                }
+            }
         ))
         .toggleStyle(.switch)
         .help(store.isEnabled(tool) ? "Turn off \(tool.activationLabel.lowercased())" : "Turn on \(tool.activationLabel.lowercased())")
@@ -147,10 +154,13 @@ struct MenuBarPinToggle: View {
     @EnvironmentObject private var store: OrbitStore
     let tool: ToolID
 
-    private let hintText = "Adds a shortcut to the menu bar. Hiding it does not turn the tool off."
+    private let hintText = "Adds a shortcut to the Orbit menu. Hiding it does not turn the tool off."
 
     var body: some View {
-        HStack {
+        Toggle(isOn: Binding(
+            get: { store.isShownInMenuBar(tool) },
+            set: { store.setShowInMenuBar($0, for: tool) }
+        )) {
             VStack(alignment: .leading, spacing: 2) {
                 Label("Show in Orbit menu", systemImage: "menubar.rectangle")
                     .font(.subheadline.weight(.medium))
@@ -158,16 +168,11 @@ struct MenuBarPinToggle: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Spacer(minLength: 12)
-            Toggle("Show in Orbit menu", isOn: Binding(
-                get: { store.isShownInMenuBar(tool) },
-                set: { store.setShowInMenuBar($0, for: tool) }
-            ))
-            .toggleStyle(.switch)
-            .labelsHidden()
-            .accessibilityLabel("Show \(tool.title) in Orbit menu")
-            .accessibilityHint(hintText)
         }
+        .toggleStyle(.switch)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityLabel("Show \(tool.title) in Orbit menu")
+        .accessibilityHint(hintText)
     }
 }
 
@@ -223,7 +228,7 @@ enum ToolSummaryFormatter {
             }
         }
         if !parts.isEmpty {
-            if compact && failedCount == 0 && macLabel == nil && waiting > 0 {
+            if compact && failedCount == 0 && waiting > 0 {
                 parts.append("\(waiting) waiting")
             }
             return parts.joined(separator: " · ")
@@ -232,6 +237,9 @@ enum ToolSummaryFormatter {
         if case .warning(let msg) = rawHealth { return msg }
         if waiting > 0 {
             return compact ? "\(waiting) waiting" : "\(waiting) update\(waiting == 1 ? "" : "s") still in wait period."
+        }
+        if store.upgrade.lastCheckedAt != nil {
+            return "Up to date"
         }
         return compact ? (store.isEnabled(.upgrade) ? rawHealth.label : fallback) : fallback
     }
@@ -297,6 +305,9 @@ enum ToolSummaryFormatter {
         let bytes = selectedReports.reduce(Int64(0)) { $0 + $1.remainingBytes }
         if bytes > 0 {
             let formatted = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            if errorCount > 0 {
+                return "\(formatted) ready to clean · \(errorCount) error\(errorCount == 1 ? "" : "s")"
+            }
             return "\(formatted) ready to clean"
         }
         if errorCount > 0 {

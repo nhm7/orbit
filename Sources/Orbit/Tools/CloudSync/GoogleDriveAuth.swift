@@ -10,6 +10,7 @@ enum GoogleAuthError: LocalizedError, Sendable {
     case listenerFailed(String)
     case browserOpenFailed
     case cancelled
+    case timedOut
     case missingCode
     case tokenExchangeFailed(String)
     case keychainWriteFailed
@@ -25,7 +26,9 @@ enum GoogleAuthError: LocalizedError, Sendable {
         case .browserOpenFailed:
             return "Couldn't open your browser to sign in to Google."
         case .cancelled:
-            return "Sign-in was cancelled or timed out."
+            return "Sign-in was cancelled."
+        case .timedOut:
+            return "Google sign-in timed out. Try again."
         case .missingCode:
             return "Google didn't return a sign-in code."
         case .tokenExchangeFailed(let msg):
@@ -648,7 +651,7 @@ final class GoogleDriveAuth: ObservableObject {
                 }
 
                 let work = DispatchWorkItem {
-                    finish(.failure(GoogleAuthError.cancelled))
+                    finish(.failure(GoogleAuthError.timedOut))
                 }
                 timeoutWork.withLock { $0 = work }
                 activeTimeoutWork = work

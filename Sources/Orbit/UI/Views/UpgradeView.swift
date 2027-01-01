@@ -6,6 +6,7 @@ import OrbitCore
 struct UpgradeView: View {
     private enum UpgradeDialog {
         case autoUpgradeNoWait(removingCooldown: Bool)
+        case enableAutoChecksNoWait
         case installUpdates(ids: Set<String>, count: Int, message: String, configSnapshot: UpgradeConfig)
         case downloadMacOS(isMacOS: Bool)
 
@@ -13,6 +14,8 @@ struct UpgradeView: View {
             switch self {
             case .autoUpgradeNoWait(let removingCooldown):
                 return removingCooldown ? "Remove Wait Period for Automatic Updates?" : "Enable Automatic Updates With No Wait Period?"
+            case .enableAutoChecksNoWait:
+                return "Turn On Automatic Checks With No Wait Period?"
             case .installUpdates(_, let count, _, _):
                 return "Install \(count) Selected Update\(count == 1 ? "" : "s")?"
             case .downloadMacOS(let isMacOS):
@@ -100,7 +103,14 @@ struct UpgradeView: View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .upgrade,
-                explanation: "Checks supported apps and tools for updates. A waiting period gives new releases time to settle, but cannot guarantee they are trouble-free."
+                explanation: "Checks supported apps and tools for updates. A waiting period gives new releases time to settle, but cannot guarantee they are trouble-free.",
+                onToggleEnabled: { newValue in
+                    if newValue && store.config.upgrade.autoUpgradeEnabled && store.config.upgrade.cooldownHours < 1 {
+                        activeDialog = .enableAutoChecksNoWait
+                    } else {
+                        store.setEnabled(newValue, for: .upgrade)
+                    }
+                }
             )
 
             OrbitCard {
@@ -492,6 +502,11 @@ struct UpgradeView: View {
                     store.saveAndApply(.upgrade)
                 }
                 Button("Cancel", role: .cancel) {}
+            case .enableAutoChecksNoWait:
+                Button("Turn On Automatic Checks") {
+                    store.setEnabled(true, for: .upgrade)
+                }
+                Button("Cancel", role: .cancel) {}
             case .installUpdates(let ids, _, _, let configSnapshot):
                 Button("Install Updates") {
                     Task { await store.upgrade.upgradeEligible(config: configSnapshot, selectedIDs: ids, ignoreBattery: true) }
@@ -510,7 +525,7 @@ struct UpgradeView: View {
 
     private func dialogMessage(for dialog: UpgradeDialog) -> String {
         switch dialog {
-        case .autoUpgradeNoWait:
+        case .autoUpgradeNoWait, .enableAutoChecksNoWait:
             return "Ready npm and uv releases will install immediately during scheduled checks without waiting for new releases to settle."
         case .installUpdates(_, _, let message, _):
             return message

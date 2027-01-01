@@ -53,6 +53,16 @@ enum GoogleDriveAPIError: LocalizedError, Sendable {
     }
 }
 
+/// Wraps an upload failure with whether any file-content PUT request was attempted.
+struct DriveUploadError: LocalizedError, Sendable {
+    let underlying: any Error
+    let didAttemptBody: Bool
+
+    var errorDescription: String? {
+        underlying.localizedDescription
+    }
+}
+
 /// Zero-dependency Google Drive REST API v3 client using streaming URLSession transfers,
 /// query escaping, duplicate detection, 401 token refresh, retry/backoff, resumable HTTP 308 uploads, and safe path validation.
 enum GoogleDriveClient {
@@ -558,11 +568,13 @@ enum GoogleDriveClient {
         name: String,
         expectedParentID: String,
         expectedModified: Date,
+        expectedSize: Int64? = nil,
+        expectedMD5: String? = nil,
         accessToken: String,
         tokenRefresher: TokenRefresher?
     ) async throws {
         let encodedID = DriveHelpers.encodePathSegment(fileID)
-        guard let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(encodedID)?fields=trashed,modifiedTime,name,parents") else {
+        guard let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(encodedID)?fields=trashed,modifiedTime,name,parents,size,md5Checksum") else {
             throw GoogleDriveAPIError.invalidResponse
         }
         let data: Data
@@ -580,9 +592,21 @@ enum GoogleDriveClient {
         if let remoteName = json["name"] as? String, remoteName != name {
             throw GoogleDriveAPIError.remoteFileChanged(name)
         }
-        if expectedParentID != "root",
-           let parents = json["parents"] as? [String],
-           !parents.contains(expectedParentID) {
+        if expectedParentID != "root" {
+            guard let parents = json["parents"] as? [String],
+                  parents.contains(expectedParentID) else {
+                throw GoogleDriveAPIError.remoteFileChanged(name)
+            }
+        }
+        if let expectedSize,
+           let sizeStr = json["size"] as? String,
+           let remoteSize = Int64(sizeStr),
+           remoteSize != expectedSize {
+            throw GoogleDriveAPIError.remoteFileChanged(name)
+        }
+        if let expectedMD5, !expectedMD5.isEmpty,
+           let remoteMD5 = json["md5Checksum"] as? String, !remoteMD5.isEmpty,
+           remoteMD5.caseInsensitiveCompare(expectedMD5) != .orderedSame {
             throw GoogleDriveAPIError.remoteFileChanged(name)
         }
         guard let modStr = json["modifiedTime"] as? String,
@@ -688,6 +712,8 @@ enum GoogleDriveClient {
         existingFileID: String?,
         expectedRemoteName: String? = nil,
         expectedRemoteModified: Date? = nil,
+        expectedRemoteSize: Int64? = nil,
+        expectedRemoteMD5: String? = nil,
         modifiedTime: Date,
         accessToken: String,
         tokenProvider: TokenProvider? = nil,
@@ -701,6 +727,8 @@ enum GoogleDriveClient {
                 name: targetRemoteName,
                 expectedParentID: parentID,
                 expectedModified: expectedRemoteModified,
+                expectedSize: expectedRemoteSize,
+                expectedMD5: expectedRemoteMD5,
                 accessToken: currentToken(),
                 tokenRefresher: tokenRefresher
             )
@@ -740,21 +768,76 @@ enum GoogleDriveClient {
         let maxSessionRestarts = 1
 
         var sessionRestarts = 0
-        var sessionURL = try await startResumableSession(
-            initURL: initURL,
-            method: method,
-            metadata: metadata,
-            mimeType: mimeType,
-            totalSize: totalSize,
-            tokenProvider: currentToken,
-            tokenRefresher: tokenRefresher
-        )
+        var sessionURL: URL
+        do {
+            sessionURL = try await startResumableSession(
+                initURL: initURL,
+                method: method,
+                metadata: metadata,
+                mimeType: mimeType,
+                totalSize: totalSize,
+                tokenProvider: currentToken,
+                tokenRefresher: tokenRefresher
+            )
+        } catch {
+            throw DriveUploadError(underlying: error, didAttemptBody: false)
+        }
         var offset: Int64 = 0
         var consecutiveFailures = 0
         var probeOnly = false
         var uploadBodyAttempted = false
         var chunkHandle: FileHandle?
         defer { try? chunkHandle?.close() }
+
+        func restartSessionAfterExpiry() async throws -> URL {
+            guard sessionRestarts < maxSessionRestarts else {
+                throw DriveUploadError(
+                    underlying: GoogleDriveAPIError.httpError(410, "Upload session expired."),
+                    didAttemptBody: uploadBodyAttempted
+                )
+            }
+            if let existingFileID, let expectedRemoteModified {
+                do {
+                    try await verifyRemoteUnchanged(
+                        fileID: existingFileID,
+                        name: targetRemoteName,
+                        expectedParentID: parentID,
+                        expectedModified: expectedRemoteModified,
+                        expectedSize: expectedRemoteSize,
+                        expectedMD5: expectedRemoteMD5,
+                        accessToken: currentToken(),
+                        tokenRefresher: tokenRefresher
+                    )
+                } catch GoogleDriveAPIError.remoteFileChanged(let changedName) where uploadBodyAttempted {
+                    throw DriveUploadError(
+                        underlying: GoogleDriveAPIError.ambiguousUploadFailure(changedName),
+                        didAttemptBody: true
+                    )
+                } catch {
+                    throw DriveUploadError(underlying: error, didAttemptBody: uploadBodyAttempted)
+                }
+            } else if uploadBodyAttempted {
+                // Never start a second POST session for a new file after a PUT attempt; the first may have committed.
+                throw DriveUploadError(
+                    underlying: GoogleDriveAPIError.ambiguousUploadFailure(targetRemoteName),
+                    didAttemptBody: true
+                )
+            }
+            sessionRestarts += 1
+            do {
+                return try await startResumableSession(
+                    initURL: initURL,
+                    method: method,
+                    metadata: metadata,
+                    mimeType: mimeType,
+                    totalSize: totalSize,
+                    tokenProvider: currentToken,
+                    tokenRefresher: tokenRefresher
+                )
+            } catch {
+                throw DriveUploadError(underlying: error, didAttemptBody: uploadBodyAttempted)
+            }
+        }
 
         while true {
             try Task.checkCancellation()
@@ -778,28 +861,7 @@ enum GoogleDriveClient {
                             offset = max(0, probed)
                         }
                     case .expired:
-                        guard sessionRestarts < maxSessionRestarts else {
-                            throw GoogleDriveAPIError.httpError(410, "Upload session expired.")
-                        }
-                        if let existingFileID, let expectedRemoteModified {
-                            do {
-                                try await verifyRemoteUnchanged(
-                                    fileID: existingFileID,
-                                    name: targetRemoteName,
-                                    expectedParentID: parentID,
-                                    expectedModified: expectedRemoteModified,
-                                    accessToken: currentToken(),
-                                    tokenRefresher: tokenRefresher
-                                )
-                            } catch GoogleDriveAPIError.remoteFileChanged(let changedName) where uploadBodyAttempted {
-                                throw GoogleDriveAPIError.ambiguousUploadFailure(changedName)
-                            }
-                        }
-                        sessionRestarts += 1
-                        sessionURL = try await startResumableSession(
-                            initURL: initURL, method: method, metadata: metadata, mimeType: mimeType,
-                            totalSize: totalSize, tokenProvider: currentToken, tokenRefresher: tokenRefresher
-                        )
+                        sessionURL = try await restartSessionAfterExpiry()
                         offset = 0
                         consecutiveFailures = 0
                     case .retry(let delay):
@@ -849,15 +911,21 @@ enum GoogleDriveClient {
                     }
                     let len = Int(alignedLen)
                     let end = offset + alignedLen - 1
-                    if chunkHandle == nil {
-                        chunkHandle = try FileHandle(forReadingFrom: localURL)
-                    }
-                    guard let handle = chunkHandle else {
-                        throw GoogleDriveAPIError.localFileChanged
-                    }
-                    try handle.seek(toOffset: UInt64(offset))
-                    guard let chunk = try handle.read(upToCount: len), chunk.count == len else {
-                        throw GoogleDriveAPIError.localFileChanged
+                    let chunk: Data
+                    do {
+                        if chunkHandle == nil {
+                            chunkHandle = try FileHandle(forReadingFrom: localURL)
+                        }
+                        guard let handle = chunkHandle else {
+                            throw GoogleDriveAPIError.localFileChanged
+                        }
+                        try handle.seek(toOffset: UInt64(offset))
+                        guard let readData = try handle.read(upToCount: len), readData.count == len else {
+                            throw GoogleDriveAPIError.localFileChanged
+                        }
+                        chunk = readData
+                    } catch {
+                        throw DriveUploadError(underlying: error, didAttemptBody: uploadBodyAttempted)
                     }
                     var chunkRequest = URLRequest(url: sessionURL)
                     chunkRequest.httpMethod = "PUT"
@@ -933,25 +1001,7 @@ enum GoogleDriveClient {
                 continue
             }
             if (resultHTTP.statusCode == 404 || resultHTTP.statusCode == 410), sessionRestarts < maxSessionRestarts {
-                if let existingFileID, let expectedRemoteModified {
-                    do {
-                        try await verifyRemoteUnchanged(
-                            fileID: existingFileID,
-                            name: targetRemoteName,
-                            expectedParentID: parentID,
-                            expectedModified: expectedRemoteModified,
-                            accessToken: currentToken(),
-                            tokenRefresher: tokenRefresher
-                        )
-                    } catch GoogleDriveAPIError.remoteFileChanged(let changedName) where uploadBodyAttempted {
-                        throw GoogleDriveAPIError.ambiguousUploadFailure(changedName)
-                    }
-                }
-                sessionRestarts += 1
-                sessionURL = try await startResumableSession(
-                    initURL: initURL, method: method, metadata: metadata, mimeType: mimeType,
-                    totalSize: totalSize, tokenProvider: currentToken, tokenRefresher: tokenRefresher
-                )
+                sessionURL = try await restartSessionAfterExpiry()
                 offset = 0
                 consecutiveFailures = 0
                 continue
@@ -1105,6 +1155,9 @@ enum GoogleDriveClient {
     }
 
     static func isCancellationError(_ error: Error) -> Bool {
+        if let uploadError = error as? DriveUploadError {
+            return isCancellationError(uploadError.underlying)
+        }
         if error is CancellationError || Task.isCancelled {
             return true
         }

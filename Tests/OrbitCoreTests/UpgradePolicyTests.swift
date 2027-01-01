@@ -358,4 +358,43 @@ final class UpgradePolicyTests: XCTestCase {
         XCTAssertFalse(UpgradePolicy.isSafeVersion("+1.2.3"))
         XCTAssertEqual(UpgradePolicy.compareVersions("+1.2.3", "1.2.3"), -1)
     }
+
+    func testParseUvToolListSkipsHeadersWithoutDroppingPreviousTool() {
+        let output = """
+        No tools installed
+        warning: something deprecated
+        foo v1.0.0
+        - foo
+        bar v2.0.0 (editable)
+        - bar
+        with: pydantic
+        ruff[extra] v0.9.1
+        - ruff
+        baz v3.0.0 [with: click]
+        - baz
+        qux v1.2.0
+        - qux
+        [with: requests]
+        httpie v3.2.4
+        - httpie
+        """
+        let parsed = UpgradePolicy.parseUvToolList(from: output)
+        XCTAssertEqual(parsed.count, 2)
+        XCTAssertEqual(parsed[0].name, "foo")
+        XCTAssertEqual(parsed[0].spec, "foo")
+        XCTAssertEqual(parsed[0].version, "1.0.0")
+        XCTAssertEqual(parsed[1].name, "httpie")
+        XCTAssertEqual(parsed[1].spec, "httpie")
+        XCTAssertEqual(parsed[1].version, "3.2.4")
+
+        XCTAssertEqual(UpgradePolicy.compareVersions("0!1.0.0", "1.0.0"), 0)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3a1", "1.2.3a1.post1"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3,1.2", "1.2.3,1.10"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.2.3_1", "1.2.3"), 1)
+        XCTAssertEqual(
+            UpgradePolicy.evaluateCooldown(publishedAt: baseDate.addingTimeInterval(3600), cooldownHours: 0, now: baseDate),
+            .eligible
+        )
+        XCTAssertEqual(UpgradePolicy.parseMacOSUpdateLabels(from: "* Label:   \n* Label: macOS Tahoe 26.2\n* Label: Command Line Tools"), ["macOS Tahoe 26.2", "Command Line Tools"])
+    }
 }

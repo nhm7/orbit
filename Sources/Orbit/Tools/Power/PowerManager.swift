@@ -463,33 +463,39 @@ final class PowerManager: ObservableObject {
         let script = "do shell script \"\(command)\" with administrator privileges"
         let result = await ProcessRunner.run("/usr/bin/osascript", arguments: ["-e", script], timeout: 180)
         if result.succeeded {
-            var backupSaveFailed = false
+            var saveFailed = false
             if let pendingBackup {
                 activeConfig.previousACSnapshot = pendingBackup
                 savedACSnapshot = pendingBackup
                 if onConfigPersist?(activeConfig) == false {
-                    backupSaveFailed = true
+                    saveFailed = true
                 }
             } else if restoringSnapshot || clearingCorruptSnapshot {
                 activeConfig.previousACSnapshot = nil
                 savedACSnapshot = nil
-                _ = onConfigPersist?(activeConfig)
+                if onConfigPersist?(activeConfig) == false {
+                    saveFailed = true
+                }
             }
             await refreshSystemPowerSnapshot()
             let msg: String
             if alwaysOn {
-                msg = backupSaveFailed
+                msg = saveFailed
                     ? "24×7 settings turned on, but Orbit couldn't save the backup to config.json."
                     : "24×7 settings turned on for supported plugged-in power keys."
             } else if restoringSnapshot {
-                msg = "Restored your previous plugged-in power settings."
+                msg = saveFailed
+                    ? "Restored your previous plugged-in power settings, but Orbit couldn't clear the saved backup in config.json."
+                    : "Restored your previous plugged-in power settings."
             } else {
-                msg = "Suggested plugged-in power defaults applied."
+                msg = saveFailed
+                    ? "Suggested plugged-in power defaults applied, but Orbit couldn't clear the saved backup in config.json."
+                    : "Suggested plugged-in power defaults applied."
             }
-            systemProfileIsError = backupSaveFailed
+            systemProfileIsError = saveFailed
             systemProfileWasCancelled = false
             systemProfileFeedback = msg
-            OrbitLogger.shared.log(backupSaveFailed ? .warning : .info, category: "Keep Awake", msg)
+            OrbitLogger.shared.log(saveFailed ? .warning : .info, category: "Keep Awake", msg)
         } else if result.stderr == "Command cancelled"
                     || result.stderr.contains("(-128)")
                     || result.stderr.localizedCaseInsensitiveContains("user canceled")

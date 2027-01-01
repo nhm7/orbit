@@ -113,7 +113,13 @@ struct SyncSummary: Equatable, Sendable {
     var skippedCount: Int = 0
     var errors: Int = 0
     var wasDryRun: Bool = false
+    var wasCancelled: Bool = false
     var abortedMessage: String?
+
+    mutating func markCancelled() {
+        wasCancelled = true
+        abortedMessage = "Sync cancelled."
+    }
 
     var totalChanges: Int {
         copiedToICloud + copiedToGoogle
@@ -203,6 +209,8 @@ final class CloudSyncService: ObservableObject {
     @Published private(set) var isWatching = false
     @Published private(set) var iCloudFolderValid = false
     @Published private(set) var iCloudFolderChecked = false
+    @Published private(set) var isEntireICloudDrive = false
+    @Published private(set) var friendlyICloudDisplayName = ""
 
     let auth = GoogleDriveAuth()
     var onChangePageTokenUpdate: ((String?) -> Void)?
@@ -216,6 +224,7 @@ final class CloudSyncService: ObservableObject {
     private var isEnabled = false
     private var pendingLocalChanges = false
     private var retryPending = false
+    private var lastApplySkippedInitialSync = false
     private var configurationGeneration: UInt64 = 0
     private var watcherGeneration: UInt64 = 0
     private var lastKnownLoginGeneration: UInt64?
@@ -263,21 +272,49 @@ final class CloudSyncService: ObservableObject {
         return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
     }
 
+    private func applyICloudMetadata(path: String, valid: Bool, isAll: Bool, displayName: String) {
+        if iCloudFolderValid != valid { iCloudFolderValid = valid }
+        if !iCloudFolderChecked { iCloudFolderChecked = true }
+        if isEntireICloudDrive != isAll { isEntireICloudDrive = isAll }
+        if friendlyICloudDisplayName != displayName { friendlyICloudDisplayName = displayName }
+        lastCheckedICloudPath = path
+    }
+
     func refreshICloudFolderValidity(path: String? = nil) {
         let targetPath = path ?? activeConfig.iCloudDrivePath
         lastCheckedICloudPath = targetPath
         guard !targetPath.isEmpty else {
-            iCloudFolderValid = false
-            iCloudFolderChecked = true
+            applyICloudMetadata(path: targetPath, valid: false, isAll: false, displayName: "")
             return
         }
         Task.detached(priority: .utility) { [weak self] in
             let valid = CloudSyncService.isValidDirectory(atPath: targetPath)
+            let isAll = valid && DriveHelpers.isEntireICloudDrive(path: targetPath)
+            let displayName = DriveHelpers.friendlyICloudDisplayName(for: targetPath)
             await MainActor.run {
                 guard let self, self.lastCheckedICloudPath == targetPath else { return }
-                self.iCloudFolderValid = valid
-                self.iCloudFolderChecked = true
+                let becameValid = !self.iCloudFolderValid && valid
+                self.applyICloudMetadata(path: targetPath, valid: valid, isAll: isAll, displayName: displayName)
+                if becameValid && targetPath == self.activeConfig.iCloudDrivePath && self.isEnabled && self.auth.isSignedIn && !self.isWatching {
+                    self.startWatching(path: targetPath, excludes: self.activeConfig.excludePatterns)
+                    if self.isWatching {
+                        self.retryPending = true
+                        if !self.isSyncing {
+                            self.health = .active(self.activeConfig.dryRun ? "Test mode" : "Watching")
+                        }
+                        self.scheduleDebouncedSync(bypassSuppression: true)
+                    } else {
+                        self.health = .warning("Watch failed")
+                    }
+                }
             }
+        }
+    }
+
+    func handleSystemWake() {
+        guard isEnabled, auth.isSignedIn, iCloudFolderValid, !isSyncing else { return }
+        Task { [weak self] in
+            await self?.pollRemoteChangesAndSync()
         }
     }
 
@@ -314,6 +351,7 @@ final class CloudSyncService: ObservableObject {
         let wasWatching = isWatching
         let invalidateRun = configurationChanged || !enabled || !auth.isSignedIn
         if invalidateRun {
+            lastApplySkippedInitialSync = skipInitialSync
             configurationGeneration &+= 1
             syncTask?.cancel()
         }
@@ -329,11 +367,14 @@ final class CloudSyncService: ObservableObject {
         let pathChanged = activeConfig.iCloudDrivePath != nextConfig.iCloudDrivePath
         activeConfig = nextConfig
         isEnabled = enabled
+        let dirValid: Bool
         if pathChanged || !iCloudFolderChecked {
-            lastCheckedICloudPath = config.iCloudDrivePath
-            let valid = Self.isValidDirectory(atPath: config.iCloudDrivePath)
-            iCloudFolderValid = valid
-            iCloudFolderChecked = true
+            dirValid = Self.isValidDirectory(atPath: config.iCloudDrivePath)
+            let isAll = dirValid && DriveHelpers.isEntireICloudDrive(path: config.iCloudDrivePath)
+            let displayName = config.iCloudDrivePath.isEmpty ? "" : DriveHelpers.friendlyICloudDisplayName(for: config.iCloudDrivePath)
+            applyICloudMetadata(path: config.iCloudDrivePath, valid: dirValid, isAll: isAll, displayName: displayName)
+        } else {
+            dirValid = iCloudFolderValid
         }
 
         guard enabled else {
@@ -349,11 +390,13 @@ final class CloudSyncService: ObservableObject {
             return
         }
 
-        let dirValid = Self.isValidDirectory(atPath: config.iCloudDrivePath)
-        iCloudFolderValid = dirValid
-        iCloudFolderChecked = true
-        lastCheckedICloudPath = config.iCloudDrivePath
-        guard dirValid else {
+        let effectiveDirValid = (!pathChanged && iCloudFolderChecked) ? Self.isValidDirectory(atPath: config.iCloudDrivePath) : dirValid
+        if effectiveDirValid != iCloudFolderValid {
+            let isAll = effectiveDirValid && DriveHelpers.isEntireICloudDrive(path: config.iCloudDrivePath)
+            let displayName = config.iCloudDrivePath.isEmpty ? "" : DriveHelpers.friendlyICloudDisplayName(for: config.iCloudDrivePath)
+            applyICloudMetadata(path: config.iCloudDrivePath, valid: effectiveDirValid, isAll: isAll, displayName: displayName)
+        }
+        guard effectiveDirValid else {
             stopWatching()
             health = .warning("Choose iCloud folder")
             return
@@ -538,7 +581,9 @@ final class CloudSyncService: ObservableObject {
     func syncNow(overrideConfig: CloudSyncConfig? = nil) async {
         let cfg = overrideConfig ?? activeConfig
         guard !isSyncing else {
-            pendingLocalChanges = true
+            if !cfg.dryRun {
+                pendingLocalChanges = true
+            }
             return
         }
 
@@ -550,9 +595,9 @@ final class CloudSyncService: ObservableObject {
 
         let dirValid = Self.isValidDirectory(atPath: cfg.iCloudDrivePath)
         if cfg.iCloudDrivePath == activeConfig.iCloudDrivePath {
-            iCloudFolderValid = dirValid
-            iCloudFolderChecked = true
-            lastCheckedICloudPath = cfg.iCloudDrivePath
+            let isAll = dirValid && DriveHelpers.isEntireICloudDrive(path: cfg.iCloudDrivePath)
+            let displayName = cfg.iCloudDrivePath.isEmpty ? "" : DriveHelpers.friendlyICloudDisplayName(for: cfg.iCloudDrivePath)
+            applyICloudMetadata(path: cfg.iCloudDrivePath, valid: dirValid, isAll: isAll, displayName: displayName)
         }
         guard dirValid else {
             lastSummary = SyncSummary(wasDryRun: cfg.dryRun, abortedMessage: "Choose an iCloud Drive folder first.")
@@ -572,9 +617,14 @@ final class CloudSyncService: ObservableObject {
             do {
                 initialToken = try await authRef.validAccessToken()
             } catch {
-                let message = GoogleDriveClient.isCancellationError(error) ? "Sync cancelled." : error.localizedDescription
+                var aborted = SyncSummary(wasDryRun: cfg.dryRun)
+                if GoogleDriveClient.isCancellationError(error) {
+                    aborted.markCancelled()
+                } else {
+                    aborted.abortedMessage = error.localizedDescription
+                }
                 self.finishSync(
-                    summary: SyncSummary(wasDryRun: cfg.dryRun, abortedMessage: message),
+                    summary: aborted,
                     cfg: cfg,
                     accountKey: authRef.accountID ?? authRef.accountEmail?.lowercased(),
                     preSyncToken: nil,
@@ -592,8 +642,10 @@ final class CloudSyncService: ObservableObject {
             let accountKey = accountID ?? accountEmail?.lowercased()
 
             if Task.isCancelled {
+                var aborted = SyncSummary(wasDryRun: cfg.dryRun)
+                aborted.markCancelled()
                 self.finishSync(
-                    summary: SyncSummary(wasDryRun: cfg.dryRun, abortedMessage: "Sync cancelled."),
+                    summary: aborted,
                     cfg: cfg,
                     accountKey: accountKey,
                     preSyncToken: nil,
@@ -608,10 +660,34 @@ final class CloudSyncService: ObservableObject {
             let tokenCtx = authRef.makeTokenContext(initialToken: initialToken)
 
             // Capture Changes API token BEFORE listing so edits made during sync are never lost.
-            let preSyncToken = try? await GoogleDriveClient.getStartPageToken(
-                accessToken: tokenCtx.provider(),
-                tokenRefresher: tokenCtx.refresher
-            )
+            let preSyncToken: String?
+            do {
+                preSyncToken = try await GoogleDriveClient.getStartPageToken(
+                    accessToken: tokenCtx.provider(),
+                    tokenRefresher: tokenCtx.refresher
+                )
+            } catch {
+                if !authRef.isSignedIn || authGeneration != authRef.sessionGeneration || GoogleDriveClient.isCancellationError(error) {
+                    var aborted = SyncSummary(wasDryRun: cfg.dryRun)
+                    if GoogleDriveClient.isCancellationError(error) {
+                        aborted.markCancelled()
+                    } else {
+                        aborted.abortedMessage = error.localizedDescription
+                    }
+                    self.finishSync(
+                        summary: aborted,
+                        cfg: cfg,
+                        accountKey: accountKey,
+                        preSyncToken: nil,
+                        updatedManifest: nil,
+                        discoveredFolderIDs: nil,
+                        generation: generation,
+                        authGeneration: authGeneration
+                    )
+                    return
+                }
+                preSyncToken = nil
+            }
 
             // Run directly inside syncTask (not Task.detached) so cancelSync() and stop() propagate cancellation.
             let (summary, failureLogs, updatedManifest, discoveredFolderIDs) = await Self.performAPISync(
@@ -664,23 +740,29 @@ final class CloudSyncService: ObservableObject {
         // Never publish progress, manifest, or Drive cursor from an obsolete folder pair or account session.
         guard generation == configurationGeneration && authGeneration == auth.sessionGeneration else {
             pendingLocalChanges = false
+            let skipFollowUp = lastApplySkippedInitialSync
+            lastApplySkippedInitialSync = false
             if !isEnabled {
                 health = .off
             } else if !auth.isSignedIn {
+                stopWatching()
+                lastSummary = SyncSummary(wasDryRun: cfg.dryRun, abortedMessage: "Google Drive sign-in expired. Sign in again.")
                 health = .warning("Sign in needed")
             } else if isWatching {
                 retryPending = true
                 health = .active(activeConfig.dryRun ? "Test mode" : "Watching")
-                scheduleDebouncedSync(bypassSuppression: true)
+                if !skipFollowUp {
+                    scheduleDebouncedSync(bypassSuppression: true)
+                }
             }
             return
         }
         var summary = result
         // URLSession can report cancellation as an error other than CancellationError.
         if Task.isCancelled {
-            summary.abortedMessage = "Sync cancelled."
+            summary.markCancelled()
         }
-        let wasCancelled = summary.abortedMessage == "Sync cancelled."
+        let wasCancelled = summary.wasCancelled
         let configMatches = activeConfig.googleDriveFolderID == cfg.googleDriveFolderID
             && activeConfig.iCloudDrivePath == cfg.iCloudDrivePath
         let rulesMatch = configMatches
@@ -731,6 +813,7 @@ final class CloudSyncService: ObservableObject {
         }
 
         if !auth.isSignedIn {
+            stopWatching()
             health = .warning("Sign in needed")
         } else if !wasCancelled && (summary.abortedMessage != nil || summary.errors > 0) {
             health = .warning(summary.abortedMessage != nil ? "Paused" : "Sync errors")
@@ -968,7 +1051,7 @@ final class CloudSyncService: ObservableObject {
 
         let localScan = scanLocalDirectory(root: localRoot, excludes: config.excludePatterns)
         if localScan.cancelled {
-            summary.abortedMessage = "Sync cancelled."
+            summary.markCancelled()
             return (summary, logs, nil, nil)
         }
         if localScan.hadError {
@@ -994,7 +1077,7 @@ final class CloudSyncService: ObservableObject {
             nativePaths = tree.nativePaths
         } catch {
             if GoogleDriveClient.isCancellationError(error) {
-                summary.abortedMessage = "Sync cancelled."
+                summary.markCancelled()
                 return (summary, logs, nil, nil)
             }
             summary.abortedMessage = error.localizedDescription
@@ -1002,7 +1085,7 @@ final class CloudSyncService: ObservableObject {
         }
 
         if Task.isCancelled {
-            summary.abortedMessage = "Sync cancelled."
+            summary.markCancelled()
             return (summary, logs, nil, nil)
         }
 
@@ -1096,7 +1179,14 @@ final class CloudSyncService: ObservableObject {
         }
 
         func isProvablyPreCommitUploadError(_ error: Error) -> Bool {
-            guard let apiErr = error as? GoogleDriveAPIError else { return false }
+            let inner: Error
+            if let uploadErr = error as? DriveUploadError {
+                if !uploadErr.didAttemptBody { return true }
+                inner = uploadErr.underlying
+            } else {
+                inner = error
+            }
+            guard let apiErr = inner as? GoogleDriveAPIError else { return false }
             switch apiErr {
             case .localFileChanged, .remoteFileChanged, .unsafePath:
                 return true
@@ -1115,7 +1205,7 @@ final class CloudSyncService: ObservableObject {
 
         for canonicalKey in allCanonicalKeys.sorted() {
             if Task.isCancelled {
-                summary.abortedMessage = "Sync cancelled."
+                summary.markCancelled()
                 break
             }
 
@@ -1176,7 +1266,7 @@ final class CloudSyncService: ObservableObject {
                         )
                     } catch {
                         if GoogleDriveClient.isCancellationError(error) {
-                            summary.abortedMessage = "Sync cancelled."
+                            summary.markCancelled()
                             return (summary, logs, makePartialCancelManifest(), nil)
                         }
                         if let baseline { nextEntries[canonicalKey] = baseline }
@@ -1227,7 +1317,7 @@ final class CloudSyncService: ObservableObject {
                         }
                     } catch {
                         if GoogleDriveClient.isCancellationError(error) {
-                            summary.abortedMessage = "Sync cancelled."
+                            summary.markCancelled()
                             return (summary, logs, makePartialCancelManifest(), nil)
                         }
                         if let baseline { nextEntries[canonicalKey] = baseline }
@@ -1252,11 +1342,14 @@ final class CloudSyncService: ObservableObject {
                 if r.size == l.size, let remoteMD5 = r.md5Checksum, !remoteMD5.isEmpty {
                     let localMD5 = GoogleDriveClient.computeMD5(of: l.url)
                     if Task.isCancelled {
-                        summary.abortedMessage = "Sync cancelled."
+                        summary.markCancelled()
                         return (summary, logs, makePartialCancelManifest(), nil)
                     }
                     if localMD5 == nil {
-                        logs.append("Could not read checksum for \(key); comparing safely without MD5")
+                        if let baseline { nextEntries[canonicalKey] = baseline }
+                        summary.errors += 1
+                        logs.append("Could not read checksum for \(key); skipped to avoid saving an unverified sync baseline")
+                        continue
                     }
                     computedLocalMD5 = localMD5
                     md5Matches = localMD5.map { $0.caseInsensitiveCompare(remoteMD5) == .orderedSame }
@@ -1324,7 +1417,7 @@ final class CloudSyncService: ObservableObject {
                         summary.conflictsPreserved += 1
                     } catch {
                         if GoogleDriveClient.isCancellationError(error) {
-                            summary.abortedMessage = "Sync cancelled."
+                            summary.markCancelled()
                             return (summary, logs, makePartialCancelManifest(), nil)
                         }
                         if let baseline { nextEntries[canonicalKey] = baseline }
@@ -1359,7 +1452,7 @@ final class CloudSyncService: ObservableObject {
                             try? fm.removeItem(at: conflictURL)
                             summary.conflictsPreserved = max(0, summary.conflictsPreserved - 1)
                             if GoogleDriveClient.isCancellationError(error) {
-                                summary.abortedMessage = "Sync cancelled."
+                                summary.markCancelled()
                                 return (summary, logs, makePartialCancelManifest(), nil)
                             }
                             if let baseline { nextEntries[canonicalKey] = baseline }
@@ -1374,6 +1467,8 @@ final class CloudSyncService: ObservableObject {
                                 existingFileID: r.id,
                                 existingRemoteName: r.name,
                                 expectedRemoteModified: r.modifiedTime,
+                                expectedRemoteSize: r.size,
+                                expectedRemoteMD5: r.md5Checksum,
                                 tokenProvider: tokenProvider,
                                 tokenRefresher: tokenRefresher,
                                 logs: &logs
@@ -1396,7 +1491,7 @@ final class CloudSyncService: ObservableObject {
                                 summary.conflictsPreserved = max(0, summary.conflictsPreserved - 1)
                             }
                             if GoogleDriveClient.isCancellationError(error) {
-                                summary.abortedMessage = "Sync cancelled."
+                                summary.markCancelled()
                                 return (summary, logs, makePartialCancelManifest(), nil)
                             }
                             if let baseline { nextEntries[canonicalKey] = baseline }
@@ -1433,7 +1528,7 @@ final class CloudSyncService: ObservableObject {
                         )
                     } catch {
                         if GoogleDriveClient.isCancellationError(error) {
-                            summary.abortedMessage = "Sync cancelled."
+                            summary.markCancelled()
                             return (summary, logs, makePartialCancelManifest(), nil)
                         }
                         if let baseline { nextEntries[canonicalKey] = baseline }
@@ -1453,6 +1548,8 @@ final class CloudSyncService: ObservableObject {
                             existingFileID: r.id,
                             existingRemoteName: r.name,
                             expectedRemoteModified: r.modifiedTime,
+                            expectedRemoteSize: r.size,
+                            expectedRemoteMD5: r.md5Checksum,
                             tokenProvider: tokenProvider,
                             tokenRefresher: tokenRefresher,
                             logs: &logs
@@ -1470,7 +1567,7 @@ final class CloudSyncService: ObservableObject {
                         )
                     } catch {
                         if GoogleDriveClient.isCancellationError(error) {
-                            summary.abortedMessage = "Sync cancelled."
+                            summary.markCancelled()
                             return (summary, logs, makePartialCancelManifest(), nil)
                         }
                         if let baseline { nextEntries[canonicalKey] = baseline }
@@ -1497,7 +1594,7 @@ final class CloudSyncService: ObservableObject {
                     entries: nextEntries
                 )
                 outFolders = discoveredFolderIDs
-            } else if summary.abortedMessage == "Sync cancelled." {
+            } else if summary.wasCancelled {
                 updatedManifest = makePartialCancelManifest()
                 outFolders = nil
             } else {
@@ -1518,6 +1615,8 @@ final class CloudSyncService: ObservableObject {
         existingFileID: String?,
         existingRemoteName: String? = nil,
         expectedRemoteModified: Date?,
+        expectedRemoteSize: Int64? = nil,
+        expectedRemoteMD5: String? = nil,
         tokenProvider: @escaping GoogleDriveClient.TokenProvider,
         tokenRefresher: @escaping GoogleDriveClient.TokenRefresher,
         logs: inout [String]
@@ -1544,6 +1643,8 @@ final class CloudSyncService: ObservableObject {
             existingFileID: existingFileID,
             expectedRemoteName: existingRemoteName,
             expectedRemoteModified: expectedRemoteModified,
+            expectedRemoteSize: expectedRemoteSize,
+            expectedRemoteMD5: expectedRemoteMD5,
             modifiedTime: local.modificationDate,
             accessToken: tokenProvider(),
             tokenProvider: tokenProvider,

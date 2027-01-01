@@ -201,6 +201,7 @@ struct PowerView: View {
                             metricBox("Restart after power cut", store.power.pmsetSnapshot.autoRestartOnPowerLoss)
                         }
 
+                        let readOnlyBlocksBackup = store.configReadOnlyMessage != nil && !store.power.canRestoreSavedACSnapshot
                         HStack(spacing: 10) {
                             Button {
                                 activeDialog = .alwaysOn
@@ -216,7 +217,8 @@ struct PowerView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(OrbitTheme.powerButtonTint)
-                            .disabled(store.power.isApplyingSystemProfile)
+                            .disabled(store.power.isApplyingSystemProfile || readOnlyBlocksBackup)
+                            .help(readOnlyBlocksBackup ? "Orbit can't save a backup while config.json is read-only." : "")
 
                             Button {
                                 activeDialog = .restore(

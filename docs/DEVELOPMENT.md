@@ -3,7 +3,8 @@
 ## Prerequisites
 
 - **macOS 26+ (Tahoe)** on **Apple Silicon (`arm64`)** with Xcode Command Line Tools (`xcode-select --install`) for building and running the app.
-- **Linux or macOS** with Python 3 and Ruby for running static/manifest validations (`swift test` runs whenever Swift is installed; GitHub Actions executes `swift test` on `macos-26`).
+- **Linux or macOS** with Python 3 and Ruby for running static/manifest validations (`swift test` runs whenever Swift 6.2+ is installed; GitHub Actions executes `swift test` on `macos-26`).
+- **Git with SHA-256 object format support** (`nhm7/orbit` uses SHA-256 object format, so CI workflows use direct `git fetch` checkout instead of `actions/checkout`).
 
 ## Running Local Tests
 
@@ -52,7 +53,7 @@ CI builds are ad-hoc signed (not notarized); on first launch from a direct downl
 - **`.github/workflows/ci.yml`** (`CI & Release`) runs under a shared concurrency group (`orbit-<ref>`). Outdated pull request runs are cancelled automatically (`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`), while `main` release runs run to completion (non-code pushes to `Casks/orbit.rb`, `README.md`, `docs/**`, `LICENSE`, and `.github/CODEOWNERS` are ignored via `paths-ignore`):
   1. `validate` (`ubuntu-latest`, `contents: read`): runs `./Scripts/test_local.sh`
   2. `macos` (`macos-26`, `contents: read`, needs `validate`): runs `swift test` and `swift build -c release --arch arm64`
-  3. `release` (`macos-26`, `contents: write`, `main` pushes only, needs `macos`): computes `0.1.<run_number>` (exported to Python via `env:`), fails closed on tag-fetch errors, skips auto-release if a higher `vX.Y.Z` tag already exists, uses a `YYYYMMDD.HHMMSS` UTC build number, packages `Orbit.app`, `.zip`, and `.dmg`, validates the SHA-256 checksum, publishes the GitHub Release via SHA-pinned `softprops/action-gh-release` (`fail_on_unmatched_files: true`), and updates `version` / `sha256` in `Casks/orbit.rb` (`[skip ci]`) via a depth-1 fetch/version-check/push retry loop
+  3. `release` (`macos-26`, `contents: write`, `main` pushes only, needs `macos`): computes `0.1.<run_number>` (exported to Python via `env:`), fails closed on tag-fetch errors, skips auto-release if a higher `vX.Y.Z` tag already exists, uses a `YYYYMMDD.HHMMSS` UTC build number, packages `Orbit.app`, `.zip`, and `.dmg`, checks the `.zip.sha256` checksum format, publishes the GitHub Release via SHA-pinned `softprops/action-gh-release` (`fail_on_unmatched_files: true`), and updates `version` / `sha256` in `Casks/orbit.rb` (`[skip ci]`) via a depth-1 fetch/version-check/push retry loop
 - **`.github/workflows/release.yml`** (`Manual Release`) is a `workflow_dispatch` override that fails explicitly if dispatched off `refs/heads/main`. It validates a strict `X.Y.Z` semver input newer than all existing tags, runs `./Scripts/test_local.sh` (with `SKIP_SWIFT_TEST=1`) followed by `swift test`, uses the same `YYYYMMDD.HHMMSS` UTC build number scheme, and shares the `orbit-refs/heads/main` concurrency group so it never collides with automatic releases.
 
 ## Manual Release Override

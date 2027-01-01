@@ -329,6 +329,41 @@ public enum UpgradePolicy {
         return (entry.name, entry.version)
     }
 
+    /// Parses full `uv tool list --show-extras --show-with` output while tracking skipped tool headers
+    /// so a `with:` line belonging to an editable/local/git tool never drops the previous valid tool.
+    public static func parseUvToolList(from stdout: String) -> [(name: String, spec: String, version: String)] {
+        var tools: [(name: String, spec: String, version: String)] = []
+        let lines = stdout.split(whereSeparator: { $0.isNewline }).map(String.init)
+        var skipPendingTool = false
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let lowered = trimmed.lowercased()
+            if lowered.hasPrefix("with:") || lowered.hasPrefix("[with:") {
+                if !tools.isEmpty && !skipPendingTool {
+                    tools.removeLast()
+                    skipPendingTool = true
+                }
+                continue
+            }
+            if trimmed.hasPrefix("-")
+                || lowered.hasPrefix("no tools installed")
+                || lowered.hasPrefix("warning:")
+                || lowered.hasPrefix("error:")
+                || lowered.hasPrefix("note:") {
+                continue
+            }
+            if let entry = parseUvToolEntry(rawLine) {
+                tools.append(entry)
+                skipPendingTool = false
+            } else {
+                // Unparseable header (e.g. editable/local/inline `[with: ...]`); associate trailing `with:` lines with it.
+                skipPendingTool = true
+            }
+        }
+        return tools
+    }
+
     /// Parses all pending update labels from `softwareupdate --list` output.
     public static func parseMacOSUpdateLabels(from stdout: String) -> [String] {
         let prefix = "* Label:"

@@ -18,7 +18,7 @@ final class OrbitStore: ObservableObject {
     @Published var cloudSyncDetectFeedback: String?
     @Published var cloudSyncShowMoreOptions: Bool = false
     @Published var cloudSyncShowOAuthSetup: Bool = false
-    @Published var cloudSyncDraftsLoaded: Bool = false
+    var cloudSyncDraftsLoaded: Bool = false
     @Published var powerShowPermanentSettings: Bool = false
     @Published var powerShowTerminalCommand: Bool = false
     @Published var cleanerShowMoreOptions: Bool = false
@@ -79,15 +79,20 @@ final class OrbitStore: ObservableObject {
         }
 
         upgrade.onConfigPersist = { [weak self] updated in
-            guard let self, self.config.upgrade != updated else { return }
+            guard let self else { return false }
+            if self.config.upgrade == updated { return true }
             self.config.upgrade = updated
-            ConfigStore.save(self.config)
+            return ConfigStore.save(self.config)
         }
 
-        upgrade.onItemsUpdated = { [weak self] _ in
+        upgrade.onItemsUpdated = { [weak self] _, succeededSources in
             guard let self else { return }
             let validIDs = Set(self.upgrade.installableEligibleItems.map(\.id))
-            self.deselectedUpgradeIDs.formIntersection(validIDs)
+            self.deselectedUpgradeIDs = self.deselectedUpgradeIDs.filter { id in
+                if validIDs.contains(id) { return true }
+                guard let source = UpgradeService.source(forItemID: id) else { return false }
+                return !succeededSources.contains(source)
+            }
         }
 
         upgrade.notificationsEnabledProvider = { [weak self] in
@@ -112,6 +117,7 @@ final class OrbitStore: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.refreshPowerSource()
+                self?.cloudSync.handleSystemWake()
             }
         }
 
@@ -155,11 +161,15 @@ final class OrbitStore: ObservableObject {
             guard !isBusy(for: .cloudSync),
                   cloudSync.auth.isSignedIn,
                   cloudSync.iCloudFolderValid else { return }
+            applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
             var previewConfig = config.cloudSync
             previewConfig.dryRun = true
             Task { await cloudSync.syncNow(overrideConfig: previewConfig) }
         case .tool(.power):
-            Task { await power.refreshSystemPowerSnapshot() }
+            refreshPowerSource()
+            if powerShowPermanentSettings {
+                Task { await power.refreshSystemPowerSnapshot() }
+            }
         case .tool(.upgrade):
             guard !isBusy(for: .upgrade) else { return }
             let enabled = config.upgrade.enabledSourceIDs
@@ -340,7 +350,7 @@ final class OrbitStore: ObservableObject {
             reasons.append("Keep Awake is active")
         }
         let pronoun = (reasons.count > 1 || busyTools.count > 1) ? "them" : "it"
-        let pmsetNote = power.isAsserting ? " Permanent 24×7 macOS power settings stay active." : ""
+        let pmsetNote = power.isAsserting ? " Any 24×7 macOS power settings you enabled stay active." : ""
         return reasons.joined(separator: " and ") + ". Quitting stops \(pronoun)." + pmsetNote
     }
 
@@ -357,7 +367,7 @@ final class OrbitStore: ObservableObject {
         power.stop()
         upgrade.stop()
         cleaner.stop()
-        ProcessRunner.terminateAllActive()
+        ProcessRunner.terminateAllActiveAndWait()
         OrbitLogger.shared.flush()
     }
 }

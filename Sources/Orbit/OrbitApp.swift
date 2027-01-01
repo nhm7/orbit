@@ -86,6 +86,16 @@ struct OrbitApp: App {
         }
     }
 
+    private var refreshMenuTitle: String {
+        switch store.selectedSidebarItem {
+        case .tool(.cloudSync): return "Test Cloud Sync"
+        case .tool(.power): return "Refresh Power Settings"
+        case .tool(.upgrade): return "Check for Updates"
+        case .tool(.cleaner): return "Scan Caches"
+        case .overview, .activity, .settings: return "Refresh Active View"
+        }
+    }
+
     var body: some Scene {
         Window("Orbit", id: "main") {
             MainWindowView()
@@ -128,7 +138,7 @@ struct OrbitApp: App {
                 Button("Settings") { store.requestOpenMainWindow(tab: .settings) }
                     .keyboardShortcut("7", modifiers: .command)
                 Divider()
-                Button(store.selectedSidebarItem == .tool(.cloudSync) ? "Preview Cloud Sync" : "Refresh Active View") {
+                Button(refreshMenuTitle) {
                     store.refreshActiveTool()
                 }
                 .keyboardShortcut("r", modifiers: .command)

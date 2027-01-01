@@ -86,6 +86,70 @@ enum ProcessRunner {
         }
     }
 
+    /// Terminates active process groups (including already-cancelled runs still exiting)
+    /// and waits synchronously up to `timeout` before escalating survivors to `SIGKILL`.
+    static func terminateAllActiveAndWait(timeout: TimeInterval = 1.5) {
+        let states = activeRuns.withLock { Array($0.values) }
+        guard !states.isEmpty else { return }
+
+        var pending: [(state: OSAllocatedUnfairLock<RunState>, pid: pid_t)] = []
+        for state in states {
+            let info = state.withLock { s -> (sendSigterm: Bool, pid: pid_t, exited: Bool) in
+                let shouldSend = !s.cancelled && !s.exited && s.pid > 0
+                if !s.exited { s.cancelled = true }
+                return (shouldSend, s.pid, s.exited)
+            }
+            if info.sendSigterm {
+                Darwin.kill(-info.pid, SIGTERM)
+            }
+            if info.pid > 0 && !info.exited {
+                pending.append((state, info.pid))
+            }
+        }
+        guard !pending.isEmpty else { return }
+
+        let safeTimeout = (timeout.isFinite && timeout > 0) ? timeout : 1.5
+        let deadline = Date().addingTimeInterval(safeTimeout)
+        while Date() < deadline {
+            pending = pending.compactMap { entry in
+                let snapshot = entry.state.withLock { ($0.pid, $0.exited) }
+                if snapshot.0 <= 0 || snapshot.1 { return nil }
+                return (entry.state, snapshot.0)
+            }
+            if pending.isEmpty { return }
+            usleep(20_000)
+        }
+
+        for entry in pending {
+            entry.state.withLock { s in
+                if s.pid > 0 && !s.exited {
+                    Darwin.kill(-s.pid, SIGKILL)
+                }
+            }
+        }
+    }
+
+    /// Ensures spawned pipe descriptors never alias stdin/stdout/stderr (0, 1, 2).
+    private static func relocatePipeFD(_ fd: Int32) -> Int32 {
+        guard fd >= 0, fd <= STDERR_FILENO else { return fd }
+        let duped = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1)
+        Darwin.close(fd)
+        return duped
+    }
+
+    private static func relocatePipePair(_ fds: inout [Int32]) -> Bool {
+        let r = relocatePipeFD(fds[0])
+        let w = relocatePipeFD(fds[1])
+        fds[0] = r
+        fds[1] = w
+        guard r > STDERR_FILENO, w > STDERR_FILENO else {
+            if r >= 0 { Darwin.close(r) }
+            if w >= 0 { Darwin.close(w) }
+            return false
+        }
+        return true
+    }
+
     private static func terminateProcessGroup(state: OSAllocatedUnfairLock<RunState>) {
         let pid = state.withLock { s -> pid_t in
             guard s.pid > 0, !s.exited else { return 0 }
@@ -229,10 +293,19 @@ enum ProcessRunner {
                         continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not create stdout pipe (errno \(errno))"))
                         return
                     }
+                    guard relocatePipePair(&outFDs) else {
+                        continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not relocate stdout pipe descriptors"))
+                        return
+                    }
                     guard Darwin.pipe(&errFDs) == 0 else {
                         let pipeErrno = errno
                         Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
                         continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not create stderr pipe (errno \(pipeErrno))"))
+                        return
+                    }
+                    guard relocatePipePair(&errFDs) else {
+                        Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
+                        continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not relocate stderr pipe descriptors"))
                         return
                     }
                     guard Darwin.pipe(&wakeFDs) == 0 else {
@@ -240,6 +313,12 @@ enum ProcessRunner {
                         Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
                         Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
                         continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not create wake pipe (errno \(pipeErrno))"))
+                        return
+                    }
+                    guard relocatePipePair(&wakeFDs) else {
+                        Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
+                        Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                        continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not relocate wake pipe descriptors"))
                         return
                     }
                     setCloseOnExec(outFDs[0]); setCloseOnExec(outFDs[1])

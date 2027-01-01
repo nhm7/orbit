@@ -236,9 +236,27 @@ final class UpgradeService: ObservableObject {
         return activeConfig.lastDownloadedMacOSUpdateLabel == label
     }
 
-    var onConfigPersist: ((UpgradeConfig) -> Void)?
-    var onItemsUpdated: (([UpgradeItem]) -> Void)?
+    var onConfigPersist: ((UpgradeConfig) -> Bool)?
+    var onItemsUpdated: (([UpgradeItem], Set<UpgradeSource>) -> Void)?
     var notificationsEnabledProvider: (() -> Bool)?
+
+    nonisolated static func source(forItemID id: String) -> UpgradeSource? {
+        if id.hasPrefix("brew:") { return .homebrew }
+        if id.hasPrefix("cask:") { return .homebrewCask }
+        if id.hasPrefix("claudeCode:") { return .claudeCode }
+        if id.hasPrefix("npmGlobal:") { return .npmGlobal }
+        if id.hasPrefix("uv:") { return .uvTools }
+        return nil
+    }
+
+    @discardableResult
+    private func persistConfig(_ updated: UpgradeConfig) -> Bool {
+        if onConfigPersist?(updated) == false {
+            OrbitLogger.shared.log(.warning, category: "Upgrades", "Could not persist upgrade tracking state to config.json")
+            return false
+        }
+        return true
+    }
 
     nonisolated static func isMacOSUpdateLabel(_ label: String) -> Bool {
         label.lowercased().hasPrefix("macos")
@@ -551,6 +569,7 @@ final class UpgradeService: ObservableObject {
 
             var discovered: [UpgradeItem] = []
             var checkWarnings: [String] = []
+            var succeededSources: Set<UpgradeSource> = []
             var shouldAutoDownloadMacOS = false
 
             if (cfg.manageHomebrew || cfg.manageHomebrewCasks) && self.installedSources.contains(.homebrew) {
@@ -565,9 +584,14 @@ final class UpgradeService: ObservableObject {
                 if updatedFirstSeen != cfg.firstSeenHomebrewVersions {
                     cfg.firstSeenHomebrewVersions = updatedFirstSeen
                     self.activeConfig.firstSeenHomebrewVersions = updatedFirstSeen
-                    self.onConfigPersist?(self.activeConfig)
+                    self.persistConfig(self.activeConfig)
                 }
-                if let warning { checkWarnings.append(warning) }
+                if let warning {
+                    checkWarnings.append(warning)
+                } else {
+                    if cfg.manageHomebrew { succeededSources.insert(.homebrew) }
+                    if cfg.manageHomebrewCasks { succeededSources.insert(.homebrewCask) }
+                }
             }
 
             if cfg.manageClaudeCode && self.installedSources.contains(.claudeCode) {
@@ -581,6 +605,8 @@ final class UpgradeService: ObservableObject {
                     let msg = "Couldn't check Claude Code updates."
                     checkWarnings.append(msg)
                     OrbitLogger.shared.log(.warning, category: "Upgrades", msg)
+                } else {
+                    succeededSources.insert(.claudeCode)
                 }
             }
 
@@ -591,6 +617,8 @@ final class UpgradeService: ObservableObject {
                 if let warning {
                     checkWarnings.append(warning)
                     OrbitLogger.shared.log(.warning, category: "Upgrades", warning)
+                } else {
+                    succeededSources.insert(.npmGlobal)
                 }
             }
 
@@ -601,6 +629,8 @@ final class UpgradeService: ObservableObject {
                 if let warning {
                     checkWarnings.append(warning)
                     OrbitLogger.shared.log(.warning, category: "Upgrades", warning)
+                } else {
+                    succeededSources.insert(.uvTools)
                 }
             }
 
@@ -623,7 +653,7 @@ final class UpgradeService: ObservableObject {
                     self.activeConfig.lastNotifiedMacOSUpdateAt = updatedCfg.lastNotifiedMacOSUpdateAt
                     self.activeConfig.lastDownloadedMacOSUpdateLabel = updatedCfg.lastDownloadedMacOSUpdateLabel
                     self.activeConfig.lastMacOSDownloadAttemptAt = updatedCfg.lastMacOSDownloadAttemptAt
-                    self.onConfigPersist?(self.activeConfig)
+                    self.persistConfig(self.activeConfig)
                 }
                 guard !Task.isCancelled else { return false }
                 // Re-check power and user toggles after softwareupdate --list finishes.
@@ -634,12 +664,14 @@ final class UpgradeService: ObservableObject {
                         cfg = reminderCfg
                         self.activeConfig.lastNotifiedMacOSUpdateLabel = reminderCfg.lastNotifiedMacOSUpdateLabel
                         self.activeConfig.lastNotifiedMacOSUpdateAt = reminderCfg.lastNotifiedMacOSUpdateAt
-                        self.onConfigPersist?(self.activeConfig)
+                        self.persistConfig(self.activeConfig)
                     }
                 }
                 if let warning {
                     checkWarnings.append(warning)
                     OrbitLogger.shared.log(.warning, category: "Upgrades", warning)
+                } else {
+                    succeededSources.insert(.macOS)
                 }
             } else {
                 self.pendingMacOSUpdateLabel = nil
@@ -647,7 +679,7 @@ final class UpgradeService: ObservableObject {
             }
 
             self.items = discovered
-            self.onItemsUpdated?(discovered)
+            self.onItemsUpdated?(discovered, succeededSources)
             self.lastCheckedAt = Date()
             if !checkWarnings.isEmpty {
                 checkHadWarnings = true
@@ -664,7 +696,7 @@ final class UpgradeService: ObservableObject {
                     if reminderCfg != self.activeConfig {
                         self.activeConfig.lastNotifiedMacOSUpdateLabel = reminderCfg.lastNotifiedMacOSUpdateLabel
                         self.activeConfig.lastNotifiedMacOSUpdateAt = reminderCfg.lastNotifiedMacOSUpdateAt
-                        self.onConfigPersist?(self.activeConfig)
+                        self.persistConfig(self.activeConfig)
                     }
                 }
             }
@@ -851,7 +883,7 @@ final class UpgradeService: ObservableObject {
         var cfg = activeConfig
         cfg.lastMacOSDownloadAttemptAt = Date()
         activeConfig = cfg
-        onConfigPersist?(cfg)
+        persistConfig(cfg)
 
         health = .working("Downloading macOS update…")
         let args: [String]
@@ -871,7 +903,7 @@ final class UpgradeService: ObservableObject {
                 var reverted = activeConfig
                 reverted.lastMacOSDownloadAttemptAt = previousAttempt
                 activeConfig = reverted
-                onConfigPersist?(reverted)
+                persistConfig(reverted)
             }
             return false
         }
@@ -882,19 +914,26 @@ final class UpgradeService: ObservableObject {
                 var updated = activeConfig
                 updated.lastDownloadedMacOSUpdateLabel = label
                 activeConfig = updated
-                onConfigPersist?(updated)
+                persistConfig(updated)
             }
             let msg = isMacOS
                 ? "macOS update downloaded. Open System Settings to finish installing."
                 : "Software update downloaded. Open System Settings to finish installing."
             appendStatusMessage(msg, isWarning: false)
             OrbitLogger.shared.log(.info, category: "Upgrades", msg)
-            await NotificationService.shared.send(
+            let delivered = await NotificationService.shared.send(
                 title: isMacOS ? "macOS Update Ready" : "Software Update Ready",
                 body: "Downloaded and ready to install in System Settings.",
                 enabled: notificationsEnabledProvider?() ?? false,
                 identifier: "dev.nhm7.orbit.macos-update"
             )
+            if delivered, let label, activeRunID == runID {
+                var updated = activeConfig
+                updated.lastNotifiedMacOSUpdateLabel = label
+                updated.lastNotifiedMacOSUpdateAt = Date()
+                activeConfig = updated
+                persistConfig(updated)
+            }
             return true
         } else {
             let msg = openSettingsOnFailure
@@ -1332,25 +1371,8 @@ final class UpgradeService: ObservableObject {
             return ([], "Couldn't check uv tools.")
         }
 
-        // Skip any tool followed by a `with:` / `[with:` metadata line so injected packages are never stripped.
-        var tools: [(name: String, spec: String, version: String)] = []
-        let lines = res.stdout.split(whereSeparator: { $0.isNewline }).map(String.init)
-        var skipPendingTool = false
-        for rawLine in lines {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            let lowered = trimmed.lowercased()
-            if lowered.hasPrefix("with:") || lowered.hasPrefix("[with:") {
-                if !tools.isEmpty && !skipPendingTool {
-                    tools.removeLast()
-                    skipPendingTool = true
-                }
-                continue
-            }
-            if let entry = UpgradePolicy.parseUvToolEntry(rawLine) {
-                tools.append(entry)
-                skipPendingTool = false
-            }
-        }
+        // Skip any tool followed by a `with:` / `[with:` metadata line (even after skipped headers) so injected packages are never stripped.
+        let tools = UpgradePolicy.parseUvToolList(from: res.stdout)
         var results: [UpgradeItem] = []
         var failed = false
         await withTaskGroup(of: (item: UpgradeItem?, failed: Bool).self) { group in

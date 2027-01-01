@@ -3,12 +3,15 @@ import SwiftUI
 struct CleanerView: View {
     private enum CleanerDialog {
         case permanentDelete
+        case enablePermanentAutoCleanup
         case clean(moveToTrash: Bool, sizeText: String, categoryCount: Int, dayThresholdLabel: String, configSnapshot: CleanerConfig)
 
         var title: String {
             switch self {
             case .permanentDelete:
                 return "Delete Files Permanently Instead of Using Trash?"
+            case .enablePermanentAutoCleanup:
+                return "Turn On Automatic Permanent Deletion?"
             case .clean(let moveToTrash, _, _, _, _):
                 return moveToTrash ? "Move Old Files to Trash?" : "Delete Old Files Permanently?"
             }
@@ -61,7 +64,14 @@ struct CleanerView: View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .cleaner,
-                explanation: "Finds old cache files from supported tools. Orbit skips tools it detects as running. Turning Automatic cleanup on schedules recurring cleanup."
+                explanation: "Finds old cache files from supported tools. Orbit skips tools it detects as running. Turning Automatic cleanup on schedules recurring cleanup.",
+                onToggleEnabled: { newValue in
+                    if newValue && !store.config.cleaner.moveToTrash {
+                        activeDialog = .enablePermanentAutoCleanup
+                    } else {
+                        store.setEnabled(newValue, for: .cleaner)
+                    }
+                }
             )
 
             OrbitCard {
@@ -287,6 +297,11 @@ struct CleanerView: View {
                     store.saveAndApply(.cleaner)
                 }
                 Button("Keep Using Trash", role: .cancel) {}
+            case .enablePermanentAutoCleanup:
+                Button("Turn On Automatic Cleanup", role: .destructive) {
+                    store.setEnabled(true, for: .cleaner)
+                }
+                Button("Cancel", role: .cancel) {}
             case .clean(let moveToTrash, _, _, _, let configSnapshot):
                 Button(
                     moveToTrash ? "Move to Trash" : "Delete Permanently",
@@ -305,6 +320,8 @@ struct CleanerView: View {
         switch dialog {
         case .permanentDelete:
             return "Both manual and scheduled automatic cleanups will immediately erase eligible files with no way to recover them from Trash."
+        case .enablePermanentAutoCleanup:
+            return "Permanent deletion is turned on. Scheduled cleanups will immediately erase eligible files with no way to recover them from Trash."
         case .clean(let moveToTrash, let sizeText, let categoryCount, let thresholdLabel, _):
             let action = moveToTrash ? "moved to Trash" : "permanently deleted"
             return "\(sizeText) of files last modified more than \(thresholdLabel) ago across \(categoryCount) tool categor\(categoryCount == 1 ? "y" : "ies") will be \(action). The amount can change after a scan. Tools detected as running at the start are skipped."

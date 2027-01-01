@@ -4,6 +4,7 @@ import OrbitCore
 
 struct CloudSyncView: View {
     private enum CloudSyncDialog {
+        case enableLiveSync
         case turnOffTestMode(willSyncNow: Bool)
         case changeDirection(direction: SyncDirection, willSyncNow: Bool)
         case signOut
@@ -12,6 +13,7 @@ struct CloudSyncView: View {
 
         var title: String {
             switch self {
+            case .enableLiveSync: return "Start Automatic Live Sync?"
             case .turnOffTestMode: return "Turn Off Test Mode?"
             case .changeDirection: return "Change Sync Direction?"
             case .signOut: return "Sign Out of Google Drive?"
@@ -48,7 +50,14 @@ struct CloudSyncView: View {
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             ToolHeaderView(
                 tool: .cloudSync,
-                explanation: "Copies files between a Google Drive folder and an iCloud Drive folder. Review the direction and folders before syncing."
+                explanation: "Copies files between a Google Drive folder and an iCloud Drive folder. Review the direction and folders before syncing.",
+                onToggleEnabled: { newValue in
+                    if newValue && !store.config.cloudSync.dryRun && store.cloudSync.auth.isSignedIn && iCloudExists {
+                        activeDialog = .enableLiveSync
+                    } else {
+                        store.setEnabled(newValue, for: .cloudSync)
+                    }
+                }
             )
 
             if store.config.cloudSync.dryRun {
@@ -102,6 +111,9 @@ struct CloudSyncView: View {
                         } else if store.cloudSync.auth.isSigningIn {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
+                                Text("Waiting for sign-in in your browser…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                                 Button("Cancel") {
                                     store.cloudSync.auth.cancelSignIn()
                                 }
@@ -216,15 +228,15 @@ struct CloudSyncView: View {
 
             // MARK: iCloud Drive Folder
             OrbitCard {
-                let isAllICloud = iCloudExists && DriveHelpers.isEntireICloudDrive(path: store.config.cloudSync.iCloudDrivePath)
+                let isAllICloud = iCloudExists && store.cloudSync.isEntireICloudDrive
                 let iCloudStatusText: String = {
                     if iCloudExists {
-                        if store.cloudSync.isWatching {
+                        if !store.cloudSync.auth.isSignedIn {
+                            return "Sign in to Google Drive to start watching this folder."
+                        } else if store.cloudSync.isWatching {
                             return "Watching for changes."
                         } else if !store.isEnabled(.cloudSync) {
                             return "Not watching for changes. Turn on Automatic sync to watch this folder."
-                        } else if !store.cloudSync.auth.isSignedIn {
-                            return "Sign in to Google Drive to start watching this folder."
                         } else {
                             return "Could not watch this folder for changes. Check Activity Log or choose the folder again."
                         }
@@ -244,7 +256,9 @@ struct CloudSyncView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(store.config.cloudSync.iCloudDrivePath.isEmpty
                                  ? "Not chosen yet"
-                                 : DriveHelpers.friendlyICloudDisplayName(for: store.config.cloudSync.iCloudDrivePath))
+                                 : (store.cloudSync.friendlyICloudDisplayName.isEmpty
+                                    ? store.config.cloudSync.iCloudDrivePath
+                                    : store.cloudSync.friendlyICloudDisplayName))
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle((iCloudExists || !hasCheckedICloud) ? .primary : OrbitTheme.statusAmber)
                                 .help(store.config.cloudSync.iCloudDrivePath)
@@ -378,7 +392,7 @@ struct CloudSyncView: View {
                     HStack(alignment: .center, spacing: 10) {
                         if let summary = store.cloudSync.lastSummary {
                             let hasProblem = summary.abortedMessage != nil || summary.errors > 0
-                            let isCancelled = summary.abortedMessage == "Sync cancelled."
+                            let isCancelled = summary.wasCancelled
                             let timeLabel = summary.wasDryRun ? "Last tested" : (summary.abortedMessage != nil ? "Last checked" : "Last synced")
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(summary.compactDescription)
@@ -437,7 +451,7 @@ struct CloudSyncView: View {
                             if isBusy {
                                 HStack(spacing: 6) {
                                     ProgressView().controlSize(.small)
-                                    Text(store.config.cloudSync.dryRun ? "Checking…" : "Syncing…")
+                                    Text(store.serviceHealth(for: .cloudSync).label)
                                 }
                             } else {
                                 Label(
@@ -606,6 +620,11 @@ struct CloudSyncView: View {
             presenting: activeDialog
         ) { dialog in
             switch dialog {
+            case .enableLiveSync:
+                Button("Start Live Sync") {
+                    store.setEnabled(true, for: .cloudSync)
+                }
+                Button("Cancel", role: .cancel) {}
             case .turnOffTestMode:
                 Button("Start Live Sync") {
                     store.config.cloudSync.dryRun = false
@@ -657,6 +676,8 @@ struct CloudSyncView: View {
 
     private func dialogMessage(for dialog: CloudSyncDialog) -> String {
         switch dialog {
+        case .enableLiveSync:
+            return "Test mode is off. Turning on Automatic sync immediately starts a live sync that can copy or replace files."
         case .turnOffTestMode(let willSyncNow):
             return willSyncNow
                 ? "Automatic sync is turned on, so turning off Test mode immediately starts a real sync that can copy or replace files."
@@ -666,7 +687,7 @@ struct CloudSyncView: View {
                 ? "Automatic sync is turned on. Switching to \(direction.label) immediately triggers a live sync using that direction."
                 : "Changes sync direction to \(direction.label) for future live syncs."
         case .signOut:
-            return "Removes Orbit's saved sign-in from Keychain, clears Orbit's sync history, and resets the selected Google Drive folder to My Drive. To revoke access completely, remove Orbit in your Google Account security settings."
+            return "Removes Orbit's saved sign-in from Keychain, clears Orbit's sync history for this folder pair, and resets the selected Google Drive folder to My Drive. To revoke access completely, remove Orbit in your Google Account security settings."
         case .useEntireDrive:
             return "Every file in My Drive will be included in sync checks. Choose a smaller folder instead if you only want to sync specific files."
         case .useAllICloud:
@@ -693,6 +714,9 @@ struct CloudSyncView: View {
                 try await store.cloudSync.auth.signIn(clientID: store.cloudSyncClientIDDraft, clientSecret: store.cloudSyncClientSecretDraft)
                 store.saveAndApply(.cloudSync)
             } catch {
+                if let authError = error as? GoogleAuthError, case .cancelled = authError {
+                    return
+                }
                 if !Task.isCancelled {
                     store.cloudSyncAuthError = error.localizedDescription
                 }
@@ -731,9 +755,16 @@ private struct GoogleDriveFolderPickerSheet: View {
     @State private var stack: [RemoteDriveFolder] = [RemoteDriveFolder(id: "root", name: "My Drive")]
     @State private var isLoading = true
     @State private var errorMessage: String?
+    @State private var reloadID = UUID()
 
     private var currentFolder: RemoteDriveFolder {
         stack.last ?? RemoteDriveFolder(id: "root", name: "My Drive")
+    }
+
+    private func prepareForNavigation() {
+        isLoading = true
+        folders = []
+        errorMessage = nil
     }
 
     var body: some View {
@@ -741,6 +772,7 @@ private struct GoogleDriveFolderPickerSheet: View {
             HStack {
                 if stack.count > 1 {
                     Button {
+                        prepareForNavigation()
                         stack.removeLast()
                     } label: {
                         Image(systemName: "chevron.left")
@@ -777,7 +809,8 @@ private struct GoogleDriveFolderPickerSheet: View {
                         .foregroundStyle(OrbitTheme.alertCoral)
                         .multilineTextAlignment(.center)
                     Button("Retry") {
-                        Task { await loadFolders() }
+                        prepareForNavigation()
+                        reloadID = UUID()
                     }
                     .controlSize(.small)
                 }
@@ -791,6 +824,7 @@ private struct GoogleDriveFolderPickerSheet: View {
             } else {
                 List(folders) { folder in
                     Button {
+                        prepareForNavigation()
                         stack.append(folder)
                     } label: {
                         HStack {
@@ -833,7 +867,7 @@ private struct GoogleDriveFolderPickerSheet: View {
         }
         .padding(18)
         .frame(minWidth: 420, minHeight: 360)
-        .task(id: currentFolder.id) {
+        .task(id: "\(currentFolder.id)-\(reloadID)") {
             await loadFolders()
         }
     }

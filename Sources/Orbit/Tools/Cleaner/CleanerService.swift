@@ -57,10 +57,12 @@ enum CacheTargetID: String, CaseIterable, Identifiable, Sendable {
               !raw.split(separator: "/").contains("..") else {
             return fallback
         }
-        let standardized = URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL.path
+        let standardizedURL = URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
+        let standardized = standardizedURL.path
+        let resolved = standardizedURL.resolvingSymlinksInPath().standardizedFileURL.path
         let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
         let disallowedRoots: Set<String> = ["/", "/tmp", "/var", "/private", "/private/tmp", "/private/var", "/Users", "/opt", "/Applications", homePath]
-        guard !disallowedRoots.contains(standardized) else {
+        guard !disallowedRoots.contains(standardized), !disallowedRoots.contains(resolved) else {
             return fallback
         }
         return URL(fileURLWithPath: standardized, isDirectory: true)
@@ -276,9 +278,6 @@ final class CleanerService: ObservableObject {
             await self.detectAvailableTargets()
             guard self.activeRunID == runID else { return }
             if Task.isCancelled {
-                self.lastRunWasCancelled = true
-                self.lastActionWasClean = !dryRun
-                self.lastRunAt = Date()
                 OrbitLogger.shared.log(.info, category: "Cleaner", dryRun ? "Scan cancelled" : "Cleanup cancelled")
                 self.health = self.isEnabled ? .active("Scheduled") : .off
                 return

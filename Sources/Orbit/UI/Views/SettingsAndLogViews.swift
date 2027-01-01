@@ -155,6 +155,8 @@ struct ActivityLogView: View {
         }
         .confirmationDialog("Clear Activity Log View?", isPresented: $showClearConfirm, titleVisibility: .visible) {
             Button("Clear View") {
+                searchText = ""
+                levelFilter = nil
                 logger.clear()
             }
             Button("Cancel", role: .cancel) {}
@@ -351,9 +353,15 @@ struct SettingsView: View {
                                 .controlSize(.small)
                             }
                         } else if store.config.notificationsEnabled && notifications.authorizationStatus == .notDetermined {
-                            Text("Permission hasn't been granted yet. Toggle Notifications off and on to prompt, or check System Settings.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                Text("Permission hasn't been granted yet.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Button("Allow Notifications…") {
+                                    notifications.requestAuthorizationIfNeeded()
+                                }
+                                .controlSize(.small)
+                            }
                         }
                     }
                 }

@@ -25,7 +25,9 @@ final class NotificationService: NSObject, ObservableObject, UNUserNotificationC
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             let status = settings.authorizationStatus
             DispatchQueue.main.async {
-                self.authorizationStatus = status
+                if self.authorizationStatus != status {
+                    self.authorizationStatus = status
+                }
             }
         }
     }
@@ -54,7 +56,9 @@ final class NotificationService: NSObject, ObservableObject, UNUserNotificationC
         let settings = await center.notificationSettings()
         let status = settings.authorizationStatus
         await MainActor.run {
-            self.authorizationStatus = status
+            if self.authorizationStatus != status {
+                self.authorizationStatus = status
+            }
         }
         guard status == .authorized || status == .provisional else {
             return false
