@@ -421,6 +421,17 @@ final class UpgradeService: ObservableObject {
 
     private nonisolated static let cappedClient = CappedHTTPClient()
 
+    private nonisolated static func cachedRegistryEntry(for url: URL) -> RegistryCacheEntry? {
+        registryCache.withLock { cache in
+            guard let entry = cache.entries[url] else { return nil }
+            if let existingIndex = cache.order.firstIndex(of: url) {
+                cache.order.remove(at: existingIndex)
+                cache.order.append(url)
+            }
+            return entry
+        }
+    }
+
     private nonisolated static func storeRegistryCache(_ entry: RegistryCacheEntry, for url: URL) {
         guard !entry.etag.isEmpty else { return }
         registryCache.withLock { cache in
@@ -571,6 +582,7 @@ final class UpgradeService: ObservableObject {
             var checkWarnings: [String] = []
             var succeededSources: Set<UpgradeSource> = []
             var shouldAutoDownloadMacOS = false
+            let offlineBreaker = OSAllocatedUnfairLock<Bool>(initialState: false)
 
             if (cfg.manageHomebrew || cfg.manageHomebrewCasks) && self.installedSources.contains(.homebrew) {
                 let (brewItems, updatedFirstSeen, warning) = await self.checkHomebrew(
@@ -597,7 +609,8 @@ final class UpgradeService: ObservableObject {
             if cfg.manageClaudeCode && self.installedSources.contains(.claudeCode) {
                 let result = await Self.checkClaudeCode(
                     installMethod: self.claudeCodeInstallMethod,
-                    cooldownHours: cfg.cooldownHours
+                    cooldownHours: cfg.cooldownHours,
+                    offlineBreaker: offlineBreaker
                 )
                 guard self.activeRunID == runID, !Task.isCancelled else { return false }
                 if let item = result.item { discovered.append(item) }
@@ -611,7 +624,12 @@ final class UpgradeService: ObservableObject {
             }
 
             if cfg.manageNpmGlobal && self.installedSources.contains(.npmGlobal) {
-                let (npmItems, warning) = await self.checkGlobalNpm(cooldownHours: cfg.cooldownHours)
+                let skipClaudeCode = cfg.manageClaudeCode && self.installedSources.contains(.claudeCode)
+                let (npmItems, warning) = await self.checkGlobalNpm(
+                    cooldownHours: cfg.cooldownHours,
+                    skipClaudeCode: skipClaudeCode,
+                    offlineBreaker: offlineBreaker
+                )
                 guard self.activeRunID == runID, !Task.isCancelled else { return false }
                 discovered.append(contentsOf: npmItems)
                 if let warning {
@@ -623,7 +641,10 @@ final class UpgradeService: ObservableObject {
             }
 
             if cfg.manageUvTools && self.installedSources.contains(.uvTools) {
-                let (uvItems, warning) = await self.checkUvTools(cooldownHours: cfg.cooldownHours)
+                let (uvItems, warning) = await self.checkUvTools(
+                    cooldownHours: cfg.cooldownHours,
+                    offlineBreaker: offlineBreaker
+                )
                 guard self.activeRunID == runID, !Task.isCancelled else { return false }
                 discovered.append(contentsOf: uvItems)
                 if let warning {
@@ -642,10 +663,11 @@ final class UpgradeService: ObservableObject {
                         && self.activeConfig.autoInitiateMacOSUpdate
                         && (!self.activeConfig.onlyOnACPower || EnergyScheduler.isOnACPower())
                 }
-                let (updatedCfg, wantsDownload, warning) = await self.checkMacOS(config: cfg, allowAutoDownload: canAutoDownloadNow())
+                let macOSSnapshot = self.activeConfig
+                let (updatedCfg, wantsDownload, warning) = await self.checkMacOS(config: macOSSnapshot, allowAutoDownload: canAutoDownloadNow())
                 guard self.activeRunID == runID else { return false }
                 // Persist notification/first-seen timestamps even if cancelled right after delivery to prevent duplicates.
-                if updatedCfg != cfg {
+                if updatedCfg != macOSSnapshot {
                     cfg = updatedCfg
                     self.activeConfig.firstSeenMacOSUpdate = updatedCfg.firstSeenMacOSUpdate
                     self.activeConfig.firstSeenMacOSUpdateLabel = updatedCfg.firstSeenMacOSUpdateLabel
@@ -659,9 +681,8 @@ final class UpgradeService: ObservableObject {
                 // Re-check power and user toggles after softwareupdate --list finishes.
                 shouldAutoDownloadMacOS = wantsDownload && canAutoDownloadNow()
                 if wantsDownload && !shouldAutoDownloadMacOS {
-                    let reminderCfg = await self.sendMacOSWaitingReminderIfNeeded(config: cfg, label: self.pendingMacOSUpdateLabel, days: self.macOSUpdateDaysSeen)
-                    if reminderCfg != cfg {
-                        cfg = reminderCfg
+                    let reminderCfg = await self.sendMacOSWaitingReminderIfNeeded(config: self.activeConfig, label: self.pendingMacOSUpdateLabel, days: self.macOSUpdateDaysSeen)
+                    if reminderCfg != self.activeConfig {
                         self.activeConfig.lastNotifiedMacOSUpdateLabel = reminderCfg.lastNotifiedMacOSUpdateLabel
                         self.activeConfig.lastNotifiedMacOSUpdateAt = reminderCfg.lastNotifiedMacOSUpdateAt
                         self.persistConfig(self.activeConfig)
@@ -678,8 +699,19 @@ final class UpgradeService: ObservableObject {
                 self.macOSUpdateDaysSeen = 0
             }
 
-            self.items = discovered
-            self.onItemsUpdated?(discovered, succeededSources)
+            // Keep previously discovered items for sources that failed transiently this run (matching deselectedUpgradeIDs retention).
+            let enabledIDs = cfg.enabledSourceIDs
+            let preservedStale = self.items.filter { item in
+                !succeededSources.contains(item.source)
+                    && enabledIDs.contains(item.source.rawValue)
+                    && !discovered.contains(where: { $0.id == item.id })
+            }
+            let mergedItems = (discovered + preservedStale).sorted {
+                if $0.source.rawValue != $1.source.rawValue { return $0.source.rawValue < $1.source.rawValue }
+                return $0.name < $1.name
+            }
+            self.items = mergedItems
+            self.onItemsUpdated?(mergedItems, succeededSources)
             self.lastCheckedAt = Date()
             if !checkWarnings.isEmpty {
                 checkHadWarnings = true
@@ -892,11 +924,14 @@ final class UpgradeService: ObservableObject {
                 && !raw.hasPrefix("-")
                 && !raw.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
         } ?? false
-        if hasSafeLabel, let label {
-            args = ["--download", label]
-        } else {
-            args = ["--download", "--recommended"]
+        guard hasSafeLabel, let label else {
+            let msg = "Skipped downloading macOS update because the update label was missing or unexpected."
+            OrbitLogger.shared.log(.warning, category: "Upgrades", msg)
+            statusIsWarning = true
+            statusMessage = msg
+            return false
         }
+        args = ["--download", label]
         let result = await ProcessRunner.run("/usr/sbin/softwareupdate", arguments: args, timeout: 3600)
         if Task.isCancelled {
             if activeRunID == runID {
@@ -1081,14 +1116,31 @@ final class UpgradeService: ObservableObject {
 
     // MARK: - npm / Claude Code CLI
 
+    private nonisolated static func isConnectivityFailure(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .notConnectedToInternet, .cannotFindHost, .dnsLookupFailed, .networkConnectionLost, .cannotConnectToHost, .dataNotAllowed:
+            return true
+        default:
+            return false
+        }
+    }
+
     private nonisolated static func checkClaudeCode(
         installMethod: UpgradePolicy.ClaudeCodeInstallMethod,
-        cooldownHours: Int
+        cooldownHours: Int,
+        offlineBreaker: OSAllocatedUnfairLock<Bool>
     ) async -> (item: UpgradeItem?, failed: Bool) {
         if installMethod == .npm {
-            return await checkNpmPackage(name: "@anthropic-ai/claude-code", source: .claudeCode, cooldownHours: cooldownHours)
+            return await checkNpmPackage(
+                name: "@anthropic-ai/claude-code",
+                source: .claudeCode,
+                cooldownHours: cooldownHours,
+                offlineBreaker: offlineBreaker
+            )
         }
         let verRes = await ProcessRunner.run("claude", arguments: ["--version"], timeout: 15)
+        guard !Task.isCancelled else { return (nil, false) }
         guard verRes.succeeded, let current = UpgradePolicy.parseClaudeVersion(from: verRes.stdout) else {
             let detail = verRes.stderr.isEmpty ? "exit \(verRes.exitCode)" : verRes.stderr
             OrbitLogger.shared.log(.warning, category: "Upgrades", "claude --version check failed: \(detail)")
@@ -1098,13 +1150,22 @@ final class UpgradeService: ObservableObject {
             name: "@anthropic-ai/claude-code",
             source: .claudeCode,
             knownCurrent: current,
-            cooldownHours: cooldownHours
+            cooldownHours: cooldownHours,
+            offlineBreaker: offlineBreaker
         )
     }
 
-    private func checkGlobalNpm(cooldownHours: Int) async -> ([UpgradeItem], String?) {
+    private func checkGlobalNpm(
+        cooldownHours: Int,
+        skipClaudeCode: Bool,
+        offlineBreaker: OSAllocatedUnfairLock<Bool>
+    ) async -> ([UpgradeItem], String?) {
         guard ProcessRunner.resolveExecutable("npm") != nil else { return ([], nil) }
+        guard !offlineBreaker.withLock({ $0 }) else {
+            return ([], "Skipped npm checks while offline.")
+        }
         let res = await ProcessRunner.run("npm", arguments: ["outdated", "-g", "--json"], timeout: 60)
+        guard !Task.isCancelled else { return ([], nil) }
         guard res.exitCode == 0 || res.exitCode == 1 else {
             let detail = res.stderr.isEmpty ? "exit \(res.exitCode)" : res.stderr
             OrbitLogger.shared.log(.warning, category: "Upgrades", "npm outdated -g failed: \(detail)")
@@ -1126,7 +1187,7 @@ final class UpgradeService: ObservableObject {
         }
 
         var pairs: [(String, String)] = []
-        for (pkg, raw) in json where pkg != "@anthropic-ai/claude-code" {
+        for (pkg, raw) in json where !(skipClaudeCode && pkg == "@anthropic-ai/claude-code") {
             guard UpgradePolicy.isSafePackageSpec(pkg),
                   let info = raw as? [String: Any],
                   let current = info["current"] as? String,
@@ -1134,40 +1195,67 @@ final class UpgradeService: ObservableObject {
             pairs.append((pkg, current))
         }
 
+        guard !Task.isCancelled else { return ([], nil) }
         var results: [UpgradeItem] = []
         var failed = false
         await withTaskGroup(of: (item: UpgradeItem?, failed: Bool).self) { group in
             var nextIdx = 0
             let initial = min(Self.maxConcurrentRegistryRequests, pairs.count)
             for _ in 0..<initial {
+                if offlineBreaker.withLock({ $0 }) {
+                    failed = true
+                    break
+                }
                 let (pkg, current) = pairs[nextIdx]
                 nextIdx += 1
                 group.addTask {
-                    await Self.checkNpmPackage(name: pkg, source: .npmGlobal, knownCurrent: current, cooldownHours: cooldownHours)
+                    await Self.checkNpmPackage(
+                        name: pkg,
+                        source: .npmGlobal,
+                        knownCurrent: current,
+                        cooldownHours: cooldownHours,
+                        offlineBreaker: offlineBreaker
+                    )
                 }
             }
             for await result in group {
                 if let item = result.item { results.append(item) }
                 failed = failed || result.failed
-                if !Task.isCancelled && nextIdx < pairs.count {
+                if !Task.isCancelled && !offlineBreaker.withLock({ $0 }) && nextIdx < pairs.count {
                     let (pkg, current) = pairs[nextIdx]
                     nextIdx += 1
                     group.addTask {
-                        await Self.checkNpmPackage(name: pkg, source: .npmGlobal, knownCurrent: current, cooldownHours: cooldownHours)
+                        await Self.checkNpmPackage(
+                            name: pkg,
+                            source: .npmGlobal,
+                            knownCurrent: current,
+                            cooldownHours: cooldownHours,
+                            offlineBreaker: offlineBreaker
+                        )
                     }
                 }
             }
         }
-        return (results.sorted { $0.name < $1.name }, failed ? "Couldn't check some npm package versions." : nil)
+        let warning: String?
+        if offlineBreaker.withLock({ $0 }) {
+            warning = "Couldn't reach npm registry — remaining checks skipped while offline."
+        } else if failed {
+            warning = "Couldn't check some npm package versions."
+        } else {
+            warning = nil
+        }
+        return (results.sorted { $0.name < $1.name }, warning)
     }
 
     private nonisolated static func checkNpmPackage(
         name: String,
         source: UpgradeSource,
         knownCurrent: String? = nil,
-        cooldownHours: Int
+        cooldownHours: Int,
+        offlineBreaker: OSAllocatedUnfairLock<Bool>
     ) async -> (item: UpgradeItem?, failed: Bool) {
         guard UpgradePolicy.isSafePackageSpec(name) else { return (nil, true) }
+        guard !offlineBreaker.withLock({ $0 }) else { return (nil, true) }
 
         let current: String
         if let knownCurrent {
@@ -1175,6 +1263,7 @@ final class UpgradeService: ObservableObject {
         } else {
             guard ProcessRunner.resolveExecutable("npm") != nil else { return (nil, true) }
             let listRes = await ProcessRunner.run("npm", arguments: ["list", "-g", "--depth=0", "--json", "--", name], timeout: 20)
+            guard !Task.isCancelled else { return (nil, false) }
             guard listRes.succeeded,
                   let data = listRes.stdout.data(using: .utf8),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1192,7 +1281,7 @@ final class UpgradeService: ObservableObject {
         guard let url = URL(string: "https://registry.npmjs.org/\(encoded)") else { return (nil, true) }
         do {
             try Task.checkCancellation()
-            let cached = registryCache.withLock { $0.entries[url] }
+            let cached = cachedRegistryEntry(for: url)
             let (maybeData, http, notModified) = try await cappedClient.fetch(
                 url: url,
                 etag: cached?.etag,
@@ -1212,6 +1301,9 @@ final class UpgradeService: ObservableObject {
                       UpgradePolicy.isSafeVersion(parsedLatest),
                       let times = json["time"] as? [String: Any],
                       let publishedVersions = json["versions"] as? [String: Any] else {
+                    if http.statusCode == 429 || http.statusCode == 503 {
+                        offlineBreaker.withLock { $0 = true }
+                    }
                     OrbitLogger.shared.log(.warning, category: "Upgrades", "npm registry check failed for \(name): HTTP \(http.statusCode)")
                     return (nil, true)
                 }
@@ -1254,6 +1346,9 @@ final class UpgradeService: ObservableObject {
         } catch let urlError as URLError where urlError.code == .cancelled {
             return (nil, false)
         } catch {
+            if isConnectivityFailure(error) {
+                offlineBreaker.withLock { $0 = true }
+            }
             OrbitLogger.shared.log(.warning, category: "Upgrades", "npm registry request failed for \(name): \(error.localizedDescription)")
             return (nil, true)
         }
@@ -1281,15 +1376,17 @@ final class UpgradeService: ObservableObject {
 
     private nonisolated static func checkUvTool(
         _ tool: (name: String, spec: String, version: String),
-        cooldownHours: Int
+        cooldownHours: Int,
+        offlineBreaker: OSAllocatedUnfairLock<Bool>
     ) async -> (item: UpgradeItem?, failed: Bool) {
         guard UpgradePolicy.isSafePackageSpec(tool.name) else { return (nil, true) }
+        guard !offlineBreaker.withLock({ $0 }) else { return (nil, true) }
         let normalizedName = normalizePyPIName(tool.name)
         let encoded = DriveHelpers.encodePathSegment(normalizedName)
         guard let url = URL(string: "https://pypi.org/pypi/\(encoded)/json") else { return (nil, true) }
         do {
             try Task.checkCancellation()
-            let cached = registryCache.withLock { $0.entries[url] }
+            let cached = cachedRegistryEntry(for: url)
             let (maybeData, http, notModified) = try await cappedClient.fetch(
                 url: url,
                 etag: cached?.etag,
@@ -1308,6 +1405,9 @@ final class UpgradeService: ObservableObject {
                       let parsedLatest = info["version"] as? String,
                       UpgradePolicy.isSafeVersion(parsedLatest),
                       let releases = json["releases"] as? [String: Any] else {
+                    if http.statusCode == 429 || http.statusCode == 503 {
+                        offlineBreaker.withLock { $0 = true }
+                    }
                     OrbitLogger.shared.log(.warning, category: "Upgrades", "PyPI check failed for \(tool.name): HTTP \(http.statusCode)")
                     return (nil, true)
                 }
@@ -1352,15 +1452,25 @@ final class UpgradeService: ObservableObject {
         } catch let urlError as URLError where urlError.code == .cancelled {
             return (nil, false)
         } catch {
+            if isConnectivityFailure(error) {
+                offlineBreaker.withLock { $0 = true }
+            }
             OrbitLogger.shared.log(.warning, category: "Upgrades", "PyPI request failed for \(tool.name): \(error.localizedDescription)")
             return (nil, true)
         }
     }
 
-    private func checkUvTools(cooldownHours: Int) async -> ([UpgradeItem], String?) {
+    private func checkUvTools(
+        cooldownHours: Int,
+        offlineBreaker: OSAllocatedUnfairLock<Bool>
+    ) async -> ([UpgradeItem], String?) {
         guard ProcessRunner.resolveExecutable("uv") != nil else { return ([], nil) }
+        guard !offlineBreaker.withLock({ $0 }) else {
+            return ([], "Skipped uv checks while offline.")
+        }
         // Require both --show-extras and --show-with so upgrades never silently strip extras or injected packages.
         let res = await ProcessRunner.run("uv", arguments: ["tool", "list", "--show-extras", "--show-with"], timeout: 30)
+        guard !Task.isCancelled else { return ([], nil) }
         guard res.succeeded else {
             if res.stderr.localizedCaseInsensitiveContains("unexpected argument") {
                 OrbitLogger.shared.log(.warning, category: "Upgrades", "uv version is too old to report --show-extras/--show-with; skipping uv tool updates for safety")
@@ -1373,31 +1483,44 @@ final class UpgradeService: ObservableObject {
 
         // Skip any tool followed by a `with:` / `[with:` metadata line (even after skipped headers) so injected packages are never stripped.
         let tools = UpgradePolicy.parseUvToolList(from: res.stdout)
+        guard !Task.isCancelled else { return ([], nil) }
         var results: [UpgradeItem] = []
         var failed = false
         await withTaskGroup(of: (item: UpgradeItem?, failed: Bool).self) { group in
             var nextIdx = 0
             let initial = min(Self.maxConcurrentRegistryRequests, tools.count)
             for _ in 0..<initial {
+                if offlineBreaker.withLock({ $0 }) {
+                    failed = true
+                    break
+                }
                 let tool = tools[nextIdx]
                 nextIdx += 1
                 group.addTask {
-                    await Self.checkUvTool(tool, cooldownHours: cooldownHours)
+                    await Self.checkUvTool(tool, cooldownHours: cooldownHours, offlineBreaker: offlineBreaker)
                 }
             }
             for await result in group {
                 if let item = result.item { results.append(item) }
                 failed = failed || result.failed
-                if !Task.isCancelled && nextIdx < tools.count {
+                if !Task.isCancelled && !offlineBreaker.withLock({ $0 }) && nextIdx < tools.count {
                     let tool = tools[nextIdx]
                     nextIdx += 1
                     group.addTask {
-                        await Self.checkUvTool(tool, cooldownHours: cooldownHours)
+                        await Self.checkUvTool(tool, cooldownHours: cooldownHours, offlineBreaker: offlineBreaker)
                     }
                 }
             }
         }
-        return (results.sorted { $0.name < $1.name }, failed ? "Couldn't check some uv package versions." : nil)
+        let warning: String?
+        if offlineBreaker.withLock({ $0 }) {
+            warning = "Couldn't reach PyPI — remaining checks skipped while offline."
+        } else if failed {
+            warning = "Couldn't check some uv package versions."
+        } else {
+            warning = nil
+        }
+        return (results.sorted { $0.name < $1.name }, warning)
     }
 
     private nonisolated static func buildCooldownItemStatic(
@@ -1486,13 +1609,13 @@ final class UpgradeService: ObservableObject {
     private func checkMacOS(config: UpgradeConfig, allowAutoDownload: Bool) async -> (UpgradeConfig, Bool, String?) {
         var cfg = config
         let res = await ProcessRunner.run("/usr/sbin/softwareupdate", arguments: ["--list"], timeout: 60)
+        guard !Task.isCancelled else {
+            return (cfg, false, nil)
+        }
         guard res.succeeded else {
             let detail = res.stderr.isEmpty ? "exit \(res.exitCode)" : res.stderr
             OrbitLogger.shared.log(.warning, category: "Upgrades", "softwareupdate --list failed: \(detail)")
             return (cfg, false, "Couldn't check macOS updates.")
-        }
-        guard !Task.isCancelled else {
-            return (cfg, false, nil)
         }
         guard let label = UpgradePolicy.parseMacOSUpdateLabel(from: res.stdout) else {
             pendingMacOSUpdateLabel = nil

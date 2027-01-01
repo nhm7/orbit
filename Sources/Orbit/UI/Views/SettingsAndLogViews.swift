@@ -174,6 +174,7 @@ struct ActivityLogView: View {
             .disabled(visibleEntries.isEmpty)
             .help("Copy visible log entries to the clipboard.")
             .accessibilityLabel(copiedVisible ? "Copied visible log entries" : "Copy visible log entries")
+            .accessibilityHint(visibleEntries.isEmpty ? "No visible log entries to copy" : "Copies visible log entries to the clipboard")
 
             Button("Show in Finder") {
                 NSWorkspace.shared.activateFileViewerSelecting([logger.logFileURL])
@@ -181,12 +182,14 @@ struct ActivityLogView: View {
             .controlSize(.small)
             .disabled(!logExists)
             .help(logExists ? "Reveal the saved log file in Finder." : "The log file will be created after the first event.")
+            .accessibilityHint(logExists ? "Reveals the saved log file in Finder" : "The log file will be created after the first event")
 
-            Button("Clear View") {
+            Button("Clear View…") {
                 showClearConfirm = true
             }
             .controlSize(.small)
             .disabled(logger.entries.isEmpty)
+            .accessibilityHint(logger.entries.isEmpty ? "No log entries to clear" : "Clears the visible log entries without deleting the saved log file")
         }
     }
 

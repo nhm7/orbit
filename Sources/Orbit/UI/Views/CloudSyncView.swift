@@ -80,6 +80,7 @@ struct CloudSyncView: View {
                         }
                         .controlSize(.small)
                         .disabled(isBusy)
+                        .accessibilityLabel("Turn Off Test mode")
                     }
                 }
             }
@@ -108,6 +109,7 @@ struct CloudSyncView: View {
                                 activeDialog = .signOut
                             }
                             .controlSize(.small)
+                            .accessibilityLabel("Sign out of Google Drive")
                         } else if store.cloudSync.auth.isSigningIn {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
@@ -287,16 +289,19 @@ struct CloudSyncView: View {
                         Button("Choose…") {
                             store.cloudSyncDetectFeedback = nil
                             pickLocalFolder { path in
-                                if DriveHelpers.isEntireICloudDrive(path: path) {
-                                    activeDialog = .useAllICloud(pendingPath: path)
-                                } else {
-                                    store.config.cloudSync.iCloudDrivePath = path
-                                    saveCloudSyncSettings()
+                                Task { @MainActor in
+                                    if DriveHelpers.isEntireICloudDrive(path: path) {
+                                        activeDialog = .useAllICloud(pendingPath: path)
+                                    } else {
+                                        store.config.cloudSync.iCloudDrivePath = path
+                                        saveCloudSyncSettings()
+                                    }
                                 }
                             }
                         }
                         .controlSize(.small)
                         .disabled(isBusy)
+                        .accessibilityLabel("Choose iCloud Drive folder…")
                     }
 
                     if isAllICloud {

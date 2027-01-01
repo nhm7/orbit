@@ -8,7 +8,7 @@ Orbit stores settings in a single local JSON file:
 
 Google Drive OAuth credentials and tokens are stored in **macOS Keychain** under service `dev.nhm7.orbit.gdrive` — never in `config.json`.
 
-Logs are written to a rolling file (1 MB cap, rotates atomically to `orbit.log.1`):
+Logs are written to a rolling file (1 MB threshold per file; rotates atomically to `orbit.log.1` on the next write after exceeding 1 MB):
 
 ```text
 ~/Library/Logs/Orbit/orbit.log
@@ -16,12 +16,12 @@ Logs are written to a rolling file (1 MB cap, rotates atomically to `orbit.log.1
 
 ## General Settings (top-level `config.json`)
 
-Orbit recovers valid sections independently if a field in `config.json` is invalid (invalid top-level `notificationsEnabled` or `showDockIconWhenWindowOpen`, or invalid fields inside `cloudSync`, `power`, `upgrade`, or `cleaner`, trigger a backup and reset that field or enclosing section to defaults; invalid `enabled`/`showInMenuBar` flags inside `toolPreferences` default silently). The original file is backed up to `config.json.bak` (or a timestamped `config.json.<timestamp>-<id>.bak` if `config.json.bak` already exists). Read-only mode activates when `version` is newer than Orbit supports or when a read/parse/partial-recovery failure also fails to write a backup.
+Orbit recovers valid sections independently if a field in `config.json` is invalid: invalid top-level `notificationsEnabled` or `showDockIconWhenWindowOpen`, invalid `toolPreferences` (including non-object entries or non-boolean `enabled`/`showInMenuBar` values), or invalid fields inside `cloudSync`, `power`, `upgrade`, or `cleaner` trigger a backup and reset that field or enclosing section to defaults (an invalid top-level `version` defaults silently to `1`). The original file is backed up to `config.json.bak` (or a timestamped `config.json.<timestamp>-<id>.bak` if `config.json.bak` already exists). Read-only mode activates when `version` is newer than Orbit supports or when a read/parse/partial-recovery failure also fails to write a backup.
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
 | `version` | `1` | Schema version; newer versions open read-only to avoid overwriting settings |
-| `notificationsEnabled` | `true` | Send macOS notifications for waiting or downloaded macOS updates |
+| `notificationsEnabled` | `true` | Send macOS notifications for waiting or downloaded macOS and Apple software updates |
 | `showDockIconWhenWindowOpen` | `true` | Show Orbit in the Dock and Command-Tab while the main window is open |
 | `toolPreferences` | Menu bar: `cloudSync`, `power` (`true`); `upgrade`, `cleaner` (`false`) | Per-tool `enabled` and `showInMenuBar` flags (all tools start disabled) |
 
@@ -39,7 +39,7 @@ This setup requires a Google Cloud project. If you haven't used Google Cloud bef
 4. Copy the client ID into **Orbit → Cloud Sync**. Add the optional client secret if your Google project supplies one, then choose **Sign in with Google**.
 5. Choose the folders and direction, and run **Test mode** (enabled by default for new configurations) with a small folder before switching to live sync.
 
-Google asks you to grant Orbit access to your entire Drive; choosing a folder in Orbit does not limit that Google permission. Sync can replace files and is not a backup. Only **My Drive** folders are supported (Shared Drives and "Shared with me" folders outside My Drive are not supported). Overwrite downloads replace files without preserving POSIX permissions, extended attributes, or original creation dates, and once a baseline exists, in-place edits that keep the exact same byte size within 2 seconds are not re-hashed.
+Google asks you to grant Orbit access to your entire Drive; choosing a folder in Orbit does not limit that Google permission. Sync can replace files and is not a backup. Only **My Drive** folders are supported (Shared Drives and "Shared with me" folders outside My Drive are not supported). Overwrite downloads preserve existing POSIX permission bits (`0o777`) when replacing a file, though extended attributes and original creation dates are not preserved, and once a baseline exists, in-place edits that keep the exact same byte size within 2 seconds are not re-hashed.
 
 Orbit uses an ephemeral `127.0.0.1` loopback callback with OAuth 2.0 + PKCE, shuts the listener down immediately after sign-in, and polls Google's lightweight Changes API (`startPageToken` + `/drive/v3/changes`) on your chosen interval.
 
@@ -53,8 +53,8 @@ Orbit uses an ephemeral `127.0.0.1` loopback callback with OAuth 2.0 + PKCE, shu
 | `sweepIntervalMinutes` | `30` | How often to check Google Drive's Changes API (clamped `5`–`10080`; UI offers `5 min`–`2 hours`) |
 | `debounceSeconds` | `8` | Wait time after saving a local file before running a sync (clamped `2`–`300`; UI offers `2 sec`–`30 sec`) |
 | `dryRun` | `true` | Test mode — reports actions without modifying files |
-| `excludePatterns` | `.DS_Store`, `*.tmp`, `*.partial`, `*.icloud`, `*.gdoc`, `*.gsheet`, `*.gslides`, `*.gform`, `.git`, `node_modules` | Case-insensitive exact names or simple `*` prefix/suffix globs (bare `*` / `*.` are ignored and middle wildcards match literally; `*.orbit-tmp`, conflict copies, Drive shortcuts, evicted/conflicted iCloud items, macOS package bundles, and symlinks are always skipped; Google-native docs and sizeless Drive items are not copied, though a name collision with a regular file or folder pauses sync safely) |
-| `lastChangePageToken` | `null` | Persisted Google Drive Changes API cursor (captured before listing and saved after a clean live sync) |
+| `excludePatterns` | `.DS_Store`, `*.tmp`, `*.partial`, `*.icloud`, `*.gdoc`, `*.gsheet`, `*.gslides`, `*.gform`, `.git`, `node_modules` | Case-insensitive exact names or simple `*` prefix/suffix globs (bare `*` / `*.` are ignored and middle wildcards match literally; `*.orbit-tmp`, conflict copies, evicted/conflicted/dataless (`SF_DATALESS`) iCloud items, macOS package bundles, and symlinks are always skipped; Google-native docs, Drive shortcuts, and sizeless Drive items are not copied, though a name collision with a regular file or folder pauses sync safely) |
+| `lastChangePageToken` | `null` | Persisted Google Drive Changes API cursor (captured before listing, saved after a clean live sync, updated on zero-change polls when Drive advances `newStartPageToken`, and cleared on account/folder change, sign-out, or token expiry) |
 
 > Legacy `propagateDeletions` keys in older `config.json` files are ignored and dropped on save. Deletions are not synced.
 >
@@ -71,7 +71,7 @@ Orbit uses an ephemeral `127.0.0.1` loopback callback with OAuth 2.0 + PKCE, shu
 | `activeUntil` | `null` | Persisted timer deadline (RFC 3339) checked across relaunches and after wake |
 | `previousACSnapshot` | `null` | Validated AC Power backup captured before 24×7 Mode runs |
 
-Under **Keep Mac awake when Orbit is not running**, Orbit inspects plugged-in `pmset -g custom` AC settings (`sleep`, `disksleep`, `displaysleep`, `womp`, `autorestart`). Before applying 24×7 Mode, Orbit checks that `config.json` is not in read-only mode (newer schema version or failed backup recovery) and reads/validates a snapshot of your previous AC settings (`previousACSnapshot`); if backup capture fails or Orbit is in read-only mode, Orbit aborts without changing system settings. Only the keys reported by `pmset -g custom` for `AC Power:` on your Mac are modified, and the backup is only saved if authorization succeeds. **Restore Previous Settings…** displays the saved timestamp and values before restoring them (and warns if clearing the saved backup fails). If no valid snapshot is saved (including if a stored backup cannot be validated), **Set Suggested Defaults…** applies fixed values (`sleep 10`, `disksleep 10`, `displaysleep 10`, `womp 0`, `autorestart 0`) and clears any invalid backup.
+Under **Keep Mac awake when Orbit is not running**, Orbit inspects plugged-in `pmset -g custom` AC settings (`sleep`, `disksleep`, `displaysleep`, `womp`, `autorestart`). When no valid backup is already saved, Orbit checks that `config.json` is not in read-only mode (newer schema version or failed backup recovery) and reads/validates a snapshot of your previous AC settings (`previousACSnapshot`); if backup capture fails or Orbit is in read-only mode, Orbit aborts without changing system settings. Only the keys reported by `pmset -g custom` for `AC Power:` on your Mac are modified, and the backup is only saved if authorization succeeds. **Restore Previous Settings…** displays the saved timestamp and values before restoring them (and keeps the saved backup if clearing it fails or the settings file is read-only). If no valid snapshot is saved (including if a stored backup cannot be validated), **Set Suggested Defaults…** applies defaults (`sleep 10`, `disksleep 10`, `displaysleep 10`, `womp 0`, `autorestart 0`, scoped to keys present in `pmset -g custom` when readable) and clears any invalid backup.
 
 ## Upgrades
 
@@ -84,10 +84,10 @@ Only tools detected on this Mac are shown. A manual Homebrew update can install 
 | `autoUpgradeEnabled` | `false` | Automatically install eligible npm and uv updates after completed checks. Homebrew and Claude Code remain manual. |
 | `manageHomebrew` / `manageHomebrewCasks` | `true` | Check Homebrew formulae / desktop apps (casks) |
 | `manageClaudeCode` / `manageNpmGlobal` / `manageUvTools` | `true` | Check Claude Code CLI (`npm`, native/unknown read-only, or via Homebrew Apps), global npm packages, and `uv` tools |
-| `checkMacOSUpdates` | `true` | Check waiting macOS system updates |
+| `checkMacOSUpdates` | `true` | Check waiting macOS and Apple software updates |
 | `onlyOnACPower` | `true` | Defer scheduled checks and installs on battery |
 | `macOSReminderDays` | `5` | Days before warning/notifying about a waiting macOS update (clamped to minimum `1`; UI offers `1 day`–`2 weeks`; notification throttle only advances when macOS permits delivery) |
-| `autoInitiateMacOSUpdate` | `false` | Auto-download waiting macOS updates during scheduled checks after reminder threshold (throttles follow-up attempts for 24 hours after any download attempt starts; cancelled attempts revert `lastMacOSDownloadAttemptAt`) |
+| `autoInitiateMacOSUpdate` | `false` | Auto-download waiting macOS/Apple software updates during scheduled checks after reminder threshold (throttles follow-up attempts for 24 hours after any download attempt starts; cancelled attempts revert `lastMacOSDownloadAttemptAt`; skips download if the parsed label is missing or unsafe) |
 
 Note: `uv` tools require a `uv` version supporting `--show-extras` and `--show-with`, and tools installed with `--with` dependencies are skipped so Orbit never strips extras or injected packages.
 
@@ -95,7 +95,7 @@ Persisted macOS update tracking fields in `upgrade`: `firstSeenMacOSUpdate`, `fi
 
 ## Cleaner
 
-Cleaner supports only Claude Code temporary files (`$CLAUDE_CONFIG_DIR/debug` and `shell-snapshots`, defaulting to `~/.claude/debug` and `~/.claude/shell-snapshots`) and Cargo `.crate` archives (`$CARGO_HOME/registry/cache`, defaulting to `~/.cargo/registry/cache`, case-insensitive). Environment overrides are trimmed of ASCII whitespace, must be absolute paths starting with `/`, must not contain `..` path segments or control characters, and neither the path nor its symlink target may resolve to `/`, `/tmp`, `/var`, `/private`, `/private/tmp`, `/private/var`, `/Users`, `/opt`, `/Applications`, or your home directory. Other cache targets and Xcode DerivedData from older versions are no longer cleaned, even if they remain selected in an older settings file. Their own tools may offer separate cleanup commands.
+Cleaner supports only Claude Code temporary files (`$CLAUDE_CONFIG_DIR/debug` and `shell-snapshots`, defaulting to `~/.claude/debug` and `~/.claude/shell-snapshots`) and Cargo `.crate` archives (`$CARGO_HOME/registry/cache`, defaulting to `~/.cargo/registry/cache`, case-insensitive). Environment overrides are trimmed of ASCII spaces and tabs, must be absolute paths starting with `/`, must not contain `..` path segments or control characters, and neither the path nor its symlink target may match (case-insensitively) `/`, `/tmp`, `/var`, `/private`, `/private/tmp`, `/private/var`, `/Users`, `/opt`, `/Applications`, `/Library`, `/Volumes`, your home directory (or its symlink-resolved path), `~/Library`, or anything under `/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/private/etc`, `/dev`, `~/Desktop`, `~/Documents`, `~/Downloads`, or `~/.ssh`. Other cache targets and Xcode DerivedData from older versions are no longer cleaned, even if they remain selected in an older settings file. Their own tools may offer separate cleanup commands.
 
 Turning **Automatic cleanup** on schedules recurring cleanup. Orbit filters supported files by modification date (up to 32 directory levels deep) and skips detected running tools for the current user — including script-based and versioned Claude Code installs (failing closed if process detection fails). Permanent deletion traverses and unlinks via `O_NOFOLLOW`/`openat`/`unlinkat` after re-checking file identity/size/mtime; Trash moves re-verify the pinned cache folder, every ancestor directory, and file metadata before calling macOS Trash. Trash is the default; switching to permanent deletion (or turning on Automatic cleanup while permanent deletion is active) prompts for confirmation.
 

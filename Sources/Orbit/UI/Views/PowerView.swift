@@ -179,6 +179,7 @@ struct PowerView: View {
                             .controlSize(.small)
                             .disabled(store.power.isRefreshingSnapshot)
                             .accessibilityLabel(store.power.isRefreshingSnapshot ? "Refreshing power settings" : "Refresh power settings")
+                            .accessibilityHint("Reads current plugged-in power settings from macOS")
                             .help("Read current plugged-in power settings from macOS")
                         }
 
@@ -187,7 +188,7 @@ struct PowerView: View {
                                 Image(systemName: "exclamationmark.triangle")
                                     .foregroundStyle(OrbitTheme.statusAmber)
                                     .accessibilityHidden(true)
-                                Text("Couldn't read plugged-in power settings from macOS. Showing the last known values — click Refresh to try again.")
+                                Text("Couldn't read plugged-in power settings from macOS. Click Refresh to try again.")
                                     .font(.caption)
                                     .foregroundStyle(OrbitTheme.statusAmber)
                             }
@@ -201,7 +202,7 @@ struct PowerView: View {
                             metricBox("Restart after power cut", store.power.pmsetSnapshot.autoRestartOnPowerLoss)
                         }
 
-                        let readOnlyBlocksBackup = store.configReadOnlyMessage != nil && !store.power.canRestoreSavedACSnapshot
+                        let readOnlyBlocksBackup = ConfigStore.readOnlyMessage != nil && !store.power.canRestoreSavedACSnapshot
                         HStack(spacing: 10) {
                             Button {
                                 activeDialog = .alwaysOn
@@ -218,7 +219,8 @@ struct PowerView: View {
                             .buttonStyle(.borderedProminent)
                             .tint(OrbitTheme.powerButtonTint)
                             .disabled(store.power.isApplyingSystemProfile || readOnlyBlocksBackup)
-                            .help(readOnlyBlocksBackup ? "Orbit can't save a backup while config.json is read-only." : "")
+                            .help(readOnlyBlocksBackup ? "Orbit can't save a backup while your settings file is read-only." : "")
+                            .accessibilityHint(readOnlyBlocksBackup ? "Orbit can't save a backup while your settings file is read-only." : "Opens confirmation to update plugged-in macOS power settings")
 
                             Button {
                                 activeDialog = .restore(
@@ -237,6 +239,7 @@ struct PowerView: View {
                                 }
                             }
                             .disabled(store.power.isApplyingSystemProfile)
+                            .accessibilityHint("Opens confirmation to restore plugged-in macOS power settings")
                         }
 
                         if let feedback = store.power.systemProfileFeedback {
@@ -382,6 +385,7 @@ struct PowerView: View {
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.035)))
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label), \(value == "—" ? "Unavailable" : value)")
     }
 }

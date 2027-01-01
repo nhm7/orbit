@@ -49,6 +49,7 @@ struct StatusPill: View {
                 Circle()
                     .fill(health.color)
                     .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
             }
             Text(health.label)
                 .font(.caption.weight(.medium))
@@ -285,7 +286,7 @@ enum ToolSummaryFormatter {
                 let base: String
                 switch cleaner.lastCleanedMovedToTrash {
                 case true: base = "Moved \(sizeStr) to Trash"
-                case false: base = "Cleaned \(sizeStr)"
+                case false: base = "Deleted \(sizeStr) permanently"
                 case nil: base = "Removed \(sizeStr)"
                 }
                 if errorCount > 0 {
@@ -303,12 +304,17 @@ enum ToolSummaryFormatter {
         }
 
         let bytes = selectedReports.reduce(Int64(0)) { $0 + $1.remainingBytes }
+        let files = selectedReports.reduce(0) { $0 + $1.eligibleFiles }
         if bytes > 0 {
             let formatted = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
             if errorCount > 0 {
                 return "\(formatted) ready to clean · \(errorCount) error\(errorCount == 1 ? "" : "s")"
             }
             return "\(formatted) ready to clean"
+        }
+        if files > 0 {
+            let label = "\(files) empty file\(files == 1 ? "" : "s") ready to clean"
+            return errorCount > 0 ? "\(label) · \(errorCount) error\(errorCount == 1 ? "" : "s")" : label
         }
         if errorCount > 0 {
             return "Some items couldn't be scanned."

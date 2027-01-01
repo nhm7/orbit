@@ -94,16 +94,16 @@ enum ProcessRunner {
 
         var pending: [(state: OSAllocatedUnfairLock<RunState>, pid: pid_t)] = []
         for state in states {
-            let info = state.withLock { s -> (sendSigterm: Bool, pid: pid_t, exited: Bool) in
+            let pid = state.withLock { s -> pid_t in
                 let shouldSend = !s.cancelled && !s.exited && s.pid > 0
                 if !s.exited { s.cancelled = true }
-                return (shouldSend, s.pid, s.exited)
+                if shouldSend {
+                    Darwin.kill(-s.pid, SIGTERM)
+                }
+                return (s.pid > 0 && !s.exited) ? s.pid : 0
             }
-            if info.sendSigterm {
-                Darwin.kill(-info.pid, SIGTERM)
-            }
-            if info.pid > 0 && !info.exited {
-                pending.append((state, info.pid))
+            if pid > 0 {
+                pending.append((state, pid))
             }
         }
         guard !pending.isEmpty else { return }

@@ -36,6 +36,12 @@ struct CleanerView: View {
             .reduce(Int64(0)) { $0 + $1.remainingBytes }
     }
 
+    private var selectedEligibleFiles: Int {
+        store.cleaner.reports
+            .filter { store.config.cleaner.isTargetEnabled($0.id) }
+            .reduce(0) { $0 + $1.eligibleFiles }
+    }
+
     private var isScanStale: Bool {
         guard let lastMin = store.cleaner.lastScannedMinDays else { return false }
         let selected = Set(detectedTargets.filter { store.config.cleaner.isTargetEnabled($0) })
@@ -391,7 +397,7 @@ struct CleanerView: View {
     private var cleanedVerb: String {
         switch store.cleaner.lastCleanedMovedToTrash {
         case true: return "Trashed"
-        case false: return "Cleaned"
+        case false: return "Deleted permanently"
         case nil: return "Removed"
         }
     }
@@ -408,7 +414,7 @@ struct CleanerView: View {
                     ? "Scan first to check for eligible files"
                     : (store.cleaner.lastRunWasCancelled || isScanStale || store.cleaner.lastActionWasClean
                         ? "Run a fresh scan before cleaning"
-                        : (selectedReclaimableBytes == 0 ? "No eligible old files were found" : nil))))
+                        : ((selectedReclaimableBytes == 0 && selectedEligibleFiles == 0) ? "No eligible old files were found" : nil))))
         return HStack(spacing: 8) {
             if isBusy {
                 ProgressView().controlSize(.small)
@@ -431,12 +437,12 @@ struct CleanerView: View {
 
             Button {
                 let actionableCount = store.cleaner.reports.filter {
-                    store.config.cleaner.isTargetEnabled($0.id) && !$0.skippedBecauseBusy && $0.remainingBytes > 0
+                    store.config.cleaner.isTargetEnabled($0.id) && !$0.skippedBecauseBusy && ($0.remainingBytes > 0 || $0.eligibleFiles > 0)
                 }.count
                 let categoryCount = actionableCount > 0 ? actionableCount : enabledDetectedCount
                 let sizeText = selectedReclaimableBytes > 0
                     ? ByteCountFormatter.string(fromByteCount: selectedReclaimableBytes, countStyle: .file)
-                    : "old unused files"
+                    : (selectedEligibleFiles == 1 ? "1 empty file" : "\(selectedEligibleFiles) empty files")
                 activeDialog = .clean(
                     moveToTrash: store.config.cleaner.moveToTrash,
                     sizeText: sizeText,

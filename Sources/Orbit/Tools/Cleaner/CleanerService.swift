@@ -48,24 +48,11 @@ enum CacheTargetID: String, CaseIterable, Identifiable, Sendable {
     }
 
     private static func envDirectory(named name: String, fallback: URL) -> URL {
-        guard let untrimmed = ProcessInfo.processInfo.environment[name],
-              !untrimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || (0x80...0x9F).contains($0.value) }) else {
-            return fallback
-        }
-        let raw = untrimmed.trimmingCharacters(in: .whitespaces)
-        guard raw.hasPrefix("/"),
-              !raw.split(separator: "/").contains("..") else {
-            return fallback
-        }
-        let standardizedURL = URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
-        let standardized = standardizedURL.path
-        let resolved = standardizedURL.resolvingSymlinksInPath().standardizedFileURL.path
-        let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
-        let disallowedRoots: Set<String> = ["/", "/tmp", "/var", "/private", "/private/tmp", "/private/var", "/Users", "/opt", "/Applications", homePath]
-        guard !disallowedRoots.contains(standardized), !disallowedRoots.contains(resolved) else {
-            return fallback
-        }
-        return URL(fileURLWithPath: standardized, isDirectory: true)
+        CleanerPolicy.validatedEnvDirectory(
+            rawValue: ProcessInfo.processInfo.environment[name],
+            fallback: fallback,
+            homeDirectory: FileManager.default.homeDirectoryForCurrentUser
+        )
     }
 
     var paths: [URL] {
@@ -294,7 +281,7 @@ final class CleanerService: ObservableObject {
                 self.lastCleanedMovedToTrash = cfg.moveToTrash
             }
             self.lastScannedMinDays = max(1, cfg.minUnusedDays)
-            self.lastScannedTargets = Set(targetsToRun)
+            self.lastScannedTargets = self.lastRunWasCancelled ? Set(results.map(\.id)) : Set(targetsToRun)
             if !dryRun {
                 self.lastCleanedBytes = results.reduce(0) { $0 + $1.cleanedBytes }
             }

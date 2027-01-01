@@ -73,7 +73,7 @@ Outputs `dist/Orbit.app`, `dist/Orbit-<version>-arm64-macos.zip`, `dist/Orbit-<v
 ./Scripts/test_local.sh
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs a sequential pipeline (`validate` → read-only `macos` tests/build → `main`-only `release` packaging, GitHub Release, and Homebrew Cask update). Outdated PR runs cancel automatically, while `main` release runs run to completion.
+GitHub Actions (`.github/workflows/ci.yml`) runs a sequential pipeline (`validate` → read-only `macos` tests/build → `main`-only `release` packaging, GitHub Release, and Homebrew Cask update), with `.github/workflows/release.yml` providing manual versioned releases. Outdated PR runs cancel automatically, while `main` release runs run to completion.
 
 ## Documentation
 
@@ -86,7 +86,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs a sequential pipeline (`validat
 
 Orbit has no telemetry or Orbit cloud backend. It does contact Google when you connect Drive, and contacts the relevant update services when checking for updates. Google sign-in requests access to your entire Drive, even if you select one folder to sync. You can disconnect from Orbit and revoke its access in your Google account.
 
-Settings are stored at `~/Library/Application Support/Orbit/config.json` (with unreadable configs preserved as `config.json.bak` backups), sync baselines at `~/Library/Application Support/Orbit/manifests/` (storing account email/ID, Drive folder/file IDs, and synced relative paths), and Google credentials/tokens in macOS Keychain. Activity logs are stored at `~/Library/Logs/Orbit/` and may include error details, file paths, and your signed-in Google account email. Clearing the activity list in the app does not delete the saved log files.
+Settings are stored at `~/Library/Application Support/Orbit/config.json` (with unreadable configs preserved as `config.json.bak` backups), sync baselines at `~/Library/Application Support/Orbit/manifests/` (storing account email/ID, local root path, Drive folder/file IDs, synced relative paths, file sizes, modification timestamps, and remote MD5 checksums), and Google credentials/tokens in macOS Keychain. Activity logs are stored at `~/Library/Logs/Orbit/` and may include error details, file paths, and your signed-in Google account email. Clearing the activity list in the app does not delete the saved log files.
 
 Keyboard shortcuts: `⌘1`–`⌘7` switch views (`⌘,` also opens Settings), and `⌘R` runs a read-only test/refresh for the current view.
 

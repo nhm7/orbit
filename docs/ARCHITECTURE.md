@@ -15,7 +15,7 @@ Package.swift
 │   │   ├── SyncManifest.swift      # Persistent 3-way baseline manifest for conflict detection & MD5 skips
 │   │   ├── SyncRules.swift         # Exclusion globs & dotfile/extensionless-safe conflict-copy naming
 │   │   └── UpgradePolicy.swift     # Security cooldown, prerelease filtering, Claude Code install classifier & CLI parsers
-│   └── Orbit/                      # Native macOS SwiftUI + AppKit app (#if os(macOS))
+│   └── Orbit/                      # Native macOS SwiftUI + AppKit app (guarded in Package.swift via #if os(macOS))
 │       ├── OrbitApp.swift          # Window (suppressed on launch) + MenuBarExtra entry point
 │       ├── Core/                   # OrbitStore, ConfigStore, EnergyScheduler (+ PowerSourceMonitor), KeychainStore, LaunchAtLogin, NotificationService, OrbitLogger, OrbitMenuBarIcon, OrbitTheme, OrbitTool, ProcessRunner (posix_spawn process groups)
 │       ├── Tools/                  # CloudSync (Drive API v3 + OAuth PKCE), Power, Upgrade, Cleaner services
@@ -53,7 +53,7 @@ flowchart LR
 - **No Electron or WebViews** — native SwiftUI/AppKit keeps memory footprint minimal.
 - **No busy polling** — Cloud Sync listens locally via macOS `FSEvents` with debounce coalescing, skips MD5 hashing of unchanged files using a local baseline manifest (`~/Library/Application Support/Orbit/manifests/`), and checks Google Drive via the lightweight Changes API (`startPageToken` + `/drive/v3/changes`).
 - **Coalesced wakeups** — `NSBackgroundActivityScheduler` sets a 25% tolerance window (minimum 15 seconds) and `.background` QoS so macOS schedules work alongside other system maintenance.
-- **Native IOKit assertions & live power source monitoring** — Keep Awake uses `IOPMAssertionCreateWithName` directly (no child `caffeinate` processes), persists timer deadlines across relaunches, and tracks AC/battery state live via `IOPSNotificationCreateRunLoopSource`.
+- **Native IOKit assertions & live power source monitoring** — Keep Awake uses `IOPMAssertionCreateWithName` directly (no child `caffeinate` processes) and persists timer deadlines across relaunches, while `PowerSourceMonitor` tracks AC/battery state live via `IOPSNotificationCreateRunLoopSource`.
 - **Clean subprocess teardown** — CLI commands run inside their own `posix_spawn` process groups (`POSIX_SPAWN_SETPGROUP`) so timeouts, cancellations, and app quit reap child trees without pipe-drain deadlocks.
 - **AC Power Awareness** — Heavy scheduled tasks (upgrades and cache cleanup) can automatically skip when a MacBook is on battery power while running continuously on desktop Macs (Mac mini, Studio, iMac).
 

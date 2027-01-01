@@ -399,5 +399,9 @@ final class UpgradePolicyTests: XCTestCase {
             .eligible
         )
         XCTAssertEqual(UpgradePolicy.parseMacOSUpdateLabels(from: "* Label:   \n* Label: macOS Tahoe 26.2\n* Label: Command Line Tools"), ["macOS Tahoe 26.2", "Command Line Tools"])
+        XCTAssertEqual(UpgradePolicy.compareVersions("١.0.0", "0.9.0"), -1)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.0.0_١", "1.0.0"), 0)
+        XCTAssertEqual(UpgradePolicy.compareVersions("1.0.0,١", "1.0.0"), 0)
+        XCTAssertFalse(UpgradePolicy.isValidInstalledVersion("١.2.3"))
     }
 }

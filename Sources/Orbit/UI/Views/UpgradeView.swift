@@ -580,6 +580,7 @@ struct UpgradeView: View {
             }
             .disabled(checkDisabledReason != nil)
             .help(checkDisabledReason ?? "Check selected tools for updates now")
+            .accessibilityHint(checkDisabledReason ?? "Check selected tools for updates now")
 
             Button {
                 activeDialog = .installUpdates(
@@ -589,12 +590,13 @@ struct UpgradeView: View {
                     configSnapshot: store.config.upgrade
                 )
             } label: {
-                Label("Update (\(eligibleItems.count))", systemImage: "arrow.down.circle.fill")
+                Label("Update (\(eligibleItems.count))…", systemImage: "arrow.down.circle.fill")
             }
             .buttonStyle(.borderedProminent)
             .tint(OrbitTheme.upgradeButtonTint)
             .disabled(updateDisabledReason != nil)
             .help(updateDisabledReason ?? "Review and install selected ready updates")
+            .accessibilityHint(updateDisabledReason ?? "Review and install selected ready updates")
         }
     }
 

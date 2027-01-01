@@ -42,4 +42,69 @@ public enum CleanerPolicy {
         let candidateResolved = candidate.resolvingSymlinksInPath().standardizedFileURL
         return candidateResolved.path != rootResolved.path && candidateResolved.path.hasPrefix(rootPrefix)
     }
+
+    /// Validates an environment-variable directory override (e.g. `CLAUDE_CONFIG_DIR`, `CARGO_HOME`).
+    /// Rejects control chars, relative or `..` paths, and protected OS/home directories (case-insensitively for APFS).
+    public static func validatedEnvDirectory(
+        rawValue: String?,
+        fallback: URL,
+        homeDirectory: URL
+    ) -> URL {
+        guard let untrimmed = rawValue,
+              !untrimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || (0x80...0x9F).contains($0.value) }) else {
+            return fallback
+        }
+        var start = untrimmed.startIndex
+        var end = untrimmed.endIndex
+        while start < end && (untrimmed[start] == " " || untrimmed[start] == "\t") {
+            start = untrimmed.index(after: start)
+        }
+        while end > start {
+            let prev = untrimmed.index(before: end)
+            if untrimmed[prev] == " " || untrimmed[prev] == "\t" {
+                end = prev
+            } else {
+                break
+            }
+        }
+        let raw = String(untrimmed[start..<end])
+        guard raw.hasPrefix("/"),
+              !raw.split(separator: "/").contains("..") else {
+            return fallback
+        }
+        let standardizedURL = URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
+        let standardized = standardizedURL.path
+        let resolved = standardizedURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let homeStd = homeDirectory.standardizedFileURL.path.lowercased()
+        let homeResolved = homeDirectory.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+
+        var exactDisallowed: Set<String> = [
+            "/", "/tmp", "/var", "/private", "/private/tmp", "/private/var",
+            "/users", "/opt", "/applications", "/library", "/volumes",
+            homeStd, homeResolved
+        ]
+        var prefixDisallowed = [
+            "/system", "/usr", "/bin", "/sbin", "/etc", "/private/etc", "/dev"
+        ]
+        for home in Set([homeStd, homeResolved]) where home != "/" {
+            let base = home.hasSuffix("/") ? String(home.dropLast()) : home
+            prefixDisallowed.append(contentsOf: [
+                "\(base)/desktop",
+                "\(base)/documents",
+                "\(base)/downloads",
+                "\(base)/.ssh"
+            ])
+            exactDisallowed.insert("\(base)/library")
+        }
+
+        func isBlocked(_ path: String) -> Bool {
+            let lower = path.lowercased()
+            if exactDisallowed.contains(lower) { return true }
+            return prefixDisallowed.contains { lower == $0 || lower.hasPrefix($0 + "/") }
+        }
+        guard !isBlocked(standardized), !isBlocked(resolved) else {
+            return fallback
+        }
+        return URL(fileURLWithPath: standardized, isDirectory: true)
+    }
 }

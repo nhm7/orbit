@@ -121,10 +121,6 @@ final class OrbitStore: ObservableObject {
             }
         }
 
-        if config.notificationsEnabled {
-            NotificationService.shared.requestAuthorizationIfNeeded()
-        }
-
         applyAllServices(preservePowerDeadline: true)
 
         startupTask = Task { [weak self] in
@@ -272,6 +268,9 @@ final class OrbitStore: ObservableObject {
         if id == .cloudSync && enabled {
             _ = commitCloudSyncExclusionsDraftIfDirty()
         }
+        if id == .upgrade && enabled && config.notificationsEnabled && config.upgrade.checkMacOSUpdates {
+            NotificationService.shared.requestAuthorizationIfNeeded()
+        }
         var prefs = preferences(for: id)
         prefs.enabled = enabled
         config.setPreferences(prefs, for: id)
@@ -341,10 +340,18 @@ final class OrbitStore: ObservableObject {
     /// Shared warning text for quitting via menu bar, Cmd-Q, or the Dock.
     func quitConfirmationMessage() -> String? {
         let busyTools = ToolID.allCases.filter { isBusy(for: $0) }.map(\.title)
-        guard !busyTools.isEmpty || power.isAsserting else { return nil }
+        let applyingPower = power.isApplyingSystemProfile
+        let signingIn = cloudSync.auth.isSigningIn
+        guard !busyTools.isEmpty || power.isAsserting || applyingPower || signingIn else { return nil }
         var reasons: [String] = []
         if !busyTools.isEmpty {
             reasons.append("\(busyTools.joined(separator: ", ")) \(busyTools.count == 1 ? "is" : "are") currently running")
+        }
+        if applyingPower {
+            reasons.append("macOS 24×7 power settings are being updated")
+        }
+        if signingIn {
+            reasons.append("Google Drive sign-in is in progress")
         }
         if power.isAsserting {
             reasons.append("Keep Awake is active")
@@ -363,6 +370,7 @@ final class OrbitStore: ObservableObject {
         }
         powerSourceMonitor?.stop()
         powerSourceMonitor = nil
+        cloudSync.auth.cancelSignIn()
         cloudSync.stop()
         power.stop()
         upgrade.stop()

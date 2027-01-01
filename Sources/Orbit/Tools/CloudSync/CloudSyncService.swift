@@ -252,6 +252,12 @@ final class CloudSyncService: ObservableObject {
         return fm.fileExists(atPath: path.path) ? path.path : nil
     }
 
+    private nonisolated static func normalizedAccountKey(accountID: String?, accountEmail: String?) -> String? {
+        if let accountID, !accountID.isEmpty { return accountID }
+        if let email = accountEmail?.lowercased(), !email.isEmpty { return email }
+        return nil
+    }
+
     private nonisolated static func manifestURL(for config: CloudSyncConfig, accountKey: String?) -> URL {
         let resolvedLocal = URL(fileURLWithPath: config.iCloudDrivePath, isDirectory: true)
             .resolvingSymlinksInPath().standardizedFileURL.path
@@ -626,10 +632,11 @@ final class CloudSyncService: ObservableObject {
                 self.finishSync(
                     summary: aborted,
                     cfg: cfg,
-                    accountKey: authRef.accountID ?? authRef.accountEmail?.lowercased(),
+                    accountKey: Self.normalizedAccountKey(accountID: authRef.accountID, accountEmail: authRef.accountEmail),
                     preSyncToken: nil,
                     updatedManifest: nil,
                     discoveredFolderIDs: nil,
+                    migratedLegacyManifestURL: nil,
                     generation: generation,
                     authGeneration: authGeneration
                 )
@@ -639,7 +646,7 @@ final class CloudSyncService: ObservableObject {
             await authRef.ensureAccountIdentityLoaded(accessToken: initialToken)
             let accountEmail = authRef.accountEmail
             let accountID = authRef.accountID
-            let accountKey = accountID ?? accountEmail?.lowercased()
+            let accountKey = Self.normalizedAccountKey(accountID: accountID, accountEmail: accountEmail)
 
             if Task.isCancelled {
                 var aborted = SyncSummary(wasDryRun: cfg.dryRun)
@@ -651,6 +658,7 @@ final class CloudSyncService: ObservableObject {
                     preSyncToken: nil,
                     updatedManifest: nil,
                     discoveredFolderIDs: nil,
+                    migratedLegacyManifestURL: nil,
                     generation: generation,
                     authGeneration: authGeneration
                 )
@@ -681,6 +689,7 @@ final class CloudSyncService: ObservableObject {
                         preSyncToken: nil,
                         updatedManifest: nil,
                         discoveredFolderIDs: nil,
+                        migratedLegacyManifestURL: nil,
                         generation: generation,
                         authGeneration: authGeneration
                     )
@@ -690,7 +699,7 @@ final class CloudSyncService: ObservableObject {
             }
 
             // Run directly inside syncTask (not Task.detached) so cancelSync() and stop() propagate cancellation.
-            let (summary, failureLogs, updatedManifest, discoveredFolderIDs) = await Self.performAPISync(
+            let (summary, failureLogs, updatedManifest, discoveredFolderIDs, migratedLegacyManifestURL) = await Self.performAPISync(
                 config: cfg,
                 accountEmail: accountEmail,
                 accountID: accountID,
@@ -717,6 +726,7 @@ final class CloudSyncService: ObservableObject {
                 preSyncToken: preSyncToken,
                 updatedManifest: updatedManifest,
                 discoveredFolderIDs: discoveredFolderIDs,
+                migratedLegacyManifestURL: migratedLegacyManifestURL,
                 generation: generation,
                 authGeneration: authGeneration
             )
@@ -732,6 +742,7 @@ final class CloudSyncService: ObservableObject {
         preSyncToken: String?,
         updatedManifest: SyncManifest?,
         discoveredFolderIDs: Set<String>?,
+        migratedLegacyManifestURL: URL?,
         generation: UInt64,
         authGeneration: UInt64
     ) {
@@ -777,10 +788,17 @@ final class CloudSyncService: ObservableObject {
            configMatches,
            let updatedManifest {
             do {
+                let primaryURL = Self.manifestURL(for: cfg, accountKey: accountKey)
                 try updatedManifest.save(
-                    to: Self.manifestURL(for: cfg, accountKey: accountKey),
+                    to: primaryURL,
                     writer: ConfigStore.writeFileAtomically
                 )
+                if !wasCancelled,
+                   summary.abortedMessage == nil,
+                   let legacyURL = migratedLegacyManifestURL,
+                   legacyURL != primaryURL {
+                    try? FileManager.default.removeItem(at: legacyURL)
+                }
             } catch {
                 OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not save sync baseline manifest: \(error.localizedDescription)")
             }
@@ -985,36 +1003,48 @@ final class CloudSyncService: ObservableObject {
         accountID: String?,
         tokenProvider: @escaping GoogleDriveClient.TokenProvider,
         tokenRefresher: @escaping GoogleDriveClient.TokenRefresher
-    ) async -> (SyncSummary, [String], SyncManifest?, Set<String>?) {
+    ) async -> (SyncSummary, [String], SyncManifest?, Set<String>?, URL?) {
         var summary = SyncSummary(wasDryRun: config.dryRun)
         var logs: [String] = []
         let localRoot = URL(fileURLWithPath: config.iCloudDrivePath, isDirectory: true)
         let resolvedLocalPath = localRoot.resolvingSymlinksInPath().standardizedFileURL.path
         let remoteRootID = config.googleDriveFolderID.isEmpty ? "root" : config.googleDriveFolderID
-        let accountKey = accountID ?? accountEmail?.lowercased()
+        let normalizedID = (accountID?.isEmpty == false) ? accountID : nil
+        let normalizedEmail = (accountEmail?.isEmpty == false) ? accountEmail : nil
+        let accountKey = normalizedAccountKey(accountID: normalizedID, accountEmail: normalizedEmail)
+        if accountKey == nil {
+            logs.append("Google Drive account identity was unavailable; sync baseline is scoped only to this folder pair until identity loads.")
+        }
 
         let manifestPath = manifestURL(for: config, accountKey: accountKey)
+        var migratedLegacyManifestURL: URL?
         let loadedManifestResult: SyncManifestLoadResult = {
             let primary = SyncManifest.load(
                 from: manifestPath,
                 expectedRootFolderID: remoteRootID,
                 expectedLocalRootPath: resolvedLocalPath,
-                expectedAccountID: accountID,
-                expectedAccountEmail: accountEmail
+                expectedAccountID: normalizedID,
+                expectedAccountEmail: normalizedEmail
             )
             if case .missing = primary,
-               let accountID, !accountID.isEmpty,
-               let emailKey = accountEmail?.lowercased(), !emailKey.isEmpty, emailKey != accountID {
+               let normalizedID,
+               let emailKey = normalizedEmail?.lowercased(), emailKey != normalizedID {
                 let legacyURL = manifestURL(for: config, accountKey: emailKey)
                 let legacy = SyncManifest.load(
                     from: legacyURL,
                     expectedRootFolderID: remoteRootID,
                     expectedLocalRootPath: resolvedLocalPath,
-                    expectedAccountID: accountID,
-                    expectedAccountEmail: accountEmail
+                    expectedAccountID: normalizedID,
+                    expectedAccountEmail: normalizedEmail
                 )
-                if case .loaded(let migrated) = legacy {
+                switch legacy {
+                case .loaded(let migrated):
+                    migratedLegacyManifestURL = legacyURL
                     return .loaded(migrated)
+                case .unsupportedVersion:
+                    return legacy
+                case .missing, .corrupt:
+                    break
                 }
             }
             return primary
@@ -1024,14 +1054,14 @@ final class CloudSyncService: ObservableObject {
         case .loaded(let existing):
             baselineManifest = existing
         case .missing:
-            baselineManifest = SyncManifest(rootFolderID: remoteRootID, localRootPath: resolvedLocalPath, accountEmail: accountEmail, accountID: accountID)
+            baselineManifest = SyncManifest(rootFolderID: remoteRootID, localRootPath: resolvedLocalPath, accountEmail: normalizedEmail, accountID: normalizedID)
         case .unsupportedVersion(let ver):
             summary.abortedMessage = "Sync baseline manifest uses a newer format (version \(ver)); update Orbit before syncing."
-            return (summary, logs, nil, nil)
+            return (summary, logs, nil, nil, nil)
         case .corrupt(let error, let backupURL):
             let backupNote = backupURL.map { " (backed up to \($0.lastPathComponent))" } ?? ""
             logs.append("Sync baseline manifest could not be read\(backupNote); rebuilding safely: \(error.localizedDescription)")
-            baselineManifest = SyncManifest(rootFolderID: remoteRootID, localRootPath: resolvedLocalPath, accountEmail: accountEmail, accountID: accountID)
+            baselineManifest = SyncManifest(rootFolderID: remoteRootID, localRootPath: resolvedLocalPath, accountEmail: normalizedEmail, accountID: normalizedID)
         }
         var nextEntries: [String: SyncManifestEntry] = [:]
 
@@ -1052,11 +1082,11 @@ final class CloudSyncService: ObservableObject {
         let localScan = scanLocalDirectory(root: localRoot, excludes: config.excludePatterns)
         if localScan.cancelled {
             summary.markCancelled()
-            return (summary, logs, nil, nil)
+            return (summary, logs, nil, nil, nil)
         }
         if localScan.hadError {
             summary.abortedMessage = "Skipped sync because the iCloud Drive folder couldn't be read. Check Files and Folders permission in System Settings."
-            return (summary, logs, nil, nil)
+            return (summary, logs, nil, nil, nil)
         }
 
         let remoteFiles: [String: RemoteDriveFile]
@@ -1078,15 +1108,15 @@ final class CloudSyncService: ObservableObject {
         } catch {
             if GoogleDriveClient.isCancellationError(error) {
                 summary.markCancelled()
-                return (summary, logs, nil, nil)
+                return (summary, logs, nil, nil, nil)
             }
             summary.abortedMessage = error.localizedDescription
-            return (summary, logs, nil, nil)
+            return (summary, logs, nil, nil, nil)
         }
 
         if Task.isCancelled {
             summary.markCancelled()
-            return (summary, logs, nil, nil)
+            return (summary, logs, nil, nil, nil)
         }
 
         var canonicalMemo: [String: String] = [:]
@@ -1148,14 +1178,13 @@ final class CloudSyncService: ObservableObject {
             let preview = uniqueConflicts.prefix(3).joined(separator: ", ")
             let suffix = uniqueConflicts.count > 3 ? " (and \(uniqueConflicts.count - 3) more)" : ""
             summary.abortedMessage = "Conflicting names or file types: \(preview)\(suffix). Rename them before syncing."
-            return (summary, logs, nil, nil)
+            return (summary, logs, nil, nil, nil)
         }
 
         var canonicalFolderCache: [String: String] = [:]
         for (path, folderID) in folderCache {
             canonicalFolderCache[path.isEmpty ? "" : canonical(path)] = folderID
         }
-        let discoveredFolderIDs = Set(folderCache.values)
 
         var localFilesByCanonical: [String: LocalFileMeta] = [:]
         for (path, meta) in localFiles {
@@ -1248,6 +1277,7 @@ final class CloudSyncService: ObservableObject {
                         let actualLocalMod = try await GoogleDriveClient.downloadFile(
                             id: r.id,
                             to: dest,
+                            rootURL: localRoot,
                             modifiedTime: r.modifiedTime,
                             accessToken: tokenProvider(),
                             tokenRefresher: tokenRefresher,
@@ -1267,7 +1297,7 @@ final class CloudSyncService: ObservableObject {
                     } catch {
                         if GoogleDriveClient.isCancellationError(error) {
                             summary.markCancelled()
-                            return (summary, logs, makePartialCancelManifest(), nil)
+                            return (summary, logs, makePartialCancelManifest(), nil, nil)
                         }
                         if let baseline { nextEntries[canonicalKey] = baseline }
                         summary.errors += 1
@@ -1318,7 +1348,7 @@ final class CloudSyncService: ObservableObject {
                     } catch {
                         if GoogleDriveClient.isCancellationError(error) {
                             summary.markCancelled()
-                            return (summary, logs, makePartialCancelManifest(), nil)
+                            return (summary, logs, makePartialCancelManifest(), nil, nil)
                         }
                         if let baseline { nextEntries[canonicalKey] = baseline }
                         summary.errors += 1
@@ -1343,7 +1373,7 @@ final class CloudSyncService: ObservableObject {
                     let localMD5 = GoogleDriveClient.computeMD5(of: l.url)
                     if Task.isCancelled {
                         summary.markCancelled()
-                        return (summary, logs, makePartialCancelManifest(), nil)
+                        return (summary, logs, makePartialCancelManifest(), nil, nil)
                     }
                     if localMD5 == nil {
                         if let baseline { nextEntries[canonicalKey] = baseline }
@@ -1393,8 +1423,10 @@ final class CloudSyncService: ObservableObject {
                     do {
                         existingNames = Set(try fm.contentsOfDirectory(atPath: l.url.deletingLastPathComponent().path))
                     } catch {
-                        existingNames = []
+                        if let baseline { nextEntries[canonicalKey] = baseline }
+                        summary.errors += 1
                         logs.append("Could not list folder contents for conflict copy naming (\(key)): \(error.localizedDescription)")
+                        continue
                     }
                     let conflictURL = SyncRules.conflictCopyURL(for: l.url, existingNames: existingNames)
                     do {
@@ -1407,6 +1439,7 @@ final class CloudSyncService: ObservableObject {
                             _ = try await GoogleDriveClient.downloadFile(
                                 id: r.id,
                                 to: conflictURL,
+                                rootURL: localRoot,
                                 modifiedTime: r.modifiedTime,
                                 accessToken: tokenProvider(),
                                 tokenRefresher: tokenRefresher,
@@ -1418,7 +1451,7 @@ final class CloudSyncService: ObservableObject {
                     } catch {
                         if GoogleDriveClient.isCancellationError(error) {
                             summary.markCancelled()
-                            return (summary, logs, makePartialCancelManifest(), nil)
+                            return (summary, logs, makePartialCancelManifest(), nil, nil)
                         }
                         if let baseline { nextEntries[canonicalKey] = baseline }
                         summary.errors += 1
@@ -1430,6 +1463,7 @@ final class CloudSyncService: ObservableObject {
                             let actualLocalMod = try await GoogleDriveClient.downloadFile(
                                 id: r.id,
                                 to: l.url,
+                                rootURL: localRoot,
                                 modifiedTime: r.modifiedTime,
                                 accessToken: tokenProvider(),
                                 tokenRefresher: tokenRefresher,
@@ -1453,7 +1487,7 @@ final class CloudSyncService: ObservableObject {
                             summary.conflictsPreserved = max(0, summary.conflictsPreserved - 1)
                             if GoogleDriveClient.isCancellationError(error) {
                                 summary.markCancelled()
-                                return (summary, logs, makePartialCancelManifest(), nil)
+                                return (summary, logs, makePartialCancelManifest(), nil, nil)
                             }
                             if let baseline { nextEntries[canonicalKey] = baseline }
                             summary.errors += 1
@@ -1492,7 +1526,7 @@ final class CloudSyncService: ObservableObject {
                             }
                             if GoogleDriveClient.isCancellationError(error) {
                                 summary.markCancelled()
-                                return (summary, logs, makePartialCancelManifest(), nil)
+                                return (summary, logs, makePartialCancelManifest(), nil, nil)
                             }
                             if let baseline { nextEntries[canonicalKey] = baseline }
                             summary.errors += 1
@@ -1509,6 +1543,7 @@ final class CloudSyncService: ObservableObject {
                         let actualLocalMod = try await GoogleDriveClient.downloadFile(
                             id: r.id,
                             to: l.url,
+                            rootURL: localRoot,
                             modifiedTime: r.modifiedTime,
                             accessToken: tokenProvider(),
                             tokenRefresher: tokenRefresher,
@@ -1529,7 +1564,7 @@ final class CloudSyncService: ObservableObject {
                     } catch {
                         if GoogleDriveClient.isCancellationError(error) {
                             summary.markCancelled()
-                            return (summary, logs, makePartialCancelManifest(), nil)
+                            return (summary, logs, makePartialCancelManifest(), nil, nil)
                         }
                         if let baseline { nextEntries[canonicalKey] = baseline }
                         summary.errors += 1
@@ -1568,7 +1603,7 @@ final class CloudSyncService: ObservableObject {
                     } catch {
                         if GoogleDriveClient.isCancellationError(error) {
                             summary.markCancelled()
-                            return (summary, logs, makePartialCancelManifest(), nil)
+                            return (summary, logs, makePartialCancelManifest(), nil, nil)
                         }
                         if let baseline { nextEntries[canonicalKey] = baseline }
                         summary.errors += 1
@@ -1588,12 +1623,12 @@ final class CloudSyncService: ObservableObject {
                 updatedManifest = SyncManifest(
                     rootFolderID: remoteRootID,
                     localRootPath: resolvedLocalPath,
-                    accountEmail: accountEmail,
-                    accountID: accountID,
+                    accountEmail: normalizedEmail,
+                    accountID: normalizedID,
                     updatedAt: Date(),
                     entries: nextEntries
                 )
-                outFolders = discoveredFolderIDs
+                outFolders = Set(canonicalFolderCache.values)
             } else if summary.wasCancelled {
                 updatedManifest = makePartialCancelManifest()
                 outFolders = nil
@@ -1606,7 +1641,7 @@ final class CloudSyncService: ObservableObject {
             outFolders = nil
         }
 
-        return (summary, logs, updatedManifest, outFolders)
+        return (summary, logs, updatedManifest, outFolders, migratedLegacyManifestURL)
     }
 
     private nonisolated static func uploadSafely(
@@ -1622,20 +1657,30 @@ final class CloudSyncService: ObservableObject {
         logs: inout [String]
     ) async throws -> (id: String?, modifiedTime: Date?, md5Checksum: String?, size: Int64?, alignedLocalModified: Date?) {
         let fm = FileManager.default
-        try Task.checkCancellation()
-        guard try SyncFileSnapshot.capture(local.url) == local.snapshot else {
-            throw GoogleDriveAPIError.localFileChanged
-        }
         let tempDirectory = fm.temporaryDirectory.appendingPathComponent("Orbit-" + UUID().uuidString, isDirectory: true)
-        try fm.createDirectory(at: tempDirectory, withIntermediateDirectories: false,
-                               attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: tempDirectory) }
         let staged = tempDirectory.appendingPathComponent("upload")
-        try cloneOrCopyItem(from: local.url, to: staged)
-        guard try SyncFileSnapshot.capture(local.url) == local.snapshot else {
-            throw GoogleDriveAPIError.localFileChanged
+        var didCreateTemp = false
+        defer {
+            if didCreateTemp { try? fm.removeItem(at: tempDirectory) }
         }
-        try Task.checkCancellation()
+        do {
+            try Task.checkCancellation()
+            guard try SyncFileSnapshot.capture(local.url) == local.snapshot else {
+                throw GoogleDriveAPIError.localFileChanged
+            }
+            try fm.createDirectory(at: tempDirectory, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+            didCreateTemp = true
+            try cloneOrCopyItem(from: local.url, to: staged)
+            guard try SyncFileSnapshot.capture(local.url) == local.snapshot else {
+                throw GoogleDriveAPIError.localFileChanged
+            }
+            try Task.checkCancellation()
+        } catch let uploadErr as DriveUploadError {
+            throw uploadErr
+        } catch {
+            throw DriveUploadError(underlying: error, didAttemptBody: false)
+        }
         let uploaded = try await GoogleDriveClient.uploadFile(
             localURL: staged,
             name: local.url.lastPathComponent,
@@ -1670,6 +1715,12 @@ final class CloudSyncService: ObservableObject {
     private nonisolated static func relativeParent(of relativePath: String) -> String {
         guard let lastSlash = relativePath.lastIndex(of: "/") else { return "" }
         return String(relativePath[..<lastSlash])
+    }
+
+    private nonisolated static func isDatalessItem(atPath path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return false }
+        return (st.st_flags & UInt32(SF_DATALESS)) != 0
     }
 
     private nonisolated static func scanLocalDirectory(root: URL, excludes: [String]) -> ScanResult {
@@ -1749,6 +1800,12 @@ final class CloudSyncService: ObservableObject {
             if values.isPackage == true {
                 evictedPaths.insert(relative)
                 enumerator.skipDescendants()
+                continue
+            }
+            // Protect BSD SF_DATALESS FileProvider placeholders even if isUbiquitousItem is false or stale.
+            if isDatalessItem(atPath: fullPath) {
+                evictedPaths.insert(relative)
+                if values.isDirectory == true { enumerator.skipDescendants() }
                 continue
             }
             // Skip cloud-only, outdated (.downloaded), actively downloading, or unresolved-conflict iCloud items.

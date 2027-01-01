@@ -451,7 +451,7 @@ public enum UpgradePolicy {
         return withoutPep440Pre
             .split(separator: ".")
             .map { segment in
-                let digits = segment.prefix { $0.isNumber }
+                let digits = segment.prefix { $0.isASCII && $0.isNumber }
                 return Int(digits) ?? 0
             }
     }
@@ -460,13 +460,13 @@ public enum UpgradePolicy {
         let base = body.split(separator: "-", maxSplits: 1).first.map(String.init) ?? body
         var parts: [Int] = []
         if let idx = base.firstIndex(of: "_") {
-            let tail = base[base.index(after: idx)...].prefix { $0.isNumber }
+            let tail = base[base.index(after: idx)...].prefix { $0.isASCII && $0.isNumber }
             if let val = Int(tail) { parts.append(val) }
         }
         if let idx = base.firstIndex(of: ",") {
             let segs = base[base.index(after: idx)...].split(separator: ".")
             for seg in segs {
-                let digits = seg.prefix { $0.isNumber }
+                let digits = seg.prefix { $0.isASCII && $0.isNumber }
                 if let val = Int(digits) { parts.append(val) }
             }
         }

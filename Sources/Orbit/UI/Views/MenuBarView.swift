@@ -104,6 +104,7 @@ struct MenuBarView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Stops Keep Awake, Cloud Sync, Upgrades, and Cleaner. Any 24×7 macOS power settings you enabled stay active.")
+                .accessibilityHint("Stops Keep Awake, Cloud Sync, Upgrades, and Cleaner. Any 24×7 macOS power settings you enabled stay active.")
             }
             .padding(.horizontal, 4)
         }
@@ -155,6 +156,8 @@ private struct MenuBarToolRow: View {
                             store.requestOpenMainWindow(tab: .tool(.cloudSync))
                         } else if newValue && tool == .cleaner && !store.config.cleaner.moveToTrash {
                             store.requestOpenMainWindow(tab: .tool(.cleaner))
+                        } else if newValue && tool == .upgrade && store.config.upgrade.autoUpgradeEnabled && store.config.upgrade.cooldownHours < 1 {
+                            store.requestOpenMainWindow(tab: .tool(.upgrade))
                         } else {
                             store.setEnabled(newValue, for: tool)
                         }
@@ -201,6 +204,9 @@ private struct MenuBarToolRow: View {
         }
         if !store.isEnabled(tool) && tool == .cleaner && !store.config.cleaner.moveToTrash {
             return "Opens Cleaner so you can confirm automatic permanent deletion"
+        }
+        if !store.isEnabled(tool) && tool == .upgrade && store.config.upgrade.autoUpgradeEnabled && store.config.upgrade.cooldownHours < 1 {
+            return "Opens Upgrades so you can confirm automatic installs with no waiting period"
         }
         return store.isEnabled(tool) ? "Turn off \(tool.activationLabel.lowercased())" : "Turn on \(tool.activationLabel.lowercased())"
     }

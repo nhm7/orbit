@@ -391,14 +391,31 @@ final class PowerManager: ObservableObject {
                 OrbitLogger.shared.log(.warning, category: "Keep Awake", "Could not read pmset -g custom: \(detail)")
                 continue
             }
+            let parsed = ParsedPmset.parse(result.stdout, requireACSection: true)
+            if parsed == ParsedPmset() {
+                snapshotReadFailed = true
+                OrbitLogger.shared.log(.warning, category: "Keep Awake", "pmset -g custom output did not include readable AC Power settings")
+                continue
+            }
             snapshotReadFailed = false
-            pmsetSnapshot = ParsedPmset.parse(result.stdout, requireACSection: true)
+            pmsetSnapshot = parsed
         } while needsSnapshotRefresh
     }
 
     private static let alwaysOnArgs = ["pmset", "-c", "sleep", "0", "disksleep", "0", "womp", "1", "autorestart", "1", "displaysleep", "10"]
     private static let normalArgs = ["pmset", "-c", "sleep", "10", "disksleep", "10", "womp", "0", "autorestart", "0", "displaysleep", "10"]
     static let recommendedAlwaysOnCommand = "sudo \(alwaysOnArgs.joined(separator: " "))"
+
+    private static func scopedNormalArgs(for snapshot: PmsetACSnapshot?) -> [String] {
+        guard let snapshot else { return normalArgs }
+        var args = ["-c"]
+        if snapshot.sleep != nil { args.append(contentsOf: ["sleep", "10"]) }
+        if snapshot.disksleep != nil { args.append(contentsOf: ["disksleep", "10"]) }
+        if snapshot.womp != nil { args.append(contentsOf: ["womp", "0"]) }
+        if snapshot.autorestart != nil { args.append(contentsOf: ["autorestart", "0"]) }
+        if snapshot.displaysleep != nil { args.append(contentsOf: ["displaysleep", "10"]) }
+        return args.count > 1 ? ["pmset"] + args : normalArgs
+    }
 
     func applySystemProfile(alwaysOn: Bool) async {
         guard !isApplyingSystemProfile else { return }
@@ -451,12 +468,16 @@ final class PowerManager: ObservableObject {
             } else {
                 restoringSnapshot = false
                 clearingCorruptSnapshot = true
-                argList = Self.normalArgs
+                let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
+                let liveSnapshot = current.succeeded ? PmsetACSnapshot.parseCustomOutput(current.stdout) : nil
+                argList = Self.scopedNormalArgs(for: liveSnapshot)
             }
         } else {
             restoringSnapshot = false
             clearingCorruptSnapshot = false
-            argList = Self.normalArgs
+            let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
+            let liveSnapshot = current.succeeded ? PmsetACSnapshot.parseCustomOutput(current.stdout) : nil
+            argList = Self.scopedNormalArgs(for: liveSnapshot)
         }
 
         let command = "/usr/bin/\(argList.joined(separator: " "))"
@@ -467,29 +488,36 @@ final class PowerManager: ObservableObject {
             if let pendingBackup {
                 activeConfig.previousACSnapshot = pendingBackup
                 savedACSnapshot = pendingBackup
-                if onConfigPersist?(activeConfig) == false {
+                if onConfigPersist?(activeConfig) != true {
                     saveFailed = true
                 }
             } else if restoringSnapshot || clearingCorruptSnapshot {
-                activeConfig.previousACSnapshot = nil
-                savedACSnapshot = nil
-                if onConfigPersist?(activeConfig) == false {
+                if onConfigPersist == nil || ConfigStore.readOnlyMessage != nil {
                     saveFailed = true
+                } else {
+                    let previousSnapshot = activeConfig.previousACSnapshot
+                    activeConfig.previousACSnapshot = nil
+                    if onConfigPersist?(activeConfig) == true {
+                        savedACSnapshot = nil
+                    } else {
+                        activeConfig.previousACSnapshot = previousSnapshot
+                        saveFailed = true
+                    }
                 }
             }
             await refreshSystemPowerSnapshot()
             let msg: String
             if alwaysOn {
                 msg = saveFailed
-                    ? "24×7 settings turned on, but Orbit couldn't save the backup to config.json."
+                    ? "24×7 settings turned on, but Orbit couldn't save the backup to your settings file."
                     : "24×7 settings turned on for supported plugged-in power keys."
             } else if restoringSnapshot {
                 msg = saveFailed
-                    ? "Restored your previous plugged-in power settings, but Orbit couldn't clear the saved backup in config.json."
+                    ? "Restored your previous plugged-in power settings, but Orbit couldn't clear the saved backup in your settings file."
                     : "Restored your previous plugged-in power settings."
             } else {
                 msg = saveFailed
-                    ? "Suggested plugged-in power defaults applied, but Orbit couldn't clear the saved backup in config.json."
+                    ? "Suggested plugged-in power defaults applied, but Orbit couldn't clear the saved backup in your settings file."
                     : "Suggested plugged-in power defaults applied."
             }
             systemProfileIsError = saveFailed

@@ -233,14 +233,14 @@ def scan_swift(src: str, path: pathlib.Path) -> int:
 
     stripped_src = "".join(stripped_chars)
 
-    # Pure-Foundation allowlist guard for cross-platform OrbitCore (handles modifiers, decl kinds, and `;`)
-    if path.parts[:2] == ("Sources", "OrbitCore"):
-        allowed_modules = {"Foundation"}
+    # Pure-Foundation allowlist guard for cross-platform OrbitCore and OrbitCoreTests (handles modifiers, decl kinds, and `;`)
+    if path.parts[:2] in {("Sources", "OrbitCore"), ("Tests", "OrbitCoreTests")}:
+        allowed_modules = {"Foundation"} if path.parts[:2] == ("Sources", "OrbitCore") else {"Foundation", "XCTest", "OrbitCore"}
         for raw_line in stripped_src.splitlines():
             for stmt in raw_line.split(";"):
                 m = IMPORT_RE.match(stmt)
                 if m and m.group(1) not in allowed_modules:
-                    print(f"    ERROR: OrbitCore must stay pure Foundation; found import {m.group(1)} in {path}")
+                    print(f"    ERROR: {path.parts[0]}/{path.parts[1]} must stay cross-platform; found import {m.group(1)} in {path}")
                     errors += 1
 
     if_depth = 0
@@ -260,7 +260,7 @@ def scan_swift(src: str, path: pathlib.Path) -> int:
     return errors
 
 bad = 0
-for p in sorted(list(pathlib.Path("Sources").rglob("*.swift")) + list(pathlib.Path("Tests").rglob("*.swift"))):
+for p in sorted(list(pathlib.Path("Sources").rglob("*.swift")) + list(pathlib.Path("Tests").rglob("*.swift")) + [pathlib.Path("Package.swift")]):
     bad += scan_swift(p.read_text(encoding="utf-8"), p)
 if bad:
     sys.exit(1)
@@ -272,6 +272,10 @@ if [[ "${SKIP_SWIFT_TEST:-0}" == "1" ]]; then
   echo "    SKIP: SKIP_SWIFT_TEST=1"
 elif command -v swift >/dev/null 2>&1; then
   swift test
+  if [[ "$(uname -s)" == "Darwin" && "${SKIP_SWIFT_BUILD:-0}" != "1" ]]; then
+    echo "==> 8. Building Orbit executable (debug)"
+    swift build
+  fi
 else
   echo "    SKIP: swift toolchain not installed in this environment (CI runs swift test on macos-26)"
 fi

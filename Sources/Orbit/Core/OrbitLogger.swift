@@ -113,7 +113,10 @@ final class OrbitLogger: ObservableObject {
                 systemLogger.error("Refusing to write orbit.log through a symbolic link directory")
                 return
             }
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            let currentMode = (attrs[.posixPermissions] as? NSNumber)?.intValue
+            if currentMode != 0o700 {
+                try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            }
         } catch {
             systemLogger.error("Failed to prepare log directory: \(error.localizedDescription, privacy: .public)")
             return

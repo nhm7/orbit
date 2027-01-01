@@ -89,4 +89,32 @@ final class CleanerPolicyTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: escapingLink, withDestinationURL: secret)
         XCTAssertFalse(CleanerPolicy.isContainedPath(root: tempRoot, candidate: escapingLink))
     }
+
+    func testValidatedEnvDirectory() {
+        let home = URL(fileURLWithPath: "/Users/example", isDirectory: true)
+        let fallback = home.appendingPathComponent(".cargo", isDirectory: true)
+
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: nil, fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "relative/path", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/../other", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/cargo\n", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/users/example", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/System/Library/Caches", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/Desktop/cargo", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/Documents", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/Downloads/x", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/.ssh/cargo", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Library", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Volumes", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/Library", fallback: fallback, homeDirectory: home), fallback)
+        XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/etc/cargo", fallback: fallback, homeDirectory: home), fallback)
+
+        let custom = CleanerPolicy.validatedEnvDirectory(rawValue: " \t/Volumes/External/cargo\t ", fallback: fallback, homeDirectory: home)
+        XCTAssertEqual(custom.path, "/Volumes/External/cargo")
+        let libSub = CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/Library/Caches/cargo", fallback: fallback, homeDirectory: home)
+        XCTAssertEqual(libSub.path, "/Users/example/Library/Caches/cargo")
+        // Non-ASCII whitespace (NBSP) must not be trimmed away.
+        let nbsp = CleanerPolicy.validatedEnvDirectory(rawValue: "\u{00A0}/Volumes/External/cargo", fallback: fallback, homeDirectory: home)
+        XCTAssertEqual(nbsp, fallback)
+    }
 }

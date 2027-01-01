@@ -123,12 +123,18 @@ enum ConfigStore {
                         enabledVal = e.boolValue
                     } else {
                         enabledVal = false
+                        if entry["enabled"] != nil {
+                            skipped.append("toolPreferences.\(key).enabled")
+                        }
                     }
                     let showVal: Bool
                     if let s = entry["showInMenuBar"] as? NSNumber, CFGetTypeID(s) == CFBooleanGetTypeID() {
                         showVal = s.boolValue
                     } else {
                         showVal = defaultShow
+                        if entry["showInMenuBar"] != nil {
+                            skipped.append("toolPreferences.\(key).showInMenuBar")
+                        }
                     }
                     resolved[key] = ToolPreferences(enabled: enabledVal, showInMenuBar: showVal)
                 }

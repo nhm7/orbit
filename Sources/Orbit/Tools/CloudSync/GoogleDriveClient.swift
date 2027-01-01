@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 import OrbitCore
 
 struct RemoteDriveFolder: Identifiable, Equatable, Sendable {
@@ -411,10 +412,44 @@ enum GoogleDriveClient {
 
     // MARK: - Streaming File Operations
 
+    private static func verifyNoSymlinkAncestors(of destination: URL, within rootURL: URL) throws {
+        let rootPath = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let destParentPath = destination.deletingLastPathComponent().standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        if destParentPath == rootPath {
+            var rootSt = stat()
+            if lstat(rootPath, &rootSt) == 0, (rootSt.st_mode & S_IFMT) == S_IFLNK {
+                throw GoogleDriveAPIError.unsafePath(destination.lastPathComponent)
+            }
+            return
+        }
+        guard destParentPath.hasPrefix(rootPrefix) else {
+            throw GoogleDriveAPIError.unsafePath(destination.lastPathComponent)
+        }
+        var current = rootPath
+        let relative = String(destParentPath.dropFirst(rootPrefix.count))
+        for segment in relative.split(separator: "/") {
+            current = current.hasSuffix("/") ? "\(current)\(segment)" : "\(current)/\(segment)"
+            var st = stat()
+            let rc = lstat(current, &st)
+            if rc == 0 {
+                let mode = st.st_mode & S_IFMT
+                if mode == S_IFLNK || mode != S_IFDIR {
+                    throw GoogleDriveAPIError.unsafePath(destination.lastPathComponent)
+                }
+            } else if errno == ENOENT {
+                break
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+    }
+
     @discardableResult
     static func downloadFile(
         id: String,
         to destination: URL,
+        rootURL: URL? = nil,
         modifiedTime: Date,
         accessToken: String,
         tokenRefresher: TokenRefresher? = nil,
@@ -433,6 +468,9 @@ enum GoogleDriveClient {
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
 
         let fm = FileManager.default
+        if let rootURL {
+            try verifyNoSymlinkAncestors(of: destination, within: rootURL)
+        }
         // Refuse to replace a symlink or directory at destination before downloading (using uncached lstat via attributesOfItem).
         if let attrs = try? fm.attributesOfItem(atPath: destination.path),
            let type = attrs[.type] as? FileAttributeType,
@@ -448,7 +486,10 @@ enum GoogleDriveClient {
             try? fm.removeItem(at: staged)
         }
 
-        // Re-check destination right before staging in case it changed while downloading.
+        // Re-check ancestors and destination right before staging in case they changed while downloading.
+        if let rootURL {
+            try verifyNoSymlinkAncestors(of: destination, within: rootURL)
+        }
         if let attrs = try? fm.attributesOfItem(atPath: destination.path),
            let type = attrs[.type] as? FileAttributeType,
            type == .typeSymbolicLink || type == .typeDirectory {
@@ -474,6 +515,9 @@ enum GoogleDriveClient {
             throw GoogleDriveAPIError.localFileChanged
         }
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let rootURL {
+            try verifyNoSymlinkAncestors(of: destination, within: rootURL)
+        }
         try fm.moveItem(at: tempDownloadedURL, to: staged)
         var actualModified = modifiedTime
         do {
@@ -487,7 +531,16 @@ enum GoogleDriveClient {
             OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not set modification time on \(destination.lastPathComponent): \(error.localizedDescription)")
         }
 
+        if expectedLocal != nil,
+           let existingMode = (try? fm.attributesOfItem(atPath: destination.path))?[.posixPermissions] as? NSNumber {
+            let mode = existingMode.intValue & 0o777
+            try? fm.setAttributes([.posixPermissions: mode], ofItemAtPath: staged.path)
+        }
+
         try Task.checkCancellation()
+        if let rootURL {
+            try verifyNoSymlinkAncestors(of: destination, within: rootURL)
+        }
         guard try SyncFileSnapshot.capture(destination) == expectedLocal else {
             throw GoogleDriveAPIError.localFileChanged
         }
@@ -722,16 +775,20 @@ enum GoogleDriveClient {
         let currentToken: TokenProvider = tokenProvider ?? { accessToken }
         let targetRemoteName = existingFileID != nil ? (expectedRemoteName ?? name) : name
         if let existingFileID, let expectedRemoteModified {
-            try await verifyRemoteUnchanged(
-                fileID: existingFileID,
-                name: targetRemoteName,
-                expectedParentID: parentID,
-                expectedModified: expectedRemoteModified,
-                expectedSize: expectedRemoteSize,
-                expectedMD5: expectedRemoteMD5,
-                accessToken: currentToken(),
-                tokenRefresher: tokenRefresher
-            )
+            do {
+                try await verifyRemoteUnchanged(
+                    fileID: existingFileID,
+                    name: targetRemoteName,
+                    expectedParentID: parentID,
+                    expectedModified: expectedRemoteModified,
+                    expectedSize: expectedRemoteSize,
+                    expectedMD5: expectedRemoteMD5,
+                    accessToken: currentToken(),
+                    tokenRefresher: tokenRefresher
+                )
+            } catch {
+                throw DriveUploadError(underlying: error, didAttemptBody: false)
+            }
         }
 
         var metadata: [String: Any] = [
@@ -1181,7 +1238,7 @@ enum GoogleDriveClient {
     }
 
     private static func isRetryable(statusCode: Int, data: Data?) -> Bool {
-        if statusCode == 429 || (500...504).contains(statusCode) {
+        if statusCode == 408 || statusCode == 429 || (500...504).contains(statusCode) {
             return true
         }
         if statusCode == 403, let data,
@@ -1202,8 +1259,23 @@ enum GoogleDriveClient {
 
     private static func retryDelaySeconds(attempt: Int, response: HTTPURLResponse) -> Double {
         if let retryAfter = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespaces),
-           let seconds = Double(retryAfter), seconds > 0 {
-            return min(30, seconds)
+           !retryAfter.isEmpty {
+            if let seconds = Double(retryAfter), seconds > 0 {
+                return min(30, seconds)
+            }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            for format in ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy"] {
+                formatter.dateFormat = format
+                if let date = formatter.date(from: retryAfter) {
+                    let delta = date.timeIntervalSinceNow
+                    if delta > 0 {
+                        return min(30, delta)
+                    }
+                    break
+                }
+            }
         }
         let base = Double(1 << (attempt - 1))
         let jitter = Double.random(in: 0...0.5)

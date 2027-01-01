@@ -213,6 +213,18 @@ final class GoogleDriveAuth: ObservableObject {
 
         guard generation == sessionGeneration else { throw GoogleAuthError.cancelled }
 
+        // Clear prior account identity BEFORE storing new tokens so a crash or failure
+        // can never pair the new account's tokens with the previous account's ID/email.
+        let clearedEmail = KeychainStore.delete(account: Keys.email)
+        let clearedAccountID = KeychainStore.delete(account: Keys.accountID)
+        guard clearedEmail && clearedAccountID else {
+            OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not clear previous Google account identity from Keychain before sign-in")
+            throw GoogleAuthError.keychainWriteFailed
+        }
+        isSignedIn = false
+        accountEmail = nil
+        accountID = nil
+
         let token = try await requestToken(params: {
             var p: [String: String] = [
                 "code": code.code,
@@ -235,20 +247,19 @@ final class GoogleDriveAuth: ObservableObject {
             throw GoogleAuthError.keychainWriteFailed
         }
 
-        isSignedIn = false
-        accountEmail = nil
-        accountID = nil
-        KeychainStore.delete(account: Keys.email)
-        KeychainStore.delete(account: Keys.accountID)
         if let identity = await Self.fetchUserIdentity(accessToken: token),
            generation == sessionGeneration {
             if let email = identity.email, !email.isEmpty {
                 accountEmail = email
-                KeychainStore.save(email, account: Keys.email)
+                if !KeychainStore.save(email, account: Keys.email) {
+                    OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not save Google account email to Keychain")
+                }
             }
             if let permissionID = identity.permissionID, !permissionID.isEmpty {
                 accountID = permissionID
-                KeychainStore.save(permissionID, account: Keys.accountID)
+                if !KeychainStore.save(permissionID, account: Keys.accountID) {
+                    OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not save Google account ID to Keychain")
+                }
             }
             if let email = identity.email {
                 OrbitLogger.shared.log(.info, category: "Cloud Sync", "Identified Google Drive account (\(email))")
@@ -271,11 +282,15 @@ final class GoogleDriveAuth: ObservableObject {
               isSignedIn else { return }
         if let email = identity.email, !email.isEmpty {
             accountEmail = email
-            KeychainStore.save(email, account: Keys.email)
+            if !KeychainStore.save(email, account: Keys.email) {
+                OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not save Google account email to Keychain")
+            }
         }
         if let permissionID = identity.permissionID, !permissionID.isEmpty {
             accountID = permissionID
-            KeychainStore.save(permissionID, account: Keys.accountID)
+            if !KeychainStore.save(permissionID, account: Keys.accountID) {
+                OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not save Google account ID to Keychain")
+            }
         }
     }
 
@@ -484,18 +499,32 @@ final class GoogleDriveAuth: ObservableObject {
         }
         var request = URLRequest(url: url)
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        guard let (data, response) = try? await session.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let user = json["user"] as? [String: Any] else {
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not fetch Google Drive account identity (HTTP \(code))")
+                return nil
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let user = json["user"] as? [String: Any] else {
+                OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Google Drive account identity response was malformed")
+                return nil
+            }
+            let rawEmail = user["emailAddress"] as? String
+            let email = (rawEmail?.isEmpty == false) ? rawEmail : nil
+            let rawPermissionID = user["permissionId"] as? String
+            let permissionID = (rawPermissionID?.isEmpty == false) ? rawPermissionID : nil
+            if email == nil && permissionID == nil {
+                return nil
+            }
+            return (email, permissionID)
+        } catch {
+            if !(error is CancellationError) && (error as? URLError)?.code != .cancelled {
+                OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not fetch Google Drive account identity: \(error.localizedDescription)")
+            }
             return nil
         }
-        let email = user["emailAddress"] as? String
-        let permissionID = user["permissionId"] as? String
-        if email == nil && permissionID == nil {
-            return nil
-        }
-        return (email, permissionID)
     }
 
     // MARK: - Loopback HTTP Listener (127.0.0.1 ephemeral port)
