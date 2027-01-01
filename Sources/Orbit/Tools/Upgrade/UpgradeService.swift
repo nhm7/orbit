@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import os
 import OrbitCore
 
 enum UpgradeSource: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -250,13 +251,135 @@ final class UpgradeService: ObservableObject {
     private var activeConfig: UpgradeConfig = .default
 
     private static let maxConcurrentRegistryRequests = 4
+    private static let maxRegistryResponseBytes = 16 * 1024 * 1024
+    private static let maxRegistryCacheEntries = 256
 
-    private nonisolated static let httpSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 40
-        return URLSession(configuration: cfg)
-    }()
+    private struct DatedVersion: Sendable {
+        let version: String
+        let publishedAt: Date
+    }
+
+    private struct RegistryCacheEntry: Sendable {
+        let etag: String?
+        let latestVersion: String
+        let datedVersions: [DatedVersion]
+    }
+
+    private nonisolated static let registryCache = OSAllocatedUnfairLock<[URL: RegistryCacheEntry]>(initialState: [:])
+
+    private final class CappedHTTPClient: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private struct InFlight {
+            let maxBytes: Int
+            var buffer = Data()
+            var response: HTTPURLResponse?
+            let continuation: CheckedContinuation<(data: Data?, response: HTTPURLResponse, notModified: Bool), Error>
+        }
+
+        private let state = OSAllocatedUnfairLock<[Int: InFlight]>(initialState: [:])
+        private lazy var session: URLSession = {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.urlCache = nil
+            cfg.httpCookieStorage = nil
+            cfg.timeoutIntervalForRequest = 20
+            cfg.timeoutIntervalForResource = 40
+            return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        }()
+
+        func fetch(url: URL, etag: String?, maxBytes: Int) async throws -> (data: Data?, response: HTTPURLResponse, notModified: Bool) {
+            try Task.checkCancellation()
+            var request = URLRequest(url: url)
+            if let etag, !etag.isEmpty {
+                request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+            }
+            let task = session.dataTask(with: request)
+            let taskID = task.taskIdentifier
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    state.withLock { map in
+                        map[taskID] = InFlight(maxBytes: maxBytes, continuation: continuation)
+                    }
+                    task.resume()
+                }
+            } onCancel: {
+                task.cancel()
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse else {
+                let removed = state.withLock { $0.removeValue(forKey: dataTask.taskIdentifier) }
+                completionHandler(.cancel)
+                removed?.continuation.resume(throwing: URLError(.badServerResponse))
+                return
+            }
+            let expectedLength = http.expectedContentLength
+            let removedForSize: InFlight? = state.withLock { map in
+                guard var entry = map[dataTask.taskIdentifier] else { return nil }
+                if expectedLength > Int64(entry.maxBytes) {
+                    return map.removeValue(forKey: dataTask.taskIdentifier)
+                }
+                entry.response = http
+                map[dataTask.taskIdentifier] = entry
+                return nil
+            }
+            if let removedForSize {
+                completionHandler(.cancel)
+                removedForSize.continuation.resume(throwing: URLError(.dataLengthExceedsMaximum))
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let exceeded = state.withLock { map -> InFlight? in
+                guard var entry = map[dataTask.taskIdentifier] else { return nil }
+                if entry.buffer.count + data.count > entry.maxBytes {
+                    return map.removeValue(forKey: dataTask.taskIdentifier)
+                }
+                entry.buffer.append(data)
+                map[dataTask.taskIdentifier] = entry
+                return nil
+            }
+            if let exceeded {
+                dataTask.cancel()
+                exceeded.continuation.resume(throwing: URLError(.dataLengthExceedsMaximum))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let entry = state.withLock { $0.removeValue(forKey: task.taskIdentifier) }
+            guard let entry else { return }
+            if let error {
+                entry.continuation.resume(throwing: error)
+                return
+            }
+            guard let http = entry.response else {
+                entry.continuation.resume(throwing: URLError(.badServerResponse))
+                return
+            }
+            if http.statusCode == 304 {
+                entry.continuation.resume(returning: (nil, http, true))
+            } else {
+                entry.continuation.resume(returning: (entry.buffer, http, false))
+            }
+        }
+    }
+
+    private nonisolated static let cappedClient = CappedHTTPClient()
+
+    private nonisolated static func storeRegistryCache(_ entry: RegistryCacheEntry, for url: URL) {
+        registryCache.withLock { map in
+            if map.count >= maxRegistryCacheEntries && map[url] == nil {
+                map.removeAll(keepingCapacity: true)
+            }
+            map[url] = entry
+        }
+    }
 
     func detectInstalledSources() async {
         let detected = await Task.detached(priority: .utility) { () -> (Set<UpgradeSource>, UpgradePolicy.ClaudeCodeInstallMethod) in
@@ -377,7 +500,11 @@ final class UpgradeService: ObservableObject {
                     } else {
                         self.updateHealthFromItems()
                         if checkHadWarnings {
-                            self.health = .warning("Some checks failed")
+                            if case .warning = self.health {
+                                // Keep actionable warning badge (e.g. "2 ready" or "1 failed"); banner shows partial-check warning.
+                            } else {
+                                self.health = .warning("Some checks failed")
+                            }
                         }
                     }
                 }
@@ -519,7 +646,13 @@ final class UpgradeService: ObservableObject {
         }
     }
 
-    func upgradeEligible(config: UpgradeConfig? = nil, ignoreBattery: Bool = false, automatic: Bool = false, isScheduled: Bool = false) async {
+    func upgradeEligible(
+        config: UpgradeConfig? = nil,
+        selectedIDs: Set<String>? = nil,
+        ignoreBattery: Bool = false,
+        automatic: Bool = false,
+        isScheduled: Bool = false
+    ) async {
         if isScheduled && !isEnabled { return }
         let cfg = config ?? activeConfig
         guard !isRunning else { return }
@@ -560,7 +693,13 @@ final class UpgradeService: ObservableObject {
 
             for idx in self.items.indices {
                 if Task.isCancelled || self.activeRunID != runID { break }
+                if !ignoreBattery && self.activeConfig.onlyOnACPower && !EnergyScheduler.isOnACPower() {
+                    self.appendStatusMessage("Paused remaining updates because your Mac switched to battery power.", isWarning: true)
+                    OrbitLogger.shared.log(.info, category: "Upgrades", "Paused remaining upgrades after switching to battery power")
+                    break
+                }
                 let item = self.items[idx]
+                if let selectedIDs, !selectedIDs.contains(item.id) { continue }
                 guard case .eligible = item.status else { continue }
                 guard self.isInstallableItem(item) else { continue }
                 if automatic && (!self.isEnabled || !self.activeConfig.autoUpgradeEnabled) { break }
@@ -700,18 +839,21 @@ final class UpgradeService: ObservableObject {
             return false
         }
         guard activeRunID == runID else { return false }
+        let isMacOS = label?.lowercased().hasPrefix("macos") ?? true
         if result.succeeded {
-            if let label {
+            if hasSafeLabel, let label {
                 var updated = activeConfig
                 updated.lastDownloadedMacOSUpdateLabel = label
                 activeConfig = updated
                 onConfigPersist?(updated)
             }
-            let msg = "macOS update downloaded. Open System Settings to finish installing."
+            let msg = isMacOS
+                ? "macOS update downloaded. Open System Settings to finish installing."
+                : "Software update downloaded. Open System Settings to finish installing."
             appendStatusMessage(msg, isWarning: false)
             OrbitLogger.shared.log(.info, category: "Upgrades", msg)
             await NotificationService.shared.send(
-                title: "macOS Update Ready",
+                title: isMacOS ? "macOS Update Ready" : "Software Update Ready",
                 body: "Downloaded and ready to install in System Settings.",
                 enabled: notificationsEnabledProvider?() ?? false,
                 identifier: "dev.nhm7.orbit.macos-update"
@@ -720,9 +862,9 @@ final class UpgradeService: ObservableObject {
         } else {
             let msg = openSettingsOnFailure
                 ? "Couldn't download automatically — opening System Settings instead."
-                : "Couldn't download the macOS update automatically. Open System Settings to update."
+                : "Couldn't download the update automatically. Open System Settings to update."
             appendStatusMessage(msg, isWarning: true)
-            OrbitLogger.shared.log(.warning, category: "Upgrades", "macOS download failed: \(result.stderr)")
+            OrbitLogger.shared.log(.warning, category: "Upgrades", "Software update download failed: \(result.stderr)")
             if openSettingsOnFailure {
                 openMacOSSoftwareUpdateSettings()
             }
@@ -892,7 +1034,7 @@ final class UpgradeService: ObservableObject {
             guard UpgradePolicy.isSafePackageSpec(pkg),
                   let info = raw as? [String: Any],
                   let current = info["current"] as? String,
-                  !current.isEmpty else { continue }
+                  UpgradePolicy.isValidInstalledVersion(current) else { continue }
             pairs.append((pkg, current))
         }
 
@@ -937,10 +1079,12 @@ final class UpgradeService: ObservableObject {
         } else {
             guard ProcessRunner.resolveExecutable("npm") != nil else { return (nil, true) }
             let listRes = await ProcessRunner.run("npm", arguments: ["list", "-g", "--depth=0", "--json", "--", name], timeout: 20)
-            guard let data = listRes.stdout.data(using: .utf8),
+            guard listRes.succeeded,
+                  let data = listRes.stdout.data(using: .utf8),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let deps = json["dependencies"] as? [String: [String: Any]],
-                  let ver = deps[name]?["version"] as? String else {
+                  let ver = deps[name]?["version"] as? String,
+                  UpgradePolicy.isValidInstalledVersion(ver) else {
                 return (nil, true)
             }
             current = ver
@@ -950,27 +1094,52 @@ final class UpgradeService: ObservableObject {
         guard let url = URL(string: "https://registry.npmjs.org/\(encoded)") else { return (nil, true) }
         do {
             try Task.checkCancellation()
-            let (data, response) = try await httpSession.data(from: url)
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let distTags = json["dist-tags"] as? [String: String],
-                  let latest = distTags["latest"],
-                  UpgradePolicy.isSafeVersion(latest),
-                  let times = json["time"] as? [String: Any],
-                  let publishedVersions = json["versions"] as? [String: Any] else {
-                return (nil, true)
+            let cached = registryCache.withLock { $0[url] }
+            let (maybeData, http, notModified) = try await cappedClient.fetch(
+                url: url,
+                etag: cached?.etag,
+                maxBytes: maxRegistryResponseBytes
+            )
+            let latest: String
+            let allDated: [DatedVersion]
+            if notModified, let cached {
+                latest = cached.latestVersion
+                allDated = cached.datedVersions
+            } else {
+                guard http.statusCode == 200,
+                      let data = maybeData,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let distTags = json["dist-tags"] as? [String: Any],
+                      let parsedLatest = distTags["latest"] as? String,
+                      UpgradePolicy.isSafeVersion(parsedLatest),
+                      let times = json["time"] as? [String: Any],
+                      let publishedVersions = json["versions"] as? [String: Any] else {
+                    return (nil, true)
+                }
+                latest = parsedLatest
+                allDated = times.compactMap { version, rawDate in
+                    guard version != "created", version != "modified", version != "unpublished",
+                          let dateStr = rawDate as? String,
+                          let versionMeta = publishedVersions[version] as? [String: Any],
+                          ((versionMeta["deprecated"] as? String)?.isEmpty ?? true),
+                          !UpgradePolicy.isPrerelease(version),
+                          let date = DriveHelpers.parseRFC3339(dateStr) else { return nil }
+                    return DatedVersion(version: version, publishedAt: date)
+                }
+                storeRegistryCache(
+                    RegistryCacheEntry(
+                        etag: http.value(forHTTPHeaderField: "ETag"),
+                        latestVersion: latest,
+                        datedVersions: allDated
+                    ),
+                    for: url
+                )
             }
             guard UpgradePolicy.compareVersions(latest, current) > 0 else { return (nil, false) }
-            let datedVersions: [(version: String, publishedAt: Date)] = times.compactMap { version, rawDate in
-                guard version != "created", version != "modified", version != "unpublished",
-                      let dateStr = rawDate as? String,
-                      let versionMeta = publishedVersions[version] as? [String: Any],
-                      ((versionMeta["deprecated"] as? String)?.isEmpty ?? true),
-                      UpgradePolicy.compareVersions(version, current) > 0,
-                      UpgradePolicy.compareVersions(version, latest) <= 0,
-                      !UpgradePolicy.isPrerelease(version),
-                      let date = DriveHelpers.parseRFC3339(dateStr) else { return nil }
-                return (version: version, publishedAt: date)
+            let datedVersions: [(version: String, publishedAt: Date)] = allDated.compactMap { entry in
+                guard UpgradePolicy.compareVersions(entry.version, current) > 0,
+                      UpgradePolicy.compareVersions(entry.version, latest) <= 0 else { return nil }
+                return (version: entry.version, publishedAt: entry.publishedAt)
             }
             let item = buildCooldownItemStatic(
                 id: "\(source.rawValue):\(name)",
@@ -993,36 +1162,80 @@ final class UpgradeService: ObservableObject {
 
     // MARK: - uv Tools
 
+    private nonisolated static func normalizePyPIName(_ name: String) -> String {
+        let lower = name.lowercased()
+        var out = ""
+        var prevDash = false
+        for ch in lower {
+            if ch == "-" || ch == "_" || ch == "." {
+                if !prevDash {
+                    out.append("-")
+                    prevDash = true
+                }
+            } else {
+                out.append(ch)
+                prevDash = false
+            }
+        }
+        return out
+    }
+
     private nonisolated static func checkUvTool(
         _ tool: (name: String, spec: String, version: String),
         cooldownHours: Int
     ) async -> (item: UpgradeItem?, failed: Bool) {
         guard UpgradePolicy.isSafePackageSpec(tool.name) else { return (nil, true) }
-        let encoded = DriveHelpers.encodePathSegment(tool.name)
+        let normalizedName = normalizePyPIName(tool.name)
+        let encoded = DriveHelpers.encodePathSegment(normalizedName)
         guard let url = URL(string: "https://pypi.org/pypi/\(encoded)/json") else { return (nil, true) }
         do {
             try Task.checkCancellation()
-            let (data, response) = try await httpSession.data(from: url)
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let info = json["info"] as? [String: Any],
-                  let latest = info["version"] as? String,
-                  UpgradePolicy.isSafeVersion(latest),
-                  let releases = json["releases"] as? [String: [[String: Any]]] else {
-                return (nil, true)
+            let cached = registryCache.withLock { $0[url] }
+            let (maybeData, http, notModified) = try await cappedClient.fetch(
+                url: url,
+                etag: cached?.etag,
+                maxBytes: maxRegistryResponseBytes
+            )
+            let latest: String
+            let allDated: [DatedVersion]
+            if notModified, let cached {
+                latest = cached.latestVersion
+                allDated = cached.datedVersions
+            } else {
+                guard http.statusCode == 200,
+                      let data = maybeData,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let info = json["info"] as? [String: Any],
+                      let parsedLatest = info["version"] as? String,
+                      UpgradePolicy.isSafeVersion(parsedLatest),
+                      let releases = json["releases"] as? [String: [[String: Any]]] else {
+                    return (nil, true)
+                }
+                latest = parsedLatest
+                allDated = releases.compactMap { ver, files in
+                    guard !UpgradePolicy.isPrerelease(ver) else { return nil }
+                    let validFiles = files.filter { ($0["yanked"] as? Bool) != true }
+                    let earliestDate = validFiles
+                        .compactMap { $0["upload_time_iso_8601"] as? String }
+                        .compactMap { DriveHelpers.parseRFC3339($0) }
+                        .min()
+                    guard let earliestDate else { return nil }
+                    return DatedVersion(version: ver, publishedAt: earliestDate)
+                }
+                storeRegistryCache(
+                    RegistryCacheEntry(
+                        etag: http.value(forHTTPHeaderField: "ETag"),
+                        latestVersion: latest,
+                        datedVersions: allDated
+                    ),
+                    for: url
+                )
             }
             guard UpgradePolicy.compareVersions(latest, tool.version) > 0 else { return (nil, false) }
-            let datedReleases: [(version: String, publishedAt: Date)] = releases.compactMap { ver, files in
-                guard !UpgradePolicy.isPrerelease(ver),
-                      UpgradePolicy.compareVersions(ver, tool.version) > 0,
-                      UpgradePolicy.compareVersions(ver, latest) <= 0 else { return nil }
-                let validFiles = files.filter { ($0["yanked"] as? Bool) != true }
-                let earliestDate = validFiles
-                    .compactMap { $0["upload_time_iso_8601"] as? String }
-                    .compactMap { DriveHelpers.parseRFC3339($0) }
-                    .min()
-                guard let earliestDate else { return nil }
-                return (version: ver, publishedAt: earliestDate)
+            let datedReleases: [(version: String, publishedAt: Date)] = allDated.compactMap { entry in
+                guard UpgradePolicy.compareVersions(entry.version, tool.version) > 0,
+                      UpgradePolicy.compareVersions(entry.version, latest) <= 0 else { return nil }
+                return (version: entry.version, publishedAt: entry.publishedAt)
             }
             let item = buildCooldownItemStatic(
                 id: "uv:\(tool.name)",
@@ -1046,12 +1259,38 @@ final class UpgradeService: ObservableObject {
 
     private func checkUvTools(cooldownHours: Int) async -> ([UpgradeItem], String?) {
         guard ProcessRunner.resolveExecutable("uv") != nil else { return ([], nil) }
-        let res = await ProcessRunner.run("uv", arguments: ["tool", "list"], timeout: 30)
+        // Request extras and --with metadata so upgrades never strip extras or injected packages; fall back for older uv.
+        var res = await ProcessRunner.run("uv", arguments: ["tool", "list", "--show-extras", "--show-with"], timeout: 30)
+        if !res.succeeded && res.stderr.localizedCaseInsensitiveContains("unexpected argument") {
+            res = await ProcessRunner.run("uv", arguments: ["tool", "list", "--show-extras"], timeout: 30)
+        }
+        if !res.succeeded && res.stderr.localizedCaseInsensitiveContains("unexpected argument") {
+            res = await ProcessRunner.run("uv", arguments: ["tool", "list"], timeout: 30)
+        }
         guard res.succeeded else {
             return ([], "Couldn't check uv tools.")
         }
 
-        let tools = res.stdout.split(whereSeparator: { $0.isNewline }).compactMap { UpgradePolicy.parseUvToolEntry(String($0)) }
+        // Skip any tool followed by an indented `with:` / `[with:` metadata line so injected packages are never stripped.
+        var tools: [(name: String, spec: String, version: String)] = []
+        let lines = res.stdout.split(whereSeparator: { $0.isNewline }).map(String.init)
+        var skipPendingTool = false
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            let lowered = trimmed.lowercased()
+            let isIndented = rawLine.first?.isWhitespace == true
+            if isIndented && (lowered.hasPrefix("with:") || lowered.hasPrefix("[with:")) {
+                if !tools.isEmpty && !skipPendingTool {
+                    tools.removeLast()
+                    skipPendingTool = true
+                }
+                continue
+            }
+            if let entry = UpgradePolicy.parseUvToolEntry(rawLine) {
+                tools.append(entry)
+                skipPendingTool = false
+            }
+        }
         var results: [UpgradeItem] = []
         var failed = false
         await withTaskGroup(of: (item: UpgradeItem?, failed: Bool).self) { group in
@@ -1090,7 +1329,8 @@ final class UpgradeService: ObservableObject {
         cooldownHours: Int
     ) -> UpgradeItem? {
         let now = Date()
-        let latestDate = datedVersions.first(where: { $0.version == latestVersion || UpgradePolicy.compareVersions($0.version, latestVersion) == 0 })?.publishedAt
+        let latestDate = datedVersions.first(where: { $0.version == latestVersion })?.publishedAt
+            ?? datedVersions.first(where: { UpgradePolicy.compareVersions($0.version, latestVersion) == 0 })?.publishedAt
         let clampedDates: [(version: String, publishedAt: Date)] = cooldownHours <= 0
             ? datedVersions.map { ($0.version, min($0.publishedAt, now)) }
             : datedVersions
@@ -1128,7 +1368,7 @@ final class UpgradeService: ObservableObject {
 
     private func sendMacOSWaitingReminderIfNeeded(config: UpgradeConfig, label: String?, days: Int) async -> UpgradeConfig {
         var cfg = config
-        guard let label, days >= activeConfig.macOSReminderDays else { return cfg }
+        guard let label, days >= config.macOSReminderDays else { return cfg }
         let now = Date()
         let alreadyNotifiedRecently: Bool
         if cfg.lastNotifiedMacOSUpdateLabel == label, let last = cfg.lastNotifiedMacOSUpdateAt {
@@ -1142,9 +1382,10 @@ final class UpgradeService: ObservableObject {
             alreadyNotifiedRecently = false
         }
         if !alreadyNotifiedRecently {
+            let isMacOS = label.lowercased().hasPrefix("macos")
             let dayWord = days == 1 ? "day" : "days"
             let delivered = await NotificationService.shared.send(
-                title: "macOS Update Waiting",
+                title: isMacOS ? "macOS Update Waiting" : "Software Update Waiting",
                 body: "\(label) has been available for \(days) \(dayWord).",
                 enabled: notificationsEnabledProvider?() ?? false,
                 identifier: "dev.nhm7.orbit.macos-update"
@@ -1192,13 +1433,14 @@ final class UpgradeService: ObservableObject {
             firstSeen = now
             cfg.firstSeenMacOSUpdateLabel = label
             cfg.firstSeenMacOSUpdate = firstSeen
+            cfg.lastMacOSDownloadAttemptAt = nil
         }
 
         let days = max(0, Calendar.current.dateComponents([.day], from: firstSeen, to: now).day ?? 0)
         macOSUpdateDaysSeen = days
-        let reminderDays = activeConfig.macOSReminderDays
+        let reminderDays = config.macOSReminderDays
 
-        if allowAutoDownload && days >= reminderDays && activeConfig.autoInitiateMacOSUpdate {
+        if allowAutoDownload && days >= reminderDays && config.autoInitiateMacOSUpdate {
             let alreadyDownloaded = cfg.lastDownloadedMacOSUpdateLabel == label
             let attemptedRecently: Bool
             if let lastAttempt = cfg.lastMacOSDownloadAttemptAt {

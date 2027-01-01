@@ -67,8 +67,10 @@ final class GoogleDriveAuth: ObservableObject {
     private var refreshTask: Task<String, Error>?
     private var activeRefreshWaiterIDs = Set<UUID>()
     private var refreshGeneration: UInt64 = 0
-    private var sessionGeneration: UInt64 = 0
+    private(set) var sessionGeneration: UInt64 = 0
     private var activeTokenOwnerGeneration: UInt64 = 0
+    private var cachedAccessToken: String?
+    private var cachedExpiresEpoch: TimeInterval?
 
     private static let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -95,6 +97,8 @@ final class GoogleDriveAuth: ObservableObject {
                   !token.isEmpty,
                   let expiresStr = KeychainStore.load(account: Keys.expiresAt),
                   let expiresEpoch = TimeInterval(expiresStr) else { return false }
+            cachedAccessToken = token
+            cachedExpiresEpoch = expiresEpoch
             return Date().timeIntervalSince1970 < expiresEpoch - 60
         }()
         isSignedIn = hasRefresh || hasUnexpiredAccess
@@ -114,16 +118,38 @@ final class GoogleDriveAuth: ObservableObject {
         let trimmedSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         var ok = true
         if trimmedID.isEmpty {
-            KeychainStore.delete(account: Keys.clientID)
+            if !KeychainStore.delete(account: Keys.clientID) {
+                OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not remove saved OAuth Client ID from Keychain")
+                ok = false
+            }
         } else {
             ok = KeychainStore.save(trimmedID, account: Keys.clientID) && ok
         }
         if trimmedSecret.isEmpty {
-            KeychainStore.delete(account: Keys.clientSecret)
+            if !KeychainStore.delete(account: Keys.clientSecret) {
+                OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not remove saved OAuth Client Secret from Keychain")
+                ok = false
+            }
         } else {
             ok = KeychainStore.save(trimmedSecret, account: Keys.clientSecret) && ok
         }
         return ok
+    }
+
+    /// Creates a thread-safe token provider/refresher pair for GoogleDriveClient calls.
+    nonisolated func makeTokenContext(initialToken: String) -> (provider: GoogleDriveClient.TokenProvider, refresher: GoogleDriveClient.TokenRefresher) {
+        let tokenBox = OSAllocatedUnfairLock(initialState: initialToken)
+        let provider: GoogleDriveClient.TokenProvider = {
+            tokenBox.withLock { $0 }
+        }
+        let refresher: GoogleDriveClient.TokenRefresher = { [weak self] in
+            guard let self else { throw GoogleAuthError.cancelled }
+            let failed = tokenBox.withLock { $0 }
+            let refreshed = try await self.validAccessToken(forceRefresh: true, failedToken: failed)
+            tokenBox.withLock { $0 = refreshed }
+            return refreshed
+        }
+        return (provider, refresher)
     }
 
     func cancelSignIn() {
@@ -261,13 +287,22 @@ final class GoogleDriveAuth: ObservableObject {
 
     func validAccessToken(forceRefresh: Bool = false, failedToken: String? = nil) async throws -> String {
         try Task.checkCancellation()
-        if case .found(let token) = KeychainStore.loadResult(account: Keys.accessToken),
+        if let token = cachedAccessToken,
            !token.isEmpty,
-           case .found(let expiresStr) = KeychainStore.loadResult(account: Keys.expiresAt),
-           let expiresEpoch = TimeInterval(expiresStr),
+           let expiresEpoch = cachedExpiresEpoch,
            Date().timeIntervalSince1970 < expiresEpoch - 60 {
             // Reuse a freshly refreshed token if a concurrent caller already rotated past `failedToken`.
             if !forceRefresh || (failedToken != nil && token != failedToken) {
+                return token
+            }
+        } else if case .found(let token) = KeychainStore.loadResult(account: Keys.accessToken),
+                  !token.isEmpty,
+                  case .found(let expiresStr) = KeychainStore.loadResult(account: Keys.expiresAt),
+                  let expiresEpoch = TimeInterval(expiresStr) {
+            cachedAccessToken = token
+            cachedExpiresEpoch = expiresEpoch
+            if Date().timeIntervalSince1970 < expiresEpoch - 60,
+               (!forceRefresh || (failedToken != nil && token != failedToken)) {
                 return token
             }
         }
@@ -353,12 +388,14 @@ final class GoogleDriveAuth: ObservableObject {
     // MARK: - Token Management
 
     private func clearTokensOnly() {
-        KeychainStore.delete(account: Keys.accessToken)
-        KeychainStore.delete(account: Keys.refreshToken)
-        KeychainStore.delete(account: Keys.expiresAt)
-        KeychainStore.delete(account: Keys.email)
-        KeychainStore.delete(account: Keys.accountID)
+        let keys = [Keys.accessToken, Keys.refreshToken, Keys.expiresAt, Keys.email, Keys.accountID]
+        for key in keys where !KeychainStore.delete(account: key) {
+            OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not delete Keychain item '\(key)' while clearing sign-in")
+        }
+        sessionGeneration &+= 1
         activeTokenOwnerGeneration = 0
+        cachedAccessToken = nil
+        cachedExpiresEpoch = nil
         accountEmail = nil
         accountID = nil
         isSignedIn = false
@@ -400,15 +437,22 @@ final class GoogleDriveAuth: ObservableObject {
 
         activeTokenOwnerGeneration = generation
         guard KeychainStore.save(accessToken, account: Keys.accessToken) else {
+            if clearRefreshIfOmitted {
+                clearTokensOnly()
+            }
             throw GoogleAuthError.keychainWriteFailed
         }
         if let refreshToken = json["refresh_token"] as? String, !refreshToken.isEmpty {
             guard KeychainStore.save(refreshToken, account: Keys.refreshToken) else {
+                // Roll back so a new access_token is never paired with a previous account's refresh_token.
+                clearTokensOnly()
                 throw GoogleAuthError.keychainWriteFailed
             }
         } else if clearRefreshIfOmitted {
             // Never keep a prior account's refresh token if a new authorization exchange omitted one.
-            KeychainStore.delete(account: Keys.refreshToken)
+            if !KeychainStore.delete(account: Keys.refreshToken) {
+                OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not clear previous refresh token from Keychain")
+            }
         }
         let parsedExpires: Double = {
             if let num = json["expires_in"] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
@@ -417,7 +461,10 @@ final class GoogleDriveAuth: ObservableObject {
             }
             return 3600
         }()
-        if !KeychainStore.save(String(Date().timeIntervalSince1970 + parsedExpires), account: Keys.expiresAt) {
+        let expiresEpoch = Date().timeIntervalSince1970 + parsedExpires
+        cachedAccessToken = accessToken
+        cachedExpiresEpoch = expiresEpoch
+        if !KeychainStore.save(String(expiresEpoch), account: Keys.expiresAt) {
             OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not save token expiry to Keychain")
         }
         return accessToken
@@ -588,9 +635,10 @@ final class GoogleDriveAuth: ObservableObject {
                             result = .failure(GoogleAuthError.missingCode)
                         }
 
-                        // Enqueue the browser confirmation page before resuming signIn (which immediately stops the listener).
-                        Self.sendHTTPResponse(connection: connection, status: status, html: html)
-                        finish(result)
+                        // Wait for the browser confirmation page to flush (or short fallback) before resuming signIn.
+                        Self.sendHTTPResponse(connection: connection, status: status, html: html, queue: queue) {
+                            finish(result)
+                        }
                     }
                 }
 
@@ -642,11 +690,32 @@ final class GoogleDriveAuth: ObservableObject {
         }
     }
 
-    private nonisolated static func sendHTTPResponse(connection: NWConnection, status: String, html: String) {
+    private nonisolated static func sendHTTPResponse(
+        connection: NWConnection,
+        status: String,
+        html: String,
+        queue: DispatchQueue? = nil,
+        onComplete: (@Sendable () -> Void)? = nil
+    ) {
+        let didComplete = OSAllocatedUnfairLock(initialState: false)
+        let fireComplete: @Sendable () -> Void = {
+            let first = didComplete.withLock { flag -> Bool in
+                if flag { return false }
+                flag = true
+                return true
+            }
+            if first { onComplete?() }
+        }
+        if let queue, onComplete != nil {
+            queue.asyncAfter(deadline: .now() + 0.25) {
+                fireComplete()
+            }
+        }
         if status.hasPrefix("204") {
             let header = "HTTP/1.1 \(status)\r\nConnection: close\r\n\r\n"
             connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in
                 connection.cancel()
+                fireComplete()
             })
             return
         }
@@ -656,6 +725,7 @@ final class GoogleDriveAuth: ObservableObject {
         payload.append(bodyData)
         connection.send(content: payload, completion: .contentProcessed { _ in
             connection.cancel()
+            fireComplete()
         })
     }
 

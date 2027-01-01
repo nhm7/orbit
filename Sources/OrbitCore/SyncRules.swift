@@ -1,8 +1,27 @@
 import Foundation
 
 public enum SyncRules {
-    private static let conflictCopyFullNameRegex = #" \(conflict \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}(?:-\d+)?\)(?:\.[^./]*)?$"#
+    private static let conflictCopyFullNameRegex = #" \(conflict \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}(?:-\d+)?\)(?:\.[^./]*)?\z"#
     private static let maxFilenameBytes = 255
+    private static let stampFormatter = ConflictStampFormatter()
+
+    private final class ConflictStampFormatter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let formatter: DateFormatter = {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.calendar = Calendar(identifier: .gregorian)
+            f.dateFormat = "yyyy-MM-dd HH.mm.ss"
+            return f
+        }()
+
+        func string(from date: Date, timeZone: TimeZone) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            formatter.timeZone = timeZone
+            return formatter.string(from: date)
+        }
+    }
 
     /// Matches exact filenames (case-insensitive) and simple `*` prefix/suffix globs (e.g. `*.gdoc`, `~$*`, `._*`).
     public static func shouldExclude(name: String, patterns: [String]) -> Bool {
@@ -47,12 +66,7 @@ public enum SyncRules {
         at date: Date = Date(),
         timeZone: TimeZone = .current
     ) -> URL {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        formatter.timeZone = timeZone
-        let stamp = formatter.string(from: date)
+        let stamp = stampFormatter.string(from: date, timeZone: timeZone)
 
         let dir = original.deletingLastPathComponent()
         let filename = original.lastPathComponent
@@ -65,8 +79,8 @@ public enum SyncRules {
             let suffix = counter == 1 ? "" : "-\(counter)"
             let marker = " (conflict \(stamp)\(suffix))"
             let maxExtBytes = max(0, maxFilenameBytes - marker.utf8.count - 1)
-            let safeExtPart = utf8ByteCount(rawExtPart) <= maxExtBytes ? rawExtPart : truncateUTF8(rawExtPart, maxBytes: maxExtBytes)
-            let maxBaseBytes = max(0, maxFilenameBytes - marker.utf8.count - utf8ByteCount(safeExtPart))
+            let safeExtPart = DriveHelpers.maxUTF8ByteCount(rawExtPart) <= maxExtBytes ? rawExtPart : truncateUTF8(rawExtPart, maxBytes: maxExtBytes)
+            let maxBaseBytes = max(0, maxFilenameBytes - marker.utf8.count - DriveHelpers.maxUTF8ByteCount(safeExtPart))
             let safeBase = truncateUTF8(base, maxBytes: maxBaseBytes)
             let candidate = "\(safeBase)\(marker)\(safeExtPart)"
             if !existingCanonical.contains(DriveHelpers.canonicalPath(candidate)) {
@@ -76,17 +90,13 @@ public enum SyncRules {
         }
     }
 
-    private static func utf8ByteCount(_ value: String) -> Int {
-        max(value.utf8.count, value.decomposedStringWithCanonicalMapping.utf8.count)
-    }
-
     private static func truncateUTF8(_ value: String, maxBytes: Int) -> String {
         guard maxBytes > 0 else { return "" }
-        guard utf8ByteCount(value) > maxBytes else { return value }
+        guard DriveHelpers.maxUTF8ByteCount(value) > maxBytes else { return value }
         var result = ""
         for ch in value {
             let candidate = result + String(ch)
-            if utf8ByteCount(candidate) > maxBytes { break }
+            if DriveHelpers.maxUTF8ByteCount(candidate) > maxBytes { break }
             result = candidate
         }
         return result

@@ -1,12 +1,47 @@
 import SwiftUI
 import AppKit
+import Accessibility
 
 struct ActivityLogView: View {
+    private enum LevelFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case info = "Info"
+        case warning = "Warnings"
+        case error = "Errors"
+
+        var id: String { rawValue }
+
+        func matches(_ level: LogEntry.Level) -> Bool {
+            switch self {
+            case .all: return true
+            case .info: return level == .info
+            case .warning: return level == .warning
+            case .error: return level == .error
+            }
+        }
+    }
+
     @ObservedObject private var logger = OrbitLogger.shared
     @State private var showClearConfirm = false
+    @State private var searchText = ""
+    @State private var levelFilter: LevelFilter = .all
+    @State private var copiedVisible = false
+    @State private var copyResetTask: Task<Void, Never>?
+
+    private var filteredEntries: [LogEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return logger.entries.filter { entry in
+            guard levelFilter.matches(entry.level) else { return false }
+            guard !query.isEmpty else { return true }
+            return entry.message.localizedCaseInsensitiveContains(query)
+                || entry.category.localizedCaseInsensitiveContains(query)
+                || levelLabel(for: entry.level).localizedCaseInsensitiveContains(query)
+        }
+    }
 
     var body: some View {
         let logExists = logger.logFileExists
+        let visibleEntries = filteredEntries
         VStack(alignment: .leading, spacing: OrbitTheme.sectionSpacing) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -17,6 +52,14 @@ struct ActivityLogView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button(copiedVisible ? "Copied!" : "Copy") {
+                    copyEntries(visibleEntries)
+                }
+                .controlSize(.small)
+                .disabled(visibleEntries.isEmpty)
+                .help("Copy visible log entries to the clipboard.")
+                .accessibilityLabel(copiedVisible ? "Copied visible log entries" : "Copy visible log entries")
+
                 Button("Show in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([logger.logFileURL])
                 }
@@ -29,6 +72,23 @@ struct ActivityLogView: View {
                 }
                 .controlSize(.small)
                 .disabled(logger.entries.isEmpty)
+            }
+
+            if !logger.entries.isEmpty {
+                HStack(spacing: 10) {
+                    TextField("Search category or message…", text: $searchText)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("Search Activity Log")
+                    Picker("Level", selection: $levelFilter) {
+                        ForEach(LevelFilter.allCases) { level in
+                            Text(level.rawValue).tag(level)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .accessibilityLabel("Filter log level")
+                    .fixedSize()
+                }
             }
 
             OrbitCard {
@@ -46,23 +106,40 @@ struct ActivityLogView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 20)
+                } else if visibleEntries.isEmpty {
+                    VStack(spacing: 6) {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Text("No matching events")
+                            .font(.subheadline.weight(.medium))
+                        Button("Reset Filters") {
+                            searchText = ""
+                            levelFilter = .all
+                        }
+                        .controlSize(.small)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 20)
                 } else {
                     LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(logger.entries) { entry in
+                        ForEach(visibleEntries) { entry in
                             HStack(alignment: .top, spacing: 12) {
                                 Text(entry.timestamp.formatted(date: .abbreviated, time: .shortened))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
-                                    .frame(minWidth: 118, alignment: .leading)
+                                    .frame(width: 124, alignment: .leading)
 
                                 HStack(spacing: 4) {
                                     Text(levelLabel(for: entry.level))
                                         .font(.caption2.weight(.bold))
                                     Text(entry.category)
                                         .font(.caption2.weight(.semibold))
+                                        .lineLimit(1)
                                 }
                                 .foregroundStyle(color(for: entry.level))
-                                .frame(minWidth: 122, alignment: .leading)
+                                .frame(width: 132, alignment: .leading)
 
                                 Text(entry.message)
                                     .font(.caption)
@@ -70,7 +147,7 @@ struct ActivityLogView: View {
                                     .textSelection(.enabled)
                             }
                             .accessibilityElement(children: .combine)
-                            if entry.id != logger.entries.last?.id {
+                            if entry.id != visibleEntries.last?.id {
                                 Divider()
                             }
                         }
@@ -80,6 +157,10 @@ struct ActivityLogView: View {
         }
         .onAppear {
             logger.refreshLogFileExists()
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             logger.refreshLogFileExists()
@@ -91,6 +172,23 @@ struct ActivityLogView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This clears the list shown here. The saved log file stays on your Mac.")
+        }
+    }
+
+    private func copyEntries(_ entries: [LogEntry]) {
+        let text = entries
+            .map { "[\($0.timestamp.formatted(date: .abbreviated, time: .standard))] [\(levelLabel(for: $0.level))] [\($0.category)] \($0.message)" }
+            .joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copiedVisible = true
+        AccessibilityNotification.Announcement("Copied \(entries.count) log \(entries.count == 1 ? "entry" : "entries")").post()
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled {
+                copiedVisible = false
+            }
         }
     }
 
@@ -118,6 +216,8 @@ struct SettingsView: View {
     @State private var loginEnabled = LaunchAtLogin.isEnabled
     @State private var loginRequiresApproval = LaunchAtLogin.requiresApproval
     @State private var configExists = false
+
+    private static let approvalMessage = "Approval needed in System Settings → General → Login Items."
 
     private var appVersionLine: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
@@ -151,9 +251,7 @@ struct SettingsView: View {
                                 case .success(let status):
                                     loginEnabled = (status == .enabled)
                                     loginRequiresApproval = (status == .requiresApproval)
-                                    loginStatusMessage = status == .requiresApproval
-                                        ? "Approval needed in System Settings → General → Login Items."
-                                        : nil
+                                    loginStatusMessage = status == .requiresApproval ? Self.approvalMessage : nil
                                 case .failure(let error):
                                     refreshLoginStatus(clearMessage: false)
                                     loginStatusMessage = "Couldn't change login item: \(error.localizedDescription)"
@@ -167,7 +265,7 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        if let msg = loginStatusMessage ?? (loginRequiresApproval ? "Approval needed in System Settings → General → Login Items." : nil) {
+                        if let msg = loginStatusMessage ?? (loginRequiresApproval ? Self.approvalMessage : nil) {
                             HStack(spacing: 8) {
                                 Text(msg)
                                     .font(.caption)
@@ -327,7 +425,7 @@ struct SettingsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshLoginStatus(clearMessage: false)
-            if loginEnabled {
+            if loginEnabled || (!loginRequiresApproval && loginStatusMessage == Self.approvalMessage) {
                 loginStatusMessage = nil
             }
             notifications.refreshAuthorizationStatus()

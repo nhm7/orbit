@@ -87,13 +87,17 @@ public enum DriveHelpers {
             .replacingOccurrences(of: "'", with: "\\'")
     }
 
+    /// Returns the maximum UTF-8 byte count across NFC and NFD forms (for APFS `NAME_MAX` checks).
+    public static func maxUTF8ByteCount(_ value: String) -> Int {
+        max(value.utf8.count, value.decomposedStringWithCanonicalMapping.utf8.count)
+    }
+
     /// Rejects Google Drive file/folder names that could cause path traversal, control-char injection, or phantom subfolders.
     public static func isSafeDriveEntryName(_ name: String) -> Bool {
         guard !name.isEmpty, name != ".", name != ".." else { return false }
         if name.contains("/") || name.contains("\0") { return false }
         if name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || (0x80...0x9F).contains($0.value) }) { return false }
-        let maxBytes = max(name.utf8.count, name.decomposedStringWithCanonicalMapping.utf8.count)
-        return maxBytes <= 255
+        return maxUTF8ByteCount(name) <= 255
     }
 
     /// Joins `relativePath` onto `root`, rejects any existing symbolic link in parent segments

@@ -93,4 +93,36 @@ final class SyncRulesTests: XCTestCase {
         XCTAssertTrue(SyncRules.shouldExclude(name: nfc, patterns: [nfd]))
         XCTAssertTrue(SyncRules.shouldExclude(name: "Cafe\u{0301}.tmp", patterns: ["café.*"]))
     }
+
+    func testTrailingNewlineNFCNFDCollisionsEmojiTruncationAndBlankPatterns() {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let tz = TimeZone(secondsFromGMT: 0)!
+        XCTAssertFalse(SyncRules.isConflictCopy(name: "Report (conflict 2023-11-14 22.13.20).pdf\n"))
+        XCTAssertFalse(SyncRules.isConflictCopy(name: "README (conflict 2023-11-14 22.13.20)\n"))
+
+        let nfcName = "Büro (conflict 2023-11-14 22.13.20).pdf"
+        let nfdName = "Bu\u{0308}ro (conflict 2023-11-14 22.13.20).pdf"
+        let collision = SyncRules.conflictCopyURL(
+            for: URL(fileURLWithPath: "/tmp/Büro.pdf"),
+            existingNames: [nfdName],
+            at: date,
+            timeZone: tz
+        )
+        XCTAssertEqual(collision.lastPathComponent, "Büro (conflict 2023-11-14 22.13.20-2).pdf")
+        XCTAssertNotEqual(collision.lastPathComponent, nfcName)
+
+        let emojiBase = String(repeating: "😀", count: 80)
+        let emojiConflict = SyncRules.conflictCopyURL(
+            for: URL(fileURLWithPath: "/tmp/\(emojiBase).txt"),
+            at: date,
+            timeZone: tz
+        )
+        XCTAssertLessThanOrEqual(emojiConflict.lastPathComponent.utf8.count, 255)
+        XCTAssertLessThanOrEqual(emojiConflict.lastPathComponent.decomposedStringWithCanonicalMapping.utf8.count, 255)
+        XCTAssertTrue(emojiConflict.lastPathComponent.hasSuffix(".txt"))
+        XCTAssertTrue(SyncRules.isConflictCopy(name: emojiConflict.lastPathComponent))
+
+        XCTAssertFalse(SyncRules.shouldExclude(name: "notes.md", patterns: ["", "   ", "\t"]))
+        XCTAssertFalse(SyncRules.shouldExclude(name: "", patterns: ["", "   "]))
+    }
 }

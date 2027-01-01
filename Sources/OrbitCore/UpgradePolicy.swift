@@ -6,8 +6,8 @@ public enum CooldownDecision: Equatable, Sendable {
 }
 
 public enum UpgradePolicy {
-    /// Background installs are limited to sources that can install a selected version.
-    /// Claude Code stays manual until its installation method can be identified reliably.
+    /// Background installs are limited to sources that can pin a selected version.
+    /// Native/unrecognized Claude Code installs stay manual; npm-installed Claude Code requires approval.
     public static func canInstallAutomatically(sourceID: String, targetVersion: String?) -> Bool {
         guard let targetVersion, isSafeVersion(targetVersion) else { return false }
         return sourceID == "npmGlobal" || sourceID == "uvTools"
@@ -79,6 +79,16 @@ public enum UpgradePolicy {
     private static let postSuffixRegex = try! NSRegularExpression(pattern: postSuffixPattern)
     private static let postWithDevRegex = try! NSRegularExpression(pattern: postWithDevPattern)
     private static let preTagExtractRegex = try! NSRegularExpression(pattern: preTagExtractPattern)
+    private static let pep440PreCheckRegex = try! NSRegularExpression(pattern: pep440PreCheckPattern)
+    private static let pep440PreStripRegex = try! NSRegularExpression(pattern: pep440PreStripPattern)
+    private static let safePackageSpecRegex = try! NSRegularExpression(pattern: safePackageSpecPattern)
+    private static let safeExtraRegex = try! NSRegularExpression(pattern: safeExtraPattern)
+    private static let safeVersionRegex = try! NSRegularExpression(pattern: safeVersionPattern)
+    private static let uvNonDottedVersionRegex = try! NSRegularExpression(pattern: uvNonDottedVersionPattern, options: [.caseInsensitive])
+
+    private static func matches(_ regex: NSRegularExpression, _ value: String) -> Bool {
+        regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
+    }
 
     public enum ClaudeCodeInstallMethod: Equatable, Sendable {
         case npm
@@ -109,11 +119,10 @@ public enum UpgradePolicy {
     /// Skips diagnostic warning/error lines and prefers a line mentioning "Claude Code".
     public static func parseClaudeVersion(from output: String) -> String? {
         let lines = output.split(whereSeparator: { $0.isNewline }).map(String.init)
-        let nonDiagnostic = lines.filter { line in
+        let candidates = lines.filter { line in
             let lower = line.trimmingCharacters(in: .whitespaces).lowercased()
             return !lower.hasPrefix("warning:") && !lower.hasPrefix("error:")
         }
-        let candidates = nonDiagnostic.isEmpty ? lines : nonDiagnostic
         let prioritized = candidates.filter { $0.localizedCaseInsensitiveContains("claude code") } + candidates.reversed()
         for line in prioritized {
             guard let match = claudeVersionRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
@@ -137,7 +146,7 @@ public enum UpgradePolicy {
         if stripped.contains("-") {
             return true
         }
-        return stripped.range(of: pep440PreCheckPattern, options: .regularExpression) != nil
+        return matches(pep440PreCheckRegex, stripped)
     }
 
     /// Compares dotted numeric, PEP 440 epoch/pre/post/post.dev, Homebrew `_rev`/cask `,build`, and semver version strings.
@@ -234,7 +243,7 @@ public enum UpgradePolicy {
               spec != "@",
               !spec.hasPrefix("/"),
               !spec.hasSuffix("/"),
-              spec.range(of: safePackageSpecPattern, options: .regularExpression) != nil else {
+              matches(safePackageSpecRegex, spec) else {
             return false
         }
         if let openIdx = spec.firstIndex(of: "[") {
@@ -243,7 +252,7 @@ public enum UpgradePolicy {
             let inner = extrasPart.dropFirst().dropLast()
             guard !inner.contains("["), !inner.contains("]") else { return false }
             let extras = inner.split(separator: ",", omittingEmptySubsequences: false)
-            guard extras.allSatisfy({ !$0.isEmpty && String($0).range(of: safeExtraPattern, options: .regularExpression) != nil }) else {
+            guard extras.allSatisfy({ !$0.isEmpty && matches(safeExtraRegex, String($0)) }) else {
                 return false
             }
         } else if spec.contains("]") {
@@ -264,11 +273,24 @@ public enum UpgradePolicy {
     /// Validates a version string before passing it to a CLI tool.
     public static func isSafeVersion(_ version: String) -> Bool {
         guard !version.isEmpty, !version.hasPrefix("-") else { return false }
-        return version.range(of: safeVersionPattern, options: .regularExpression) != nil
+        return matches(safeVersionRegex, version)
+    }
+
+    /// Rejects non-version values such as npm `"linked"` before comparing or installing updates.
+    public static func isValidInstalledVersion(_ version: String, allowLeadingV: Bool = true) -> Bool {
+        var trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        if allowLeadingV && (trimmed.hasPrefix("v") || trimmed.hasPrefix("V")) {
+            trimmed.removeFirst()
+        }
+        guard let first = trimmed.first, first.isASCII && first.isNumber else { return false }
+        let looksLikeVersion = trimmed.contains(".")
+            || trimmed.contains("!")
+            || matches(uvNonDottedVersionRegex, trimmed)
+        return looksLikeVersion && isSafeVersion(trimmed)
     }
 
     /// Parses a line from `uv tool list` into `(name, specWithExtras, installedVersion)`.
-    /// Skips diagnostic lines and editable/local/git tools (`parts.count != 2`).
+    /// Skips diagnostic lines, editable/local/git tools, and `--show-with` lines (`parts.count != 2`).
     public static func parseUvToolEntry(_ line: String) -> (name: String, spec: String, version: String)? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowered = trimmed.lowercased()
@@ -277,7 +299,9 @@ public enum UpgradePolicy {
               !lowered.hasPrefix("no tools installed"),
               !lowered.hasPrefix("warning:"),
               !lowered.hasPrefix("error:"),
-              !lowered.hasPrefix("note:") else {
+              !lowered.hasPrefix("note:"),
+              !lowered.hasPrefix("with:"),
+              !lowered.contains("[with:") else {
             return nil
         }
         let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
@@ -291,10 +315,7 @@ public enum UpgradePolicy {
         if rawVersion.hasPrefix("v") || rawVersion.hasPrefix("V") {
             rawVersion.removeFirst()
         }
-        let looksLikeVersion = rawVersion.contains(".")
-            || rawVersion.contains("!")
-            || rawVersion.range(of: uvNonDottedVersionPattern, options: [.regularExpression, .caseInsensitive]) != nil
-        guard rawVersion.first?.isNumber == true, looksLikeVersion, isSafeVersion(rawVersion) else { return nil }
+        guard isValidInstalledVersion(rawVersion, allowLeadingV: false) else { return nil }
         return (pkg, rawSpec, rawVersion)
     }
 
@@ -333,32 +354,27 @@ public enum UpgradePolicy {
     }
 
     private static func stripEpochAndPost(_ version: String) -> (epoch: Int, body: String) {
-        let trimmed = normalizeVersionBody(version)
-        let epochParts = trimmed.split(separator: "!", maxSplits: 1)
-        let epoch: Int
-        let rawBody: String
-        if epochParts.count == 2, let parsedEpoch = Int(epochParts[0]), parsedEpoch >= 0 {
-            epoch = parsedEpoch
-            rawBody = String(epochParts[1])
-        } else {
-            epoch = 0
-            rawBody = trimmed
-        }
+        stripEpochAndPost(normalized: normalizeVersionBody(version))
+    }
+
+    private static func stripEpochAndPost(normalized: String) -> (epoch: Int, body: String) {
+        let (epoch, rawBody) = splitEpoch(from: normalized)
         let range = NSRange(rawBody.startIndex..., in: rawBody)
         let withoutPost = postSuffixRegex.stringByReplacingMatches(in: rawBody, range: range, withTemplate: "")
         return (epoch, withoutPost)
     }
 
-    private static func decomposeForComparison(_ version: String) -> (epoch: Int, body: String, post: Int, postDev: Int?) {
-        let (epoch, body) = stripEpochAndPost(version)
-        let normalized = normalizeVersionBody(version)
-        let trimmedBody: String
+    private static func splitEpoch(from normalized: String) -> (epoch: Int, body: String) {
         if let bang = normalized.firstIndex(of: "!"),
            let parsedEpoch = Int(normalized[..<bang]), parsedEpoch >= 0 {
-            trimmedBody = String(normalized[normalized.index(after: bang)...])
-        } else {
-            trimmedBody = normalized
+            return (parsedEpoch, String(normalized[normalized.index(after: bang)...]))
         }
+        return (0, normalized)
+    }
+
+    private static func decomposeForComparison(_ version: String) -> (epoch: Int, body: String, post: Int, postDev: Int?) {
+        let normalized = normalizeVersionBody(version)
+        let (epoch, trimmedBody) = splitEpoch(from: normalized)
         let fullRange = NSRange(trimmedBody.startIndex..., in: trimmedBody)
         if let match = postWithDevRegex.firstMatch(in: trimmedBody, range: fullRange),
            match.numberOfRanges >= 3,
@@ -371,12 +387,12 @@ public enum UpgradePolicy {
             let devNum = devDigits.isEmpty ? 0 : (Int(devDigits) ?? 0)
             return (epoch, String(trimmedBody[..<matchRange.lowerBound]), postNum, devNum)
         }
-        let postNum = postReleaseNumber(version) ?? -1
+        let body = postSuffixRegex.stringByReplacingMatches(in: trimmedBody, range: fullRange, withTemplate: "")
+        let postNum = postReleaseNumber(normalized: trimmedBody) ?? -1
         return (epoch, body, postNum, nil)
     }
 
-    private static func postReleaseNumber(_ version: String) -> Int? {
-        let trimmed = normalizeVersionBody(version)
+    private static func postReleaseNumber(normalized trimmed: String) -> Int? {
         guard let match = postSuffixRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
               match.numberOfRanges >= 2,
               let range = Range(match.range(at: 1), in: trimmed) else {
@@ -391,11 +407,8 @@ public enum UpgradePolicy {
         let withoutRevision = withoutHyphenPre
             .split(separator: ",", maxSplits: 1).first.map(String.init)?
             .split(separator: "_", maxSplits: 1).first.map(String.init) ?? withoutHyphenPre
-        let withoutPep440Pre = withoutRevision.replacingOccurrences(
-            of: pep440PreStripPattern,
-            with: "",
-            options: .regularExpression
-        )
+        let range = NSRange(withoutRevision.startIndex..., in: withoutRevision)
+        let withoutPep440Pre = pep440PreStripRegex.stringByReplacingMatches(in: withoutRevision, range: range, withTemplate: "")
         return withoutPep440Pre
             .split(separator: ".")
             .map { segment in
@@ -427,7 +440,7 @@ public enum UpgradePolicy {
         let strippedReleasePrefix: Bool
         if let dashIdx = body.firstIndex(of: "-") {
             let prefix = String(body[..<dashIdx])
-            if prefix.range(of: pep440PreCheckPattern, options: .regularExpression) != nil {
+            if matches(pep440PreCheckRegex, prefix) {
                 searchText = body
                 strippedReleasePrefix = false
             } else {

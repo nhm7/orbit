@@ -321,4 +321,26 @@ final class UpgradePolicyTests: XCTestCase {
         XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg[a,]"))
         XCTAssertFalse(UpgradePolicy.isSafePackageSpec("pkg[@]"))
     }
+
+    func testVersionValidationUvWithDepsAndClaudeDiagnostics() {
+        XCTAssertFalse(UpgradePolicy.isValidInstalledVersion("linked"))
+        XCTAssertFalse(UpgradePolicy.isValidInstalledVersion(""))
+        XCTAssertFalse(UpgradePolicy.isValidInstalledVersion("v"))
+        XCTAssertTrue(UpgradePolicy.isValidInstalledVersion("1.2.3"))
+        XCTAssertTrue(UpgradePolicy.isValidInstalledVersion("v1.0.0"))
+        XCTAssertFalse(UpgradePolicy.isValidInstalledVersion("vv1.0.0"))
+        XCTAssertFalse(UpgradePolicy.isValidInstalledVersion("v1.0.0", allowLeadingV: false))
+        XCTAssertFalse(UpgradePolicy.isValidInstalledVersion("1.0.0-beta!"))
+
+        XCTAssertNil(UpgradePolicy.parseUvToolEntry("ruff v0.9.0 [with: pydantic]"))
+        XCTAssertNil(UpgradePolicy.parseUvToolEntry("ruff v0.9.0 with: pydantic"))
+        XCTAssertNil(UpgradePolicy.parseUvToolEntry("with: pydantic"))
+
+        XCTAssertNil(UpgradePolicy.parseClaudeVersion(from: "warning: Node 20.11.0 is deprecated\nerror: check failed"))
+        XCTAssertNil(UpgradePolicy.parseClaudeVersion(from: "WARNING: something 1.2.3"))
+
+        XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 167), "167 hours")
+        XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 335), "335 hours")
+        XCTAssertEqual(UpgradePolicy.formatWaitDuration(hours: 47), "47 hours")
+    }
 }

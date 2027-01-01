@@ -166,16 +166,15 @@ enum ConfigStore {
             if DriveHelpers.isNotFoundError(error) {
                 return OrbitConfig()
             }
-            // Preserve unreadable config without overwriting an earlier backup.
-            var backupURL = supportDirectory.appendingPathComponent("config.json.bak")
-            if fm.fileExists(atPath: backupURL.path) {
-                let stamp = DriveHelpers.formatRFC3339(Date()).replacingOccurrences(of: ":", with: "-")
-                backupURL = supportDirectory.appendingPathComponent("config.json.\(stamp)-\(UUID().uuidString.prefix(8)).bak")
-            }
+            // Preserve unreadable config atomically with 0o600 permissions without overwriting an earlier backup.
             do {
-                try fm.copyItem(at: configURL, to: backupURL)
-                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
-                OrbitLogger.shared.log(.warning, category: "Config", "Could not read config.json (backed up to \(backupURL.lastPathComponent)): \(error.localizedDescription)")
+                let rawData = try Data(contentsOf: configURL)
+                if let backupName = backupUnreadableConfig(data: rawData) {
+                    OrbitLogger.shared.log(.warning, category: "Config", "Could not read config.json (backed up to \(backupName)): \(error.localizedDescription)")
+                } else {
+                    readOnlyState.withLock { $0.failedBackup = true }
+                    OrbitLogger.shared.log(.error, category: "Config", "Could not read config.json (\(error.localizedDescription)) and backup failed. Keeping existing file untouched.")
+                }
             } catch let backupError {
                 readOnlyState.withLock { $0.failedBackup = true }
                 OrbitLogger.shared.log(.error, category: "Config", "Could not read config.json (\(error.localizedDescription)) and backup failed: \(backupError.localizedDescription). Keeping existing file untouched.")
@@ -195,7 +194,7 @@ enum ConfigStore {
         return backupURL.lastPathComponent
     }
 
-    private static func writeFileAtomically(_ data: Data, to destination: URL) -> Bool {
+    static func writeFileAtomically(_ data: Data, to destination: URL) -> Bool {
         let dir = destination.deletingLastPathComponent()
         let tempURL = dir.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
         let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
@@ -213,8 +212,9 @@ enum ConfigStore {
             }
             return true
         }
+        let synced = wroteAll && (Darwin.fsync(fd) == 0)
         let closed = Darwin.close(fd) == 0
-        guard wroteAll && closed else {
+        guard synced && closed else {
             _ = Darwin.unlink(tempURL.path)
             return false
         }
@@ -235,13 +235,12 @@ enum ConfigStore {
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: supportDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            if let attrs = try? fm.attributesOfItem(atPath: supportDirectory.path),
-               attrs[.type] as? FileAttributeType != .typeSymbolicLink {
-                try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: supportDirectory.path)
-            } else {
+            let attrs = try fm.attributesOfItem(atPath: supportDirectory.path)
+            guard attrs[.type] as? FileAttributeType != .typeSymbolicLink else {
                 OrbitLogger.shared.log(.error, category: "Config", "Refusing to write config.json through a symbolic link directory")
                 return false
             }
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: supportDirectory.path)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .custom { date, enc in

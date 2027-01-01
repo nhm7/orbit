@@ -90,8 +90,7 @@ final class SyncManifestTests: XCTestCase {
             remoteSize: 42,
             remoteMD5: "abc",
             localModified: t0,
-            localSize: 42,
-            localMD5: "abc"
+            localSize: 42
         )
         XCTAssertTrue(SyncManifest.localMatchesBaseline(size: 42, modified: t0.addingTimeInterval(0.5), baseline: entry))
         XCTAssertFalse(SyncManifest.localMatchesBaseline(size: 43, modified: t0, baseline: entry))
@@ -121,8 +120,7 @@ final class SyncManifestTests: XCTestCase {
             remoteSize: 10,
             remoteMD5: "deadbeef",
             localModified: t0,
-            localSize: 10,
-            localMD5: "deadbeef"
+            localSize: 10
         )
         let manifest = SyncManifest(
             rootFolderID: "root",
@@ -313,5 +311,119 @@ final class SyncManifestTests: XCTestCase {
         } else {
             XCTFail("Expected missing when caller omits account identity for account-owned manifest")
         }
+    }
+
+    func testPartialAccountIdentityFailClosedPermissionsLegacyDecodeAndBoundaries() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-manifest-edge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let idOnlyURL = dir.appendingPathComponent("id-only.json")
+        let idOnly = SyncManifest(rootFolderID: "root", localRootPath: "/tmp/sync", accountID: "perm-alice", updatedAt: t0)
+        try idOnly.save(to: idOnlyURL)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: idOnlyURL.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(mode.map { $0 & 0o777 }, 0o600)
+
+        if case .missing = SyncManifest.load(from: idOnlyURL, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync", expectedAccountEmail: "alice@example.com") {
+            // expected fail-closed when manifest only has accountID and caller only supplies email
+        } else {
+            XCTFail("Expected missing for accountID-only manifest verified only with email")
+        }
+
+        let emailOnlyURL = dir.appendingPathComponent("email-only.json")
+        let emailOnly = SyncManifest(rootFolderID: "root", localRootPath: "/tmp/sync", accountEmail: "alice@example.com", updatedAt: t0)
+        try emailOnly.save(to: emailOnlyURL)
+
+        if case .missing = SyncManifest.load(from: emailOnlyURL, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync", expectedAccountID: "perm-alice") {
+            // expected fail-closed when manifest only has accountEmail and caller only supplies ID
+        } else {
+            XCTFail("Expected missing for accountEmail-only manifest verified only with accountID")
+        }
+
+        if case .missing = SyncManifest.load(from: emailOnlyURL, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/other", expectedAccountEmail: "alice@example.com") {
+            // expected localRootPath mismatch
+        } else {
+            XCTFail("Expected missing on mismatched localRootPath")
+        }
+
+        let legacyJSON = """
+        {
+          "version": 1,
+          "rootFolderID": "root",
+          "localRootPath": "/tmp/sync",
+          "updatedAt": "\(DriveHelpers.formatRFC3339(t0))",
+          "entries": {
+            "a.txt": {
+              "relativePath": "a.txt",
+              "remoteID": "r1",
+              "remoteModified": "\(DriveHelpers.formatRFC3339(t0))",
+              "remoteSize": 5,
+              "remoteMD5": "abc",
+              "localModified": "\(DriveHelpers.formatRFC3339(t0))",
+              "localSize": 5,
+              "localMD5": "abc"
+            }
+          }
+        }
+        """
+        let legacyURL = dir.appendingPathComponent("legacy.json")
+        try Data(legacyJSON.utf8).write(to: legacyURL)
+        guard case .loaded(let legacyLoaded) = SyncManifest.load(from: legacyURL, expectedRootFolderID: "root", expectedLocalRootPath: "/tmp/sync") else {
+            return XCTFail("Expected legacy manifest with localMD5 field to decode cleanly")
+        }
+        XCTAssertEqual(legacyLoaded.entries["a.txt"]?.remoteID, "r1")
+
+        let entry = SyncManifestEntry(
+            relativePath: "file.bin",
+            remoteID: "r1",
+            remoteModified: t0,
+            remoteSize: 100,
+            remoteMD5: "abc123",
+            localModified: t0,
+            localSize: 100
+        )
+        XCTAssertTrue(SyncManifest.localMatchesBaseline(size: 100, modified: t0.addingTimeInterval(-1.9), baseline: entry))
+        XCTAssertFalse(SyncManifest.localMatchesBaseline(size: 100, modified: t0.addingTimeInterval(-2.0), baseline: entry))
+        XCTAssertTrue(SyncManifest.remoteMatchesBaseline(id: "r1", size: 100, modified: t0, md5: nil, baseline: entry))
+        XCTAssertTrue(SyncManifest.remoteMatchesBaseline(id: "r1", size: 100, modified: t0, md5: "", baseline: entry))
+
+        XCTAssertEqual(
+            SyncManifest.classify(
+                localChangedFromBaseline: nil,
+                remoteChangedFromBaseline: nil,
+                sameSize: false,
+                timeDelta: 119,
+                md5Matches: false,
+                direction: .bidirectional,
+                moveConflictsAside: true
+            ),
+            .conflict(remoteWins: true)
+        )
+        XCTAssertEqual(
+            SyncManifest.classify(
+                localChangedFromBaseline: nil,
+                remoteChangedFromBaseline: nil,
+                sameSize: false,
+                timeDelta: 120,
+                md5Matches: false,
+                direction: .bidirectional,
+                moveConflictsAside: true
+            ),
+            .download
+        )
+        XCTAssertEqual(
+            SyncManifest.classify(
+                localChangedFromBaseline: nil,
+                remoteChangedFromBaseline: nil,
+                sameSize: false,
+                timeDelta: -120,
+                md5Matches: false,
+                direction: .bidirectional,
+                moveConflictsAside: true
+            ),
+            .upload
+        )
     }
 }

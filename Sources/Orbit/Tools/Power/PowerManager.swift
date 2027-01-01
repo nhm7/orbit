@@ -199,7 +199,8 @@ final class PowerManager: ObservableObject {
             shouldPersistDeadline = true
         }
 
-        var failedCode: IOReturn?
+        var systemFailedCode: IOReturn?
+        var displayFailedCode: IOReturn?
         let assertionsChanged = (hasSystemAssertion != wantSystem) || (hasDisplayAssertion != wantDisplay)
 
         if !wantSystem && hasSystemAssertion {
@@ -229,7 +230,7 @@ final class PowerManager: ObservableObject {
             if result == kIOReturnSuccess {
                 hasSystemAssertion = true
             } else {
-                failedCode = result
+                systemFailedCode = result
             }
         }
 
@@ -243,7 +244,7 @@ final class PowerManager: ObservableObject {
             if result == kIOReturnSuccess {
                 hasDisplayAssertion = true
             } else {
-                failedCode = result
+                displayFailedCode = result
                 if hasSystemAssertion {
                     OrbitLogger.shared.log(.warning, category: "Keep Awake", "Display sleep assertion failed (code \(result)); keeping Mac awake only")
                 }
@@ -276,7 +277,7 @@ final class PowerManager: ObservableObject {
                 health = wantDisplay ? .warning("Mac awake only") : .active("Mac awake")
             } else {
                 if wantSystem {
-                    let codeText = failedCode.map { " (code \($0))" } ?? ""
+                    let codeText = systemFailedCode.map { " (code \($0))" } ?? ""
                     OrbitLogger.shared.log(.warning, category: "Keep Awake", "System sleep assertion failed\(codeText); keeping screen awake only")
                 }
                 activeSummary = wantSystem
@@ -295,7 +296,10 @@ final class PowerManager: ObservableObject {
                 activeConfig.activeUntil = nil
                 onActiveUntilChanged?(nil)
             }
-            let detail = failedCode.map { "code \($0)" } ?? "unknown error"
+            var details: [String] = []
+            if let systemFailedCode { details.append("system \(systemFailedCode)") }
+            if let displayFailedCode { details.append("display \(displayFailedCode)") }
+            let detail = details.isEmpty ? "unknown error" : "code " + details.joined(separator: ", ")
             activeSummary = "macOS did not allow sleep prevention (\(detail))."
             health = .error("Failed")
             OrbitLogger.shared.log(.error, category: "Keep Awake", activeSummary)
@@ -417,7 +421,12 @@ final class PowerManager: ObservableObject {
         if alwaysOn {
             restoringSnapshot = false
             clearingCorruptSnapshot = false
-            argList = Self.alwaysOnArgs
+            if let referenceSnapshot = pendingBackup ?? activeConfig.previousACSnapshot {
+                let scoped = referenceSnapshot.alwaysOnArguments()
+                argList = scoped.count > 1 ? ["pmset"] + scoped : Self.alwaysOnArgs
+            } else {
+                argList = Self.alwaysOnArgs
+            }
         } else if let saved = activeConfig.previousACSnapshot {
             if let restore = saved.restoreArguments() {
                 restoringSnapshot = true
@@ -468,7 +477,10 @@ final class PowerManager: ObservableObject {
             systemProfileWasCancelled = true
             systemProfileFeedback = "Cancelled — no settings were changed."
         } else if result.stderr.hasPrefix("Command timed out") {
-            let msg = "Password prompt timed out. Check the readings above — if you approved the prompt right before timeout, macOS settings may have changed without saving a backup."
+            let suffix = alwaysOn
+                ? "macOS settings may have changed without saving a backup."
+                : "macOS settings may have changed while your saved backup remained in Orbit."
+            let msg = "Password prompt timed out. Check the readings above — if you approved the prompt right before timeout, \(suffix)"
             systemProfileIsError = true
             systemProfileWasCancelled = false
             systemProfileFeedback = msg

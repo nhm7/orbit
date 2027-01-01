@@ -94,7 +94,6 @@ struct MenuBarView: View {
 
 private struct MenuBarToolRow: View {
     @EnvironmentObject private var store: OrbitStore
-    @State private var iCloudReady = false
     let tool: ToolID
     let onOpen: () -> Void
 
@@ -149,29 +148,18 @@ private struct MenuBarToolRow: View {
                 .fill(Color.primary.opacity(0.035))
         )
         .onAppear {
-            refreshICloudReady()
+            if tool == .cloudSync {
+                store.cloudSync.refreshICloudFolderValidity(path: store.config.cloudSync.iCloudDrivePath)
+            }
         }
-        .onChange(of: store.config.cloudSync.iCloudDrivePath) { _, _ in
-            refreshICloudReady()
+        .onChange(of: store.config.cloudSync.iCloudDrivePath) { _, newPath in
+            if tool == .cloudSync {
+                store.cloudSync.refreshICloudFolderValidity(path: newPath)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refreshICloudReady()
-        }
-    }
-
-    private func refreshICloudReady() {
-        guard tool == .cloudSync else { return }
-        let path = store.config.cloudSync.iCloudDrivePath
-        guard !path.isEmpty else {
-            iCloudReady = false
-            return
-        }
-        Task {
-            let exists = await Task.detached(priority: .utility) {
-                CloudSyncService.isValidDirectory(atPath: path)
-            }.value
-            if store.config.cloudSync.iCloudDrivePath == path {
-                iCloudReady = exists
+            if tool == .cloudSync {
+                store.cloudSync.refreshICloudFolderValidity(path: store.config.cloudSync.iCloudDrivePath)
             }
         }
     }
@@ -232,6 +220,15 @@ private struct MenuBarToolRow: View {
         store.cleaner.availableTargets.contains { store.config.cleaner.isTargetEnabled($0) }
     }
 
+    private static let powerPresets: [(label: String, minutes: Int)] = [
+        ("Until turned off", 0),
+        ("30 min", 30),
+        ("1 hour", 60),
+        ("2 hours", 120),
+        ("4 hours", 240),
+        ("8 hours", 480)
+    ]
+
     @ViewBuilder
     private var quickActionButton: some View {
         let busy = store.isBusy(for: tool)
@@ -241,7 +238,7 @@ private struct MenuBarToolRow: View {
                 ? "Sync is already running"
                 : (!store.cloudSync.auth.isSignedIn
                     ? "Sign in to Google Drive first"
-                    : (!iCloudReady ? "Choose an iCloud Drive folder first" : nil))
+                    : (!store.cloudSync.iCloudFolderValid ? "Choose an iCloud Drive folder first" : nil))
             Button {
                 store.applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
                 Task { await store.cloudSync.syncNow(overrideConfig: store.config.cloudSync) }
@@ -294,7 +291,31 @@ private struct MenuBarToolRow: View {
             .accessibilityLabel(busy ? "Scanning unused caches" : "Scan unused caches")
             .accessibilityHint(disabledReason ?? "")
         case .power:
-            EmptyView()
+            Menu {
+                ForEach(Self.powerPresets, id: \.minutes) { preset in
+                    Button {
+                        store.config.power.durationMinutes = preset.minutes
+                        var prefs = store.preferences(for: .power)
+                        prefs.enabled = true
+                        store.config.setPreferences(prefs, for: .power)
+                        store.saveAndApply(.power)
+                    } label: {
+                        if store.isEnabled(.power) && store.config.power.durationMinutes == preset.minutes {
+                            Label(preset.label, systemImage: "checkmark")
+                        } else {
+                            Text(preset.label)
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "timer")
+                    .font(.caption)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Start Keep Awake for a set duration")
+            .accessibilityLabel("Keep Awake duration presets")
         }
     }
 }

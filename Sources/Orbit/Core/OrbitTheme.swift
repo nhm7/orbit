@@ -43,7 +43,7 @@ enum OrbitTheme {
         dark: (0.30, 0.85, 0.46)
     )
     static let statusAmber = adaptive(
-        light: (0.55, 0.36, 0.0),
+        light: (0.50, 0.32, 0.0),
         dark: (1.0, 0.82, 0.25)
     )
     static let alertCoral = adaptive(

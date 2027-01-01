@@ -135,4 +135,38 @@ final class PmsetParserTests: XCTestCase {
         XCTAssertNil(PmsetACSnapshot(displaysleep: 525_601).restoreArguments())
         XCTAssertNil(PmsetACSnapshot(autorestart: 2).restoreArguments())
     }
+
+    func testAlwaysOnArgumentsBatteryBoundaryAndNonASCIIDigits() {
+        let full = PmsetACSnapshot(sleep: 10, disksleep: 10, womp: 0, autorestart: 0, displaysleep: 5)
+        XCTAssertEqual(
+            full.alwaysOnArguments(),
+            ["-c", "sleep", "0", "disksleep", "0", "womp", "1", "autorestart", "1", "displaysleep", "10"]
+        )
+
+        let partial = PmsetACSnapshot(sleep: 15, displaysleep: 30)
+        XCTAssertEqual(
+            partial.alwaysOnArguments(),
+            ["-c", "sleep", "0", "displaysleep", "10"]
+        )
+
+        XCTAssertEqual(PmsetACSnapshot().alwaysOnArguments(), ["-c"])
+
+        let acThenBattery = """
+        AC Power:
+         sleep                0
+         displaysleep         10
+        Battery Power:
+         sleep                1
+         womp                 0
+         autorestart          0
+        """
+        let parsed = ParsedPmset.parse(acThenBattery)
+        XCTAssertEqual(parsed.sleepMinutes, "Never")
+        XCTAssertEqual(parsed.displaySleepMinutes, "10 min")
+        XCTAssertEqual(parsed.wakeOnNetwork, "—")
+        XCTAssertEqual(parsed.autoRestartOnPowerLoss, "—")
+
+        XCTAssertEqual(ParsedPmset.parse("AC Power:\n sleep ١٠\n displaysleep ١٥\n"), ParsedPmset())
+        XCTAssertNil(PmsetACSnapshot.parseCustomOutput("AC Power:\n sleep ١٠\n"))
+    }
 }

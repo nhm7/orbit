@@ -16,7 +16,7 @@ Logs are written to a rolling file (1 MB cap, rotates atomically to `orbit.log.1
 
 ## General Settings (top-level `config.json`)
 
-Orbit recovers valid sections independently if a single field in `config.json` is invalid, backing up the original file as `config.json.bak` (and entering read-only mode if the backup fails or if `version` is newer than Orbit supports).
+Orbit recovers valid sections independently if a single field in `config.json` is invalid, backing up the original file as `config.json.bak` (logging a warning if that backup fails; only full-read failures, non-object JSON roots, or a newer `version` enter read-only mode).
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
@@ -86,8 +86,10 @@ Only tools detected on this Mac are shown. A manual Homebrew update can install 
 | `manageClaudeCode` / `manageNpmGlobal` / `manageUvTools` | `true` | Check Claude Code CLI (`npm`, native/unknown read-only, or via Homebrew Apps), global npm packages, and `uv` tools |
 | `checkMacOSUpdates` | `true` | Check waiting macOS system updates |
 | `onlyOnACPower` | `true` | Defer scheduled checks and installs on battery |
-| `macOSReminderDays` | `5` | Days before warning/notifying about a waiting macOS update (UI offers `1 day`–`2 weeks`; notification throttle only advances when macOS permits delivery) |
-| `autoInitiateMacOSUpdate` | `false` | Auto-download waiting macOS updates during scheduled checks after reminder threshold (throttles follow-up attempts for 24 hours after any download attempt starts) |
+| `macOSReminderDays` | `5` | Days before warning/notifying about a waiting macOS update (not clamped, so `0` or less notifies immediately; UI offers `1 day`–`2 weeks`; notification throttle only advances when macOS permits delivery) |
+| `autoInitiateMacOSUpdate` | `false` | Auto-download waiting macOS updates during scheduled checks after reminder threshold (throttles follow-up attempts for 24 hours after any download attempt starts; cancelled attempts revert `lastMacOSDownloadAttemptAt`) |
+
+Note: `uv` tools installed with `--with` dependencies are skipped during automated checks and updates so Orbit does not strip injected packages.
 
 Persisted macOS update tracking fields in `upgrade`: `firstSeenMacOSUpdate`, `firstSeenMacOSUpdateLabel`, `lastNotifiedMacOSUpdateLabel`, `lastNotifiedMacOSUpdateAt`, `lastDownloadedMacOSUpdateLabel`, and `lastMacOSDownloadAttemptAt`.
 

@@ -10,7 +10,6 @@ public struct SyncManifestEntry: Codable, Equatable, Sendable {
     public var remoteMD5: String?
     public var localModified: Date
     public var localSize: Int64
-    public var localMD5: String?
 
     public init(
         relativePath: String,
@@ -19,8 +18,7 @@ public struct SyncManifestEntry: Codable, Equatable, Sendable {
         remoteSize: Int64,
         remoteMD5: String? = nil,
         localModified: Date,
-        localSize: Int64,
-        localMD5: String? = nil
+        localSize: Int64
     ) {
         self.relativePath = relativePath
         self.remoteID = remoteID
@@ -29,7 +27,6 @@ public struct SyncManifestEntry: Codable, Equatable, Sendable {
         self.remoteMD5 = remoteMD5
         self.localModified = localModified
         self.localSize = localSize
-        self.localMD5 = localMD5
     }
 }
 
@@ -212,16 +209,16 @@ public struct SyncManifest: Codable, Equatable, Sendable {
             let hasExpectedID = expectedAccountID.map { !$0.isEmpty } ?? false
             let hasExpectedEmail = expectedAccountEmail.map { !$0.isEmpty } ?? false
 
-            if hasExpectedID, hasStoredID {
+            if hasStoredID && hasExpectedID {
                 guard manifest.accountID == expectedAccountID else {
                     return .missing
                 }
-            } else if hasExpectedEmail, hasStoredEmail {
+            } else if hasStoredEmail && hasExpectedEmail {
                 guard manifest.accountEmail?.caseInsensitiveCompare(expectedAccountEmail!) == .orderedSame else {
                     return .missing
                 }
-            } else if (hasStoredID || hasStoredEmail) && !hasExpectedID && !hasExpectedEmail {
-                // Fail closed: never reuse an account-owned baseline when the current account identity is unknown.
+            } else if hasStoredID || hasStoredEmail {
+                // Fail closed: never reuse an account-owned baseline when caller identity cannot verify it.
                 return .missing
             }
             return .loaded(manifest)
@@ -234,7 +231,7 @@ public struct SyncManifest: Codable, Equatable, Sendable {
         }
     }
 
-    public func save(to url: URL) throws {
+    public func save(to url: URL, writer: ((Data, URL) -> Bool)? = nil) throws {
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -247,8 +244,36 @@ public struct SyncManifest: Codable, Equatable, Sendable {
             try container.encode(DriveHelpers.formatRFC3339(date))
         }
         let data = try encoder.encode(self)
-        try data.write(to: url, options: [.atomic])
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        if let writer {
+            guard writer(data, url) else {
+                throw NSError(
+                    domain: "SyncManifest",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to write manifest atomically to \(url.lastPathComponent)"]
+                )
+            }
+            return
+        }
+        try Self.writePrivateData(data, to: url)
+    }
+
+    private static func writePrivateData(_ data: Data, to url: URL) throws {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tempURL) }
+        guard fm.createFile(atPath: tempURL.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw NSError(
+                domain: "SyncManifest",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Could not create temporary manifest file"]
+            )
+        }
+        if fm.fileExists(atPath: url.path) {
+            _ = try fm.replaceItemAt(url, withItemAt: tempURL)
+        } else {
+            try fm.moveItem(at: tempURL, to: url)
+        }
     }
 
     private static func backupCorruptFile(at url: URL) -> URL? {
@@ -260,8 +285,10 @@ public struct SyncManifest: Codable, Equatable, Sendable {
             backupURL = dir.appendingPathComponent("\(url.lastPathComponent).\(stamp)-\(UUID().uuidString.prefix(8)).bak")
         }
         do {
-            try fm.copyItem(at: url, to: backupURL)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
+            let data = try Data(contentsOf: url)
+            guard fm.createFile(atPath: backupURL.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+                return nil
+            }
             return backupURL
         } catch {
             return nil

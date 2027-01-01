@@ -44,13 +44,14 @@ final class OrbitLogger: ObservableObject {
     }
 
     func refreshLogFileExists() {
-        let exists = FileManager.default.fileExists(atPath: logFileURL.path)
         queue.async { [weak self] in
-            self?.markedExists = exists
-        }
-        DispatchQueue.main.async {
-            if self.logFileExists != exists {
-                self.logFileExists = exists
+            guard let self else { return }
+            let exists = FileManager.default.fileExists(atPath: self.logFileURL.path)
+            self.markedExists = exists
+            DispatchQueue.main.async {
+                if self.logFileExists != exists {
+                    self.logFileExists = exists
+                }
             }
         }
     }
@@ -87,20 +88,34 @@ final class OrbitLogger: ObservableObject {
         Darwin.open(logFileURL.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
     }
 
+    private static func sanitizeLogField(_ value: String) -> String {
+        var result = ""
+        result.reserveCapacity(value.count)
+        for scalar in value.unicodeScalars {
+            if scalar.value == 0x0A || scalar.value == 0x0D || scalar.value == 0x09 {
+                result.append(" ")
+            } else if scalar.value < 0x20 || scalar.value == 0x7F || (0x80...0x9F).contains(scalar.value) {
+                continue
+            } else {
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
+    }
+
     private func appendToFile(_ entry: LogEntry) {
         let fm = FileManager.default
         let dir = logFileURL.deletingLastPathComponent()
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            if let attrs = try? fm.attributesOfItem(atPath: dir.path),
-               attrs[.type] as? FileAttributeType != .typeSymbolicLink {
-                try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-            } else {
+            let attrs = try fm.attributesOfItem(atPath: dir.path)
+            guard attrs[.type] as? FileAttributeType != .typeSymbolicLink else {
                 systemLogger.error("Refusing to write orbit.log through a symbolic link directory")
                 return
             }
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         } catch {
-            systemLogger.error("Failed to create log directory: \(error.localizedDescription, privacy: .public)")
+            systemLogger.error("Failed to prepare log directory: \(error.localizedDescription, privacy: .public)")
             return
         }
 
@@ -138,12 +153,8 @@ final class OrbitLogger: ObservableObject {
         }
         defer { Darwin.close(fd) }
 
-        let safeCategory = entry.category
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-        let safeMessage = entry.message
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
+        let safeCategory = Self.sanitizeLogField(entry.category)
+        let safeMessage = Self.sanitizeLogField(entry.message)
         let line = "[\(formatter.string(from: entry.timestamp))] [\(entry.level.rawValue)] [\(safeCategory)] \(safeMessage)\n"
         guard let data = line.data(using: .utf8) else { return }
 

@@ -127,6 +127,7 @@ struct CleanerView: View {
                                     }
                                 }
                                 .toggleStyle(.checkbox)
+                                .disabled(isBusy)
 
                                 Spacer()
 
@@ -167,6 +168,7 @@ struct CleanerView: View {
                                 .foregroundStyle(store.config.cleaner.moveToTrash ? Color.secondary : OrbitTheme.statusAmber)
                         }
                     }
+                    .disabled(isBusy)
                     if store.isEnabled(.cleaner) && store.config.cleaner.onlyOnACPower && !store.isOnACPower {
                         Text("On battery power — scheduled automatic cleanup will wait until plugged in.")
                             .font(.caption)
@@ -191,16 +193,21 @@ struct CleanerView: View {
                                 get: { store.config.cleaner.minUnusedDays },
                                 set: { store.config.cleaner.minUnusedDays = $0; store.saveAndApply(.cleaner) }
                             )) {
+                                let presets = [1, 7, 14, 30, 60, 90]
                                 Text("1 day").tag(1)
                                 Text("7 days").tag(7)
                                 Text("14 days").tag(14)
                                 Text("30 days").tag(30)
                                 Text("60 days").tag(60)
                                 Text("90 days").tag(90)
+                                if !presets.contains(store.config.cleaner.minUnusedDays) {
+                                    Text("Custom (\(store.config.cleaner.minUnusedDays) days)").tag(store.config.cleaner.minUnusedDays)
+                                }
                             }
                             .labelsHidden()
                             .accessibilityLabel("Only clean files older than")
                             .fixedSize()
+                            .disabled(isBusy)
                         }
 
                         HStack {
@@ -211,21 +218,27 @@ struct CleanerView: View {
                                 get: { store.config.cleaner.intervalHours },
                                 set: { store.config.cleaner.intervalHours = $0; store.saveAndApply(.cleaner) }
                             )) {
+                                let presets = [6, 24, 168, 336, 720]
                                 Text("Every 6 hours").tag(6)
                                 Text("Once a day").tag(24)
                                 Text("Once a week").tag(168)
                                 Text("Every 2 weeks").tag(336)
                                 Text("Once a month").tag(720)
+                                if !presets.contains(store.config.cleaner.intervalHours) {
+                                    Text("Custom (\(store.config.cleaner.intervalHours) hours)").tag(store.config.cleaner.intervalHours)
+                                }
                             }
                             .labelsHidden()
                             .accessibilityLabel("Automatic cleanup interval")
                             .fixedSize()
+                            .disabled(isBusy)
                         }
 
                         Toggle("Only clean when plugged into power", isOn: Binding(
                             get: { store.config.cleaner.onlyOnACPower },
                             set: { store.config.cleaner.onlyOnACPower = $0; store.saveAndApply(.cleaner) }
                         ))
+                        .disabled(isBusy)
                     }
                     .padding(.top, 12)
                 }
@@ -265,11 +278,15 @@ struct CleanerView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
+            let actionableCount = store.cleaner.reports.filter {
+                store.config.cleaner.isTargetEnabled($0.id) && !$0.skippedBecauseBusy && $0.remainingBytes > 0
+            }.count
+            let categoryCount = actionableCount > 0 ? actionableCount : enabledDetectedCount
             let sizeText = selectedReclaimableBytes > 0
                 ? ByteCountFormatter.string(fromByteCount: selectedReclaimableBytes, countStyle: .file)
                 : "old unused files"
             let action = store.config.cleaner.moveToTrash ? "moved to Trash" : "permanently deleted"
-            Text("\(sizeText) of files last modified more than \(dayThresholdLabel) ago across \(enabledDetectedCount) selected tool categor\(enabledDetectedCount == 1 ? "y" : "ies") will be \(action). The amount can change after a scan. Tools detected as running at the start are skipped.")
+            Text("\(sizeText) of files last modified more than \(dayThresholdLabel) ago across \(categoryCount) tool categor\(categoryCount == 1 ? "y" : "ies") will be \(action). The amount can change after a scan. Tools detected as running at the start are skipped.")
         }
     }
 

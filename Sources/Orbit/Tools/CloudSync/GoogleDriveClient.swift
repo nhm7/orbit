@@ -313,6 +313,8 @@ enum GoogleDriveClient {
     static func checkForChanges(
         since startToken: String,
         accessToken: String,
+        watchedFolderIDs: Set<String>? = nil,
+        trackedFileIDs: Set<String>? = nil,
         tokenProvider: TokenProvider? = nil,
         tokenRefresher: TokenRefresher? = nil
     ) async throws -> (hasChanges: Bool, newPageToken: String) {
@@ -321,6 +323,7 @@ enum GoogleDriveClient {
         var finalToken = startToken
         var foundChanges = false
         let currentTokenProvider: TokenProvider = tokenProvider ?? { accessToken }
+        let useScopeFilter = (watchedFolderIDs?.isEmpty == false) && !(watchedFolderIDs?.contains("root") ?? false)
 
         while let currentToken = pageToken {
             try Task.checkCancellation()
@@ -330,8 +333,8 @@ enum GoogleDriveClient {
             comps.queryItems = [
                 URLQueryItem(name: "pageToken", value: currentToken),
                 URLQueryItem(name: "restrictToMyDrive", value: "true"),
-                URLQueryItem(name: "fields", value: "nextPageToken,newStartPageToken,changes(fileId)"),
-                URLQueryItem(name: "pageSize", value: "100")
+                URLQueryItem(name: "fields", value: "nextPageToken,newStartPageToken,changes(fileId,removed,file(parents))"),
+                URLQueryItem(name: "pageSize", value: "1000")
             ]
             guard let url = comps.url else { throw GoogleDriveAPIError.invalidResponse }
             let (data, _) = try await authorizedRequest(url: url, accessToken: currentTokenProvider(), tokenRefresher: tokenRefresher)
@@ -339,10 +342,42 @@ enum GoogleDriveClient {
                   let changes = json["changes"] as? [[String: Any]] else {
                 throw GoogleDriveAPIError.invalidResponse
             }
-            if !changes.isEmpty {
-                foundChanges = true
-                // Caller triggers a full sync and ignores newPageToken when hasChanges is true.
-                break
+            if !useScopeFilter {
+                if !changes.isEmpty {
+                    foundChanges = true
+                    break
+                }
+            } else if let watchedFolders = watchedFolderIDs {
+                for change in changes {
+                    let fileID = change["fileId"] as? String
+                    let isRemoved = (change["removed"] as? Bool) == true
+                    if let fileID, watchedFolders.contains(fileID) || (trackedFileIDs?.contains(fileID) == true) {
+                        foundChanges = true
+                        break
+                    }
+                    if isRemoved {
+                        // Ignore deletions outside our tracked folders/files when tracked IDs are known.
+                        if trackedFileIDs == nil {
+                            foundChanges = true
+                            break
+                        }
+                        continue
+                    }
+                    if let file = change["file"] as? [String: Any],
+                       let parents = file["parents"] as? [String] {
+                        if parents.contains(where: { watchedFolders.contains($0) }) {
+                            foundChanges = true
+                            break
+                        }
+                    } else {
+                        // Conservative fallback when Drive omits file/parents metadata.
+                        foundChanges = true
+                        break
+                    }
+                }
+                if foundChanges {
+                    break
+                }
             }
             if let next = json["nextPageToken"] as? String, !next.isEmpty {
                 guard seenPageTokens.insert(next).inserted else {
@@ -421,6 +456,10 @@ enum GoogleDriveClient {
             }
         }
 
+        try Task.checkCancellation()
+        guard try SyncFileSnapshot.capture(destination) == expectedLocal else {
+            throw GoogleDriveAPIError.localFileChanged
+        }
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         try fm.moveItem(at: tempDownloadedURL, to: staged)
         var actualModified = modifiedTime
@@ -708,6 +747,8 @@ enum GoogleDriveClient {
         var offset: Int64 = 0
         var consecutiveFailures = 0
         var probeOnly = false
+        let chunkHandle: FileHandle? = totalSize > chunkSize ? try FileHandle(forReadingFrom: localURL) : nil
+        defer { try? chunkHandle?.close() }
 
         while true {
             try Task.checkCancellation()
@@ -734,6 +775,16 @@ enum GoogleDriveClient {
                         guard sessionRestarts < maxSessionRestarts else {
                             throw GoogleDriveAPIError.httpError(410, "Upload session expired.")
                         }
+                        if let existingFileID, let expectedRemoteModified {
+                            try await verifyRemoteUnchanged(
+                                fileID: existingFileID,
+                                name: name,
+                                expectedParentID: parentID,
+                                expectedModified: expectedRemoteModified,
+                                accessToken: currentToken(),
+                                tokenRefresher: tokenRefresher
+                            )
+                        }
                         sessionRestarts += 1
                         sessionURL = try await startResumableSession(
                             initURL: initURL, method: method, metadata: metadata, mimeType: mimeType,
@@ -751,8 +802,7 @@ enum GoogleDriveClient {
                     }
                     continue
                 } catch {
-                    if error is CancellationError || Task.isCancelled { throw error }
-                    if let urlError = error as? URLError, urlError.code == .cancelled { throw error }
+                    if isCancellationError(error) { throw error }
                     if isTransientNetworkError(error) && consecutiveFailures + 1 < maxAttempts {
                         consecutiveFailures += 1
                         let delay = min(30.0, Double(1 << (consecutiveFailures - 1)) + Double.random(in: 0...0.5))
@@ -788,8 +838,9 @@ enum GoogleDriveClient {
                     }
                     let len = Int(alignedLen)
                     let end = offset + alignedLen - 1
-                    let handle = try FileHandle(forReadingFrom: localURL)
-                    defer { try? handle.close() }
+                    guard let handle = chunkHandle else {
+                        throw GoogleDriveAPIError.localFileChanged
+                    }
                     try handle.seek(toOffset: UInt64(offset))
                     guard let chunk = try handle.read(upToCount: len), chunk.count == len else {
                         throw GoogleDriveAPIError.localFileChanged
@@ -806,6 +857,7 @@ enum GoogleDriveClient {
                     resultHTTP = http
                 }
             } catch {
+                if isCancellationError(error) { throw error }
                 if isTransientNetworkError(error) && consecutiveFailures + 1 < maxAttempts {
                     consecutiveFailures += 1
                     let delay = min(30.0, Double(1 << (consecutiveFailures - 1)) + Double.random(in: 0...0.5))
@@ -866,6 +918,16 @@ enum GoogleDriveClient {
                 continue
             }
             if (resultHTTP.statusCode == 404 || resultHTTP.statusCode == 410), sessionRestarts < maxSessionRestarts {
+                if let existingFileID, let expectedRemoteModified {
+                    try await verifyRemoteUnchanged(
+                        fileID: existingFileID,
+                        name: name,
+                        expectedParentID: parentID,
+                        expectedModified: expectedRemoteModified,
+                        accessToken: currentToken(),
+                        tokenRefresher: tokenRefresher
+                    )
+                }
                 sessionRestarts += 1
                 sessionURL = try await startResumableSession(
                     initURL: initURL, method: method, metadata: metadata, mimeType: mimeType,
@@ -939,6 +1001,7 @@ enum GoogleDriveClient {
             do {
                 (tempURL, response) = try await transferSession.download(for: request)
             } catch {
+                if isCancellationError(error) { throw error }
                 if isTransientNetworkError(error) && attempt < maxAttempts {
                     let delay = min(30, Double(1 << (attempt - 1)) + Double.random(in: 0...0.5))
                     try await Task.sleep(for: .seconds(delay))
@@ -988,6 +1051,7 @@ enum GoogleDriveClient {
             do {
                 (data, response) = try await session.data(for: request)
             } catch {
+                if isCancellationError(error) { throw error }
                 if isTransientNetworkError(error) && attempt < maxAttempts {
                     let delay = min(30, Double(1 << (attempt - 1)) + Double.random(in: 0...0.5))
                     try await Task.sleep(for: .seconds(delay))
@@ -1016,6 +1080,16 @@ enum GoogleDriveClient {
             let msg = parseErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
             throw GoogleDriveAPIError.httpError(http.statusCode, msg)
         }
+    }
+
+    static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError || Task.isCancelled {
+            return true
+        }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        return false
     }
 
     private static func isTransientNetworkError(_ error: Error) -> Bool {

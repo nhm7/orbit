@@ -21,8 +21,16 @@ struct UpgradeView: View {
         store.upgrade.claudeCodeInstallMethod != .npm
     }
 
-    private var eligibleItems: [UpgradeItem] {
+    private var installableItems: [UpgradeItem] {
         store.upgrade.installableEligibleItems
+    }
+
+    private var eligibleItems: [UpgradeItem] {
+        installableItems.filter { !store.deselectedUpgradeIDs.contains($0.id) }
+    }
+
+    private var selectedIDs: Set<String> {
+        Set(eligibleItems.map(\.id))
     }
 
     private var availableSources: [UpgradeSource] {
@@ -140,7 +148,7 @@ struct UpgradeView: View {
                             Text("macOS Update Available")
                                 .font(.headline)
                             Text(store.upgrade.macOSUpdateDaysSeen > 0
-                                 ? "\(macLabel) · waiting \(store.upgrade.macOSUpdateDaysSeen) day\(store.upgrade.macOSUpdateDaysSeen == 1 ? "" : "s")\(alreadyDownloaded ? " · downloaded" : "")"
+                                 ? "\(macLabel) · detected \(store.upgrade.macOSUpdateDaysSeen) day\(store.upgrade.macOSUpdateDaysSeen == 1 ? "" : "s") ago\(alreadyDownloaded ? " · downloaded" : "")"
                                  : "\(macLabel)\(alreadyDownloaded ? " · downloaded" : "")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -170,6 +178,18 @@ struct UpgradeView: View {
                     HStack {
                         Text("Updates")
                             .font(.headline)
+                        if installableItems.count >= 2 {
+                            Button(eligibleItems.count == installableItems.count ? "Select None" : "Select All") {
+                                if eligibleItems.count == installableItems.count {
+                                    store.deselectedUpgradeIDs.formUnion(installableItems.map(\.id))
+                                } else {
+                                    store.deselectedUpgradeIDs.subtract(installableItems.map(\.id))
+                                }
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                            .disabled(isBusy)
+                        }
                         Spacer()
                         if let checked = store.upgrade.lastCheckedAt {
                             Text("Checked \(checked.formatted(date: .abbreviated, time: .shortened))")
@@ -185,8 +205,32 @@ struct UpgradeView: View {
                             .padding(.vertical, 8)
                     } else {
                         ForEach(toolItems) { item in
+                            let isSelectable: Bool = {
+                                if case .eligible = item.status {
+                                    return store.upgrade.isInstallableItem(item)
+                                }
+                                return false
+                            }()
                             VStack(alignment: .leading, spacing: 4) {
-                                HStack(alignment: .center) {
+                                HStack(alignment: .center, spacing: 8) {
+                                    if isSelectable {
+                                        Toggle(isOn: Binding(
+                                            get: { !store.deselectedUpgradeIDs.contains(item.id) },
+                                            set: { selected in
+                                                if selected {
+                                                    store.deselectedUpgradeIDs.remove(item.id)
+                                                } else {
+                                                    store.deselectedUpgradeIDs.insert(item.id)
+                                                }
+                                            }
+                                        )) {
+                                            Text("Select \(item.name)")
+                                        }
+                                        .toggleStyle(.checkbox)
+                                        .labelsHidden()
+                                        .disabled(isBusy)
+                                        .accessibilityLabel("Include \(item.name) in update")
+                                    }
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.name)
                                             .font(.subheadline.weight(.medium))
@@ -329,12 +373,16 @@ struct UpgradeView: View {
                                     }
                                 }
                             )) {
+                                let presets = [0, 12, 24, 48, 72, 168]
                                 Text("No wait").tag(0)
                                 Text("12 hours").tag(12)
                                 Text("24 hours").tag(24)
                                 Text("48 hours").tag(48)
                                 Text("3 days").tag(72)
                                 Text("1 week").tag(168)
+                                if !presets.contains(store.config.upgrade.cooldownHours) {
+                                    Text("Custom (\(store.config.upgrade.cooldownHours) hours)").tag(store.config.upgrade.cooldownHours)
+                                }
                             }
                             .labelsHidden()
                             .accessibilityLabel("Wait before installing new updates")
@@ -346,11 +394,15 @@ struct UpgradeView: View {
                                 .font(.subheadline.weight(.medium))
                             Spacer()
                             Picker("Check interval", selection: bindingInt(\.checkIntervalHours)) {
+                                let presets = [1, 6, 12, 24, 168]
                                 Text("Every hour").tag(1)
                                 Text("Every 6 hours").tag(6)
                                 Text("Twice a day").tag(12)
                                 Text("Once a day").tag(24)
                                 Text("Once a week").tag(168)
+                                if !presets.contains(store.config.upgrade.checkIntervalHours) {
+                                    Text("Custom (\(store.config.upgrade.checkIntervalHours) hours)").tag(store.config.upgrade.checkIntervalHours)
+                                }
                             }
                             .labelsHidden()
                             .accessibilityLabel("Check automatically")
@@ -363,11 +415,15 @@ struct UpgradeView: View {
                                 .foregroundStyle(store.config.upgrade.checkMacOSUpdates ? .primary : .secondary)
                             Spacer()
                             Picker("Reminder days", selection: bindingInt(\.macOSReminderDays)) {
+                                let presets = [1, 2, 5, 7, 14]
                                 Text("1 day").tag(1)
                                 Text("2 days").tag(2)
                                 Text("5 days").tag(5)
                                 Text("1 week").tag(7)
                                 Text("2 weeks").tag(14)
+                                if !presets.contains(store.config.upgrade.macOSReminderDays) {
+                                    Text("Custom (\(store.config.upgrade.macOSReminderDays) days)").tag(store.config.upgrade.macOSReminderDays)
+                                }
                             }
                             .labelsHidden()
                             .accessibilityLabel("Remind about macOS updates after")
@@ -419,12 +475,13 @@ struct UpgradeView: View {
             Text("Ready npm and uv releases will install immediately during scheduled checks without waiting for new releases to settle.")
         }
         .confirmationDialog(
-            "Install \(eligibleItems.count) Ready Update\(eligibleItems.count == 1 ? "" : "s")?",
+            "Install \(eligibleItems.count) Selected Update\(eligibleItems.count == 1 ? "" : "s")?",
             isPresented: $showUpgradeConfirm,
             titleVisibility: .visible
         ) {
             Button("Install Updates") {
-                Task { await store.upgrade.upgradeEligible(config: store.config.upgrade, ignoreBattery: true) }
+                let ids = selectedIDs
+                Task { await store.upgrade.upgradeEligible(config: store.config.upgrade, selectedIDs: ids, ignoreBattery: true) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -467,7 +524,9 @@ struct UpgradeView: View {
             : (!hasAnyEnabledSource ? "Select at least one tool below to check" : nil)
         let updateDisabledReason: String? = isBusy
             ? "Another update task is currently running"
-            : (eligibleItems.isEmpty ? "No installable updates are ready yet" : nil)
+            : (installableItems.isEmpty
+                ? "No installable updates are ready yet"
+                : (eligibleItems.isEmpty ? "Select at least one ready update below" : nil))
         return HStack(spacing: 8) {
             if isBusy {
                 ProgressView().controlSize(.small)
@@ -496,7 +555,7 @@ struct UpgradeView: View {
             .buttonStyle(.borderedProminent)
             .tint(OrbitTheme.upgradeButtonTint)
             .disabled(updateDisabledReason != nil)
-            .help(updateDisabledReason ?? "Review and install ready updates")
+            .help(updateDisabledReason ?? "Review and install selected ready updates")
         }
     }
 

@@ -216,7 +216,13 @@ final class CleanerService: ObservableObject {
             }
             lastScheduledIntervalHours = safeHours
         }
-        if !isWorking { health = .active("Scheduled") }
+        if !isWorking {
+            if case .warning = health {
+                // Preserve prior failure badge until the next scan or cleanup clears it.
+            } else {
+                health = .active("Scheduled")
+            }
+        }
     }
 
     func stop() {
@@ -262,12 +268,6 @@ final class CleanerService: ObservableObject {
             await self.detectAvailableTargets()
             guard self.activeRunID == runID else { return }
             if Task.isCancelled {
-                self.reports = []
-                self.lastActionWasClean = !dryRun
-                if !dryRun {
-                    self.lastCleanedBytes = 0
-                    self.lastCleanedMovedToTrash = nil
-                }
                 self.lastRunWasCancelled = true
                 self.lastRunAt = Date()
                 OrbitLogger.shared.log(.info, category: "Cleaner", dryRun ? "Scan cancelled" : "Cleanup cancelled")
@@ -418,7 +418,17 @@ final class CleanerService: ObservableObject {
                 errorCount += 1
                 continue
             }
-            let pinnedRoot = rawRoot.resolvingSymlinksInPath().standardizedFileURL
+            var pathBuffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+            let resolvedRootPath = pathBuffer.withUnsafeMutableBufferPointer { buf -> String? in
+                guard let base = buf.baseAddress, fcntl(rootFD, F_GETPATH, base) == 0 else { return nil }
+                return String(cString: base)
+            }
+            guard let resolvedRootPath else {
+                close(rootFD)
+                errorCount += 1
+                continue
+            }
+            let pinnedRoot = URL(fileURLWithPath: resolvedRootPath, isDirectory: true).standardizedFileURL
             var stopRoot = false
             // walkDirectory consumes and closes rootFD unconditionally (via closedir or close on fdopendir failure).
             walkDirectory(
@@ -445,36 +455,37 @@ final class CleanerService: ObservableObject {
         return CacheTargetReport(id: target, eligibleBytes: eligibleBytes, eligibleFiles: eligibleFiles, skippedBecauseBusy: false, cleanedBytes: cleanedBytes, errorCount: errorCount)
     }
 
+    /// Re-opens the root and every ancestor directory with `O_NOFOLLOW` verifying `(dev, ino)`
+    /// and returns the verified leaf directory descriptor (caller must close it), or `-1` on mismatch.
     private nonisolated static func verifyPinnedChain(
         rootPath: String,
         expectedRootDev: dev_t,
         expectedRootIno: ino_t,
         chain: [(name: String, dev: dev_t, ino: ino_t)]
-    ) -> Bool {
+    ) -> Int32 {
         var curFD = open(rootPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard curFD >= 0 else { return false }
+        guard curFD >= 0 else { return -1 }
         var st = stat()
         guard fstat(curFD, &st) == 0,
               st.st_dev == expectedRootDev,
               st.st_ino == expectedRootIno else {
             close(curFD)
-            return false
+            return -1
         }
         for segment in chain {
             let nextFD = openat(curFD, segment.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             close(curFD)
-            guard nextFD >= 0 else { return false }
+            guard nextFD >= 0 else { return -1 }
             var segStat = stat()
             guard fstat(nextFD, &segStat) == 0,
                   segStat.st_dev == segment.dev,
                   segStat.st_ino == segment.ino else {
                 close(nextFD)
-                return false
+                return -1
             }
             curFD = nextFD
         }
-        close(curFD)
-        return true
+        return curFD
     }
 
     private nonisolated static func walkDirectory(
@@ -584,30 +595,46 @@ final class CleanerService: ObservableObject {
                 continue
             }
             let size: Int64 = st.st_blocks > 0 ? Int64(st.st_blocks) * 512 : max(0, Int64(st.st_size))
-            eligibleBytes += size
-            eligibleFiles += 1
-
-            guard !dryRun else { continue }
-            var freshSt = stat()
-            guard fstatat(curFD, name, &freshSt, AT_SYMLINK_NOFOLLOW) == 0,
-                  (freshSt.st_mode & S_IFMT) == S_IFREG,
-                  freshSt.st_dev == st.st_dev,
-                  freshSt.st_ino == st.st_ino,
-                  freshSt.st_size == st.st_size,
-                  freshSt.st_mtimespec.tv_sec == st.st_mtimespec.tv_sec,
-                  freshSt.st_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec else {
-                errorCount += 1
-                OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(name) because it changed between scan and removal")
+            guard !dryRun else {
+                eligibleBytes += size
+                eligibleFiles += 1
                 continue
             }
+
             if moveToTrash {
-                // macOS Trash API is URL-only: verify root, every ancestor directory, and leaf fstatat right before moving to Trash.
-                guard let fileURL = dirURL?.appendingPathComponent(name, isDirectory: false),
-                      verifyPinnedChain(rootPath: rawRootPath, expectedRootDev: rootDev, expectedRootIno: rootIno, chain: dirChain) else {
+                // macOS Trash API is URL-only: verify root, every ancestor directory, and leaf fstatat on the verified fd right before Trash.
+                let verifiedFD = verifyPinnedChain(rootPath: rawRootPath, expectedRootDev: rootDev, expectedRootIno: rootIno, chain: dirChain)
+                guard let fileURL = dirURL?.appendingPathComponent(name, isDirectory: false), verifiedFD >= 0 else {
+                    if verifiedFD >= 0 { close(verifiedFD) }
                     errorCount += 1
                     stopRoot = true
                     OrbitLogger.shared.log(.warning, category: "Cleaner", "Stopped cleaning \(target.title) because a cache folder changed during cleanup")
                     break
+                }
+                var freshSt = stat()
+                let statOK = fstatat(verifiedFD, name, &freshSt, AT_SYMLINK_NOFOLLOW) == 0
+                let statErrno = statOK ? 0 : errno
+                close(verifiedFD)
+                guard statOK else {
+                    if statErrno != ENOENT {
+                        eligibleBytes += size
+                        eligibleFiles += 1
+                        errorCount += 1
+                        OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not re-check \(name) before Trash: POSIX error \(statErrno)")
+                    }
+                    continue
+                }
+                eligibleBytes += size
+                eligibleFiles += 1
+                guard (freshSt.st_mode & S_IFMT) == S_IFREG,
+                      freshSt.st_dev == st.st_dev,
+                      freshSt.st_ino == st.st_ino,
+                      freshSt.st_size == st.st_size,
+                      freshSt.st_mtimespec.tv_sec == st.st_mtimespec.tv_sec,
+                      freshSt.st_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec else {
+                    errorCount += 1
+                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(name) because it changed between scan and removal")
+                    continue
                 }
                 do {
                     try fm.trashItem(at: fileURL, resultingItemURL: nil)
@@ -617,11 +644,36 @@ final class CleanerService: ObservableObject {
                     OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not remove \(name): \(error.localizedDescription)")
                 }
             } else {
+                var freshSt = stat()
+                guard fstatat(curFD, name, &freshSt, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    if errno != ENOENT {
+                        eligibleBytes += size
+                        eligibleFiles += 1
+                        errorCount += 1
+                    }
+                    continue
+                }
+                guard (freshSt.st_mode & S_IFMT) == S_IFREG,
+                      freshSt.st_dev == st.st_dev,
+                      freshSt.st_ino == st.st_ino,
+                      freshSt.st_size == st.st_size,
+                      freshSt.st_mtimespec.tv_sec == st.st_mtimespec.tv_sec,
+                      freshSt.st_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec else {
+                    eligibleBytes += size
+                    eligibleFiles += 1
+                    errorCount += 1
+                    OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(name) because it changed between scan and removal")
+                    continue
+                }
                 // Permanent delete unlinks relative to the pinned O_NOFOLLOW directory descriptor.
                 if unlinkat(curFD, name, 0) == 0 {
+                    eligibleBytes += size
+                    eligibleFiles += 1
                     cleanedBytes += size
                 } else if errno != ENOENT {
                     let err = errno
+                    eligibleBytes += size
+                    eligibleFiles += 1
                     errorCount += 1
                     OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not remove \(name): POSIX error \(err)")
                 }

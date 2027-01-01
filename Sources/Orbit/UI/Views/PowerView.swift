@@ -108,12 +108,16 @@ struct PowerView: View {
                                 get: { store.config.power.durationMinutes },
                                 set: { store.config.power.durationMinutes = $0; store.saveAndApply(.power) }
                             )) {
+                                let presets = [0, 30, 60, 120, 240, 480]
                                 Text("Until turned off").tag(0)
                                 Text("30 min").tag(30)
                                 Text("1 hour").tag(60)
                                 Text("2 hours").tag(120)
                                 Text("4 hours").tag(240)
                                 Text("8 hours").tag(480)
+                                if !presets.contains(store.config.power.durationMinutes) {
+                                    Text("Custom (\(store.config.power.durationMinutes) min)").tag(store.config.power.durationMinutes)
+                                }
                             }
                             .labelsHidden()
                             .accessibilityLabel("Keep awake for")
@@ -267,6 +271,11 @@ struct PowerView: View {
         .onDisappear {
             copyResetTask?.cancel()
             copyResetTask = nil
+        }
+        .task {
+            if store.powerShowPermanentSettings {
+                await store.power.refreshSystemPowerSnapshot()
+            }
         }
         .confirmationDialog(
             "Turn On 24×7 Mode?",

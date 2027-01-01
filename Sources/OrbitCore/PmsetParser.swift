@@ -184,4 +184,16 @@ public struct PmsetACSnapshot: Codable, Equatable, Sendable {
         }
         return args.count > 1 ? args : nil
     }
+
+    /// Builds `pmset -c` arguments for 24×7 Mode scoped strictly to keys present in this snapshot
+    /// so restoring later leaves no omitted power key permanently modified.
+    public func alwaysOnArguments() -> [String] {
+        var args = ["-c"]
+        if sleep != nil { args.append(contentsOf: ["sleep", "0"]) }
+        if disksleep != nil { args.append(contentsOf: ["disksleep", "0"]) }
+        if womp != nil { args.append(contentsOf: ["womp", "1"]) }
+        if autorestart != nil { args.append(contentsOf: ["autorestart", "1"]) }
+        if displaysleep != nil { args.append(contentsOf: ["displaysleep", "10"]) }
+        return args
+    }
 }

@@ -20,6 +20,7 @@ final class OrbitStore: ObservableObject {
     @Published var cloudSyncDraftsLoaded: Bool = false
     @Published var powerShowPermanentSettings: Bool = false
     @Published var powerShowTerminalCommand: Bool = false
+    @Published var deselectedUpgradeIDs: Set<String> = []
 
     let cloudSync = CloudSyncService()
     let power = PowerManager()
@@ -321,7 +322,8 @@ final class OrbitStore: ObservableObject {
             reasons.append("Keep Awake is active")
         }
         let pronoun = (reasons.count > 1 || busyTools.count > 1) ? "them" : "it"
-        return reasons.joined(separator: " and ") + ". Quitting stops \(pronoun)."
+        let pmsetNote = power.isAsserting ? " Permanent 24×7 macOS power settings stay active." : ""
+        return reasons.joined(separator: " and ") + ". Quitting stops \(pronoun)." + pmsetNote
     }
 
     func shutdown() {

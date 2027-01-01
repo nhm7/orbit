@@ -30,6 +30,12 @@ if data["CFBundleIconFile"] != "AppIcon":
 min_ver = str(data["LSMinimumSystemVersion"])
 if not re.fullmatch(r"26\.\d+(?:\.\d+)?", min_ver):
     raise SystemExit(f"Info.plist LSMinimumSystemVersion must target macOS 26+, got {min_ver}")
+if data.get("LSUIElement") is not True:
+    raise SystemExit(f"Info.plist LSUIElement must be true, got {data.get('LSUIElement')}")
+if not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", str(data["CFBundleIdentifier"])):
+    raise SystemExit(f"Info.plist CFBundleIdentifier must be reverse-DNS, got {data['CFBundleIdentifier']}")
+if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", str(data["CFBundleShortVersionString"])):
+    raise SystemExit(f"Info.plist CFBundleShortVersionString must be semver, got {data['CFBundleShortVersionString']}")
 
 pkg_lines = [line.split("//", 1)[0] for line in pathlib.Path("Package.swift").read_text(encoding="utf-8").splitlines()]
 pkg_code = "\n".join(pkg_lines)
@@ -70,6 +76,8 @@ for manifest in sorted(pathlib.Path("Sources/Orbit/Resources/Assets.xcassets").r
             if not path.is_file():
                 raise SystemExit(f"Missing referenced icon file: {path}")
             checked += 1
+        if manifest.parent.name == "AppIcon.appiconset" and checked == 0:
+            raise SystemExit(f"AppIcon.appiconset must reference at least one PNG file: {manifest}")
         print(f"    OK: all {checked} referenced icon files present")
 EOF
 
@@ -226,7 +234,7 @@ def scan_swift(src: str, path: pathlib.Path) -> int:
     stripped_src = "".join(stripped_chars)
 
     # Pure-Foundation allowlist guard for cross-platform OrbitCore (handles modifiers, decl kinds, and `;`)
-    if "Sources/OrbitCore" in path.as_posix():
+    if path.parts[:2] == ("Sources", "OrbitCore"):
         allowed_modules = {"Foundation"}
         for raw_line in stripped_src.splitlines():
             for stmt in raw_line.split(";"):

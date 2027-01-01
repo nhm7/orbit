@@ -75,11 +75,13 @@ enum ProcessRunner {
     static func terminateAllActive() {
         let states = activeRuns.withLock { Array($0.values) }
         for state in states {
-            state.withLock { s in
+            let shouldTerminate = state.withLock { s -> Bool in
+                if s.cancelled || s.exited { return false }
                 s.cancelled = true
-                if s.pid > 0 && !s.exited {
-                    Darwin.kill(-s.pid, SIGTERM)
-                }
+                return true
+            }
+            if shouldTerminate {
+                terminateProcessGroup(state: state)
             }
         }
     }
@@ -114,21 +116,29 @@ enum ProcessRunner {
         }
     }
 
-    private static func drainFD(_ fd: Int32, stopFlag: OSAllocatedUnfairLock<Bool>) -> Data {
+    /// Drains `fd` until EOF or until `wakeFD` closes (zero idle timer wakeups).
+    private static func drainFD(_ fd: Int32, wakeFD: Int32) -> Data {
         defer { Darwin.close(fd) }
         setNonBlocking(fd)
         var collected = Data()
         var buffer = [UInt8](repeating: 0, count: 65_536)
 
         while true {
-            if stopFlag.withLock({ $0 }) { break }
-            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let pr = Darwin.poll(&pfd, 1, 150)
+            var pfds: [pollfd] = [
+                pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0)
+            ]
+            let pr = pfds.withUnsafeMutableBufferPointer { ptr in
+                Darwin.poll(ptr.baseAddress, nfds_t(ptr.count), -1)
+            }
             if pr < 0 {
                 if errno == EINTR { continue }
                 break
             }
-            if pr == 0 {
+            if pfds[1].revents != 0 {
+                break
+            }
+            if pfds[0].revents == 0 {
                 continue
             }
             let n = buffer.withUnsafeMutableBytes { raw -> Int in
@@ -151,7 +161,19 @@ enum ProcessRunner {
         return collected
     }
 
-    private static func waitForExit(pid: pid_t) -> Int32 {
+    /// Waits for the child to exit WITHOUT reaping it so the leader zombie keeps the PGID pinned
+    /// until final SIGKILL escalation and `s.exited = true` complete.
+    private static func waitUntilExitedWithoutReaping(pid: pid_t) {
+        var info = siginfo_t()
+        while true {
+            let res = Darwin.waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT)
+            if res == 0 { return }
+            if errno == EINTR { continue }
+            return
+        }
+    }
+
+    private static func reapChild(pid: pid_t) -> Int32 {
         var status: Int32 = 0
         while true {
             let res = Darwin.waitpid(pid, &status, 0)
@@ -170,18 +192,14 @@ enum ProcessRunner {
     }
 
     /// Runs a command inside its own process group off the main actor using `posix_spawn`,
-    /// draining stdout/stderr concurrently with bounded post-exit grace timeout so grandchildren
-    /// cannot deadlock or outlive cancellation/timeout.
+    /// draining stdout/stderr with an event-driven wake pipe and pinning the PGID via `WNOWAIT`
+    /// until final cleanup so grandchildren cannot deadlock, outlive cancellation, or trigger PID reuse.
     static func run(
         _ executable: String,
         arguments: [String] = [],
         environment: [String: String]? = nil,
         timeout: TimeInterval = 120
     ) async -> CommandResult {
-        guard let resolvedPath = resolveExecutable(executable) else {
-            return CommandResult(exitCode: 127, stdout: "", stderr: "Executable not found: \(executable)")
-        }
-
         let safeTimeout = (timeout.isFinite && timeout > 0) ? timeout : 120
         let runID = UUID()
         let state = OSAllocatedUnfairLock(initialState: RunState())
@@ -199,8 +217,14 @@ enum ProcessRunner {
                         return
                     }
 
+                    guard let resolvedPath = resolveExecutable(executable) else {
+                        continuation.resume(returning: CommandResult(exitCode: 127, stdout: "", stderr: "Executable not found: \(executable)"))
+                        return
+                    }
+
                     var outFDs: [Int32] = [-1, -1]
                     var errFDs: [Int32] = [-1, -1]
+                    var wakeFDs: [Int32] = [-1, -1]
                     guard Darwin.pipe(&outFDs) == 0 else {
                         continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not create stdout pipe (errno \(errno))"))
                         return
@@ -211,13 +235,26 @@ enum ProcessRunner {
                         continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not create stderr pipe (errno \(pipeErrno))"))
                         return
                     }
+                    guard Darwin.pipe(&wakeFDs) == 0 else {
+                        let pipeErrno = errno
+                        Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
+                        Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                        continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not create wake pipe (errno \(pipeErrno))"))
+                        return
+                    }
                     setCloseOnExec(outFDs[0]); setCloseOnExec(outFDs[1])
                     setCloseOnExec(errFDs[0]); setCloseOnExec(errFDs[1])
+                    setCloseOnExec(wakeFDs[0]); setCloseOnExec(wakeFDs[1])
+
+                    func closeAllPipes() {
+                        Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
+                        Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                        Darwin.close(wakeFDs[0]); Darwin.close(wakeFDs[1])
+                    }
 
                     var fileActions: posix_spawn_file_actions_t?
                     guard posix_spawn_file_actions_init(&fileActions) == 0 else {
-                        Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
-                        Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                        closeAllPipes()
                         continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not initialize spawn file actions"))
                         return
                     }
@@ -226,20 +263,18 @@ enum ProcessRunner {
                     var faStatus = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
                     if faStatus == 0 { faStatus = posix_spawn_file_actions_adddup2(&fileActions, outFDs[1], STDOUT_FILENO) }
                     if faStatus == 0 { faStatus = posix_spawn_file_actions_adddup2(&fileActions, errFDs[1], STDERR_FILENO) }
-                    for fd in [outFDs[0], errFDs[0], outFDs[1], errFDs[1]] where fd > STDERR_FILENO && faStatus == 0 {
+                    for fd in [outFDs[0], errFDs[0], outFDs[1], errFDs[1], wakeFDs[0], wakeFDs[1]] where fd > STDERR_FILENO && faStatus == 0 {
                         faStatus = posix_spawn_file_actions_addclose(&fileActions, fd)
                     }
                     guard faStatus == 0 else {
-                        Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
-                        Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                        closeAllPipes()
                         continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not configure spawn file actions (\(String(cString: strerror(faStatus))))"))
                         return
                     }
 
                     var attrs: posix_spawnattr_t?
                     guard posix_spawnattr_init(&attrs) == 0 else {
-                        Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
-                        Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                        closeAllPipes()
                         continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not initialize spawn attributes"))
                         return
                     }
@@ -249,8 +284,7 @@ enum ProcessRunner {
                     if attrStatus == 0 { attrStatus = posix_spawnattr_setpgroup(&attrs, 0) }
                     if attrStatus == 0 { attrStatus = posix_spawnattr_set_qos_class_np(&attrs, QOS_CLASS_UTILITY) }
                     guard attrStatus == 0 else {
-                        Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
-                        Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                        closeAllPipes()
                         continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Could not configure spawn attributes (\(String(cString: strerror(attrStatus))))"))
                         return
                     }
@@ -268,8 +302,7 @@ enum ProcessRunner {
                     }
                     for s in argStrings {
                         guard let dup = strdup(s) else {
-                            Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
-                            Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                            closeAllPipes()
                             continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Out of memory building process arguments"))
                             return
                         }
@@ -278,8 +311,7 @@ enum ProcessRunner {
                     argv.append(nil)
                     for s in envStrings {
                         guard let dup = strdup(s) else {
-                            Darwin.close(outFDs[0]); Darwin.close(outFDs[1])
-                            Darwin.close(errFDs[0]); Darwin.close(errFDs[1])
+                            closeAllPipes()
                             continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: "Out of memory building process environment"))
                             return
                         }
@@ -297,6 +329,8 @@ enum ProcessRunner {
                     guard spawnStatus == 0 else {
                         Darwin.close(outFDs[0])
                         Darwin.close(errFDs[0])
+                        Darwin.close(wakeFDs[0])
+                        Darwin.close(wakeFDs[1])
                         let msg = String(cString: strerror(spawnStatus))
                         continuation.resume(returning: CommandResult(exitCode: -1, stdout: "", stderr: msg))
                         return
@@ -307,15 +341,16 @@ enum ProcessRunner {
                         return s.cancelled
                     }
 
-                    let stopDrain = OSAllocatedUnfairLock(initialState: false)
                     let group = DispatchGroup()
                     let outBox = OSAllocatedUnfairLock(initialState: Data())
                     let errBox = OSAllocatedUnfairLock(initialState: Data())
+                    let wakeReadFD = wakeFDs[0]
+                    var wakeWriteClosed = false
 
                     let outReadFD = outFDs[0]
                     group.enter()
                     DispatchQueue.global(qos: .utility).async {
-                        let data = drainFD(outReadFD, stopFlag: stopDrain)
+                        let data = drainFD(outReadFD, wakeFD: wakeReadFD)
                         outBox.withLock { $0 = data }
                         group.leave()
                     }
@@ -323,7 +358,7 @@ enum ProcessRunner {
                     let errReadFD = errFDs[0]
                     group.enter()
                     DispatchQueue.global(qos: .utility).async {
-                        let data = drainFD(errReadFD, stopFlag: stopDrain)
+                        let data = drainFD(errReadFD, wakeFD: wakeReadFD)
                         errBox.withLock { $0 = data }
                         group.leave()
                     }
@@ -348,18 +383,29 @@ enum ProcessRunner {
                         timer = source
                     }
 
-                    let rawExitCode = waitForExit(pid: pid)
+                    waitUntilExitedWithoutReaping(pid: pid)
+                    timer?.cancel()
+
+                    // Give descendants that kept stdout/stderr open a short grace window while PGID is still pinned.
+                    let drainTimedOut = group.wait(timeout: .now() + 2.0) == .timedOut
                     let finalState = state.withLock { s -> RunState in
+                        if drainTimedOut || s.cancelled || s.timedOut {
+                            Darwin.kill(-pid, SIGKILL)
+                        }
                         s.exited = true
                         return s
                     }
-                    timer?.cancel()
+                    let rawExitCode = reapChild(pid: pid)
 
-                    // Give descendants that kept stdout/stderr open a short grace window, then stop draining cleanly.
-                    if group.wait(timeout: .now() + 2.0) == .timedOut {
-                        stopDrain.withLock { $0 = true }
+                    if drainTimedOut {
+                        Darwin.close(wakeFDs[1])
+                        wakeWriteClosed = true
                         group.wait()
                     }
+                    if !wakeWriteClosed {
+                        Darwin.close(wakeFDs[1])
+                    }
+                    Darwin.close(wakeFDs[0])
 
                     let stdout = String(decoding: outBox.withLock { $0 }, as: UTF8.self)
                     let stderr: String
