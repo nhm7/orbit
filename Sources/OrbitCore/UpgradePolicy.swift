@@ -380,7 +380,19 @@ public enum UpgradePolicy {
     /// Parses the preferred pending update label (prefers a macOS OS update when multiple exist).
     public static func parseMacOSUpdateLabel(from stdout: String) -> String? {
         let labels = parseMacOSUpdateLabels(from: stdout)
-        return labels.first(where: { $0.lowercased().hasPrefix("macos") }) ?? labels.first
+        return labels.first(where: isMacOSUpdateLabel) ?? labels.first
+    }
+
+    public static func isMacOSUpdateLabel(_ label: String) -> Bool {
+        label.lowercased().hasPrefix("macos")
+    }
+
+    /// Rejects empty labels, leading hyphens, and ASCII/C1 control characters before passing to `softwareupdate`.
+    public static func isSafeMacOSUpdateLabel(_ label: String?) -> Bool {
+        guard let label, !label.isEmpty, !label.hasPrefix("-") else { return false }
+        return !label.unicodeScalars.contains { scalar in
+            scalar.value < 0x20 || scalar.value == 0x7F || (0x80...0x9F).contains(scalar.value)
+        }
     }
 
     // MARK: - Version Parsing Helpers

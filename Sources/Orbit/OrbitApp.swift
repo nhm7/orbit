@@ -92,7 +92,9 @@ struct OrbitApp: App {
         case .tool(.power): return "Refresh Power Settings"
         case .tool(.upgrade): return "Check for Updates"
         case .tool(.cleaner): return "Scan Caches"
-        case .overview, .activity, .settings: return "Refresh Active View"
+        case .overview: return "Refresh Power Status"
+        case .activity: return "Refresh Log Status"
+        case .settings: return "Refresh Notification Status"
         }
     }
 
@@ -142,6 +144,7 @@ struct OrbitApp: App {
                     store.refreshActiveTool()
                 }
                 .keyboardShortcut("r", modifiers: .command)
+                .disabled(!store.canRefreshActiveTool)
             }
             CommandGroup(replacing: .help) {
                 Button("Orbit Help on GitHub") {

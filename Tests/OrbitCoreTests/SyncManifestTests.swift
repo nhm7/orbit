@@ -437,4 +437,25 @@ final class SyncManifestTests: XCTestCase {
             .upload
         )
     }
+
+    func testIncompatibleNewerVersionIsNotTreatedAsCorrupt() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-manifest-future-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("manifest.json")
+        let futureJSON = #"{"version":2,"entries":["incompatible-array-schema"]}"#
+        try Data(futureJSON.utf8).write(to: url)
+
+        let result = SyncManifest.load(
+            from: url,
+            expectedRootFolderID: "folder-1",
+            expectedLocalRootPath: "/tmp/local"
+        )
+        guard case .unsupportedVersion(2) = result else {
+            return XCTFail("Expected .unsupportedVersion(2), got \(result)")
+        }
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertEqual(files, ["manifest.json"])
+    }
 }

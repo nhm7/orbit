@@ -16,11 +16,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    runs-on: macos-26
-    timeout-minutes: 20
+  validate:
+    name: Validate release inputs & manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Verify branch is main
         if: github.ref != 'refs/heads/main'
@@ -64,17 +65,21 @@ jobs:
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}"
-          git fetch --tags --force origin
-          python3 - <<'PY'
-          import os, re, subprocess
+          REMOTE_TAGS="$(git ls-remote --tags --refs origin 'refs/tags/v*.*.*')"
+          REMOTE_TAGS="$REMOTE_TAGS" python3 - <<'PY'
+          import os, re
           version = os.environ["VERSION"]
           cand = tuple(int(p) for p in version.split("."))
-          tags = subprocess.check_output(["git", "tag", "--list", "v*.*.*"], text=True).splitlines()
-          if f"v{version}" in {t.strip() for t in tags}:
+          tags = []
+          for line in os.environ["REMOTE_TAGS"].splitlines():
+              parts = line.split("\t", 1)
+              if len(parts) == 2:
+                  tags.append(parts[1].removeprefix("refs/tags/").strip())
+          if f"v{version}" in set(tags):
               raise SystemExit(f"Error: tag v{version} already exists.")
           highest = (0, 0, 0)
           for tag in tags:
-              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag.strip())
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
               if m:
                   val = tuple(int(x) for x in m.groups())
                   if val > highest:
@@ -88,10 +93,55 @@ jobs:
           SKIP_SWIFT_TEST: "1"
         run: |
           chmod +x Scripts/test_local.sh
-          ./Scripts/test_local.sh
+          set -o pipefail
+          LOG="${RUNNER_TEMP}/test_local.log"
+          if ! ./Scripts/test_local.sh 2>&1 | tee "$LOG"; then
+            SUMMARY="$({ grep -iE 'error:|XCTAssert|failed|fatal|SyntaxError|Traceback|AssertionError|Missing|must ' "$LOG" || true; } | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            if [[ -z "$SUMMARY" ]]; then
+              SUMMARY="$(tail -n 15 "$LOG" | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            fi
+            echo "::error title=Release validation failed::${SUMMARY}"
+            exit 1
+          fi
+
+  release:
+    name: Test, Package & Release (macOS)
+    needs: validate
+    runs-on: macos-26
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    outputs:
+      sha256: ${{ steps.sha.outputs.sha256 }}
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${REPO}.git"
+          git fetch --depth 1 origin "${SHA}"
+          git checkout --detach FETCH_HEAD
 
       - name: Run XCTest suite (OrbitCoreTests)
-        run: swift test
+        run: |
+          set -o pipefail
+          LOG="${RUNNER_TEMP}/swift_test.log"
+          if ! swift test 2>&1 | tee "$LOG"; then
+            SUMMARY="$({ grep -iE 'error:|XCTAssert|failed|fatal|undefined symbol|linker command failed' "$LOG" || true; } | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            if [[ -z "$SUMMARY" ]]; then
+              SUMMARY="$(tail -n 15 "$LOG" | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            fi
+            echo "::error title=macOS test/compile failed::${SUMMARY}"
+            exit 1
+          fi
 
       - name: Compute monotonic build number
         id: build
@@ -103,7 +153,16 @@ jobs:
           BUILD_NUMBER: ${{ steps.build.outputs.number }}
         run: |
           chmod +x Scripts/build_app.sh
-          ./Scripts/build_app.sh
+          set -o pipefail
+          LOG="${RUNNER_TEMP}/build_app.log"
+          if ! ./Scripts/build_app.sh 2>&1 | tee "$LOG"; then
+            SUMMARY="$({ grep -iE 'error:|failed|fatal|undefined symbol|linker command failed' "$LOG" || true; } | tail -n 15 | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            if [[ -z "$SUMMARY" ]]; then
+              SUMMARY="$(tail -n 15 "$LOG" | tr '\n' ' ' | sed 's/%/%25/g; s/\r//g')"
+            fi
+            echo "::error title=macOS package failed::${SUMMARY}"
+            exit 1
+          fi
 
       - name: Read SHA256
         id: sha
@@ -132,16 +191,28 @@ jobs:
             dist/Orbit-${{ inputs.version }}-arm64-macos.zip
             dist/Orbit-${{ inputs.version }}-arm64-macos.zip.sha256
 
+  update-cask:
+    name: Update Homebrew Cask
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
       - name: Update Homebrew Cask
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version }}
-          SHA: ${{ steps.sha.outputs.sha256 }}
+          SHA: ${{ needs.release.outputs.sha256 }}
         run: |
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}"
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${REPO}.git"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           for attempt in 1 2 3; do

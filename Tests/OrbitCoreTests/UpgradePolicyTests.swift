@@ -403,5 +403,15 @@ final class UpgradePolicyTests: XCTestCase {
         XCTAssertEqual(UpgradePolicy.compareVersions("1.0.0_١", "1.0.0"), 0)
         XCTAssertEqual(UpgradePolicy.compareVersions("1.0.0,١", "1.0.0"), 0)
         XCTAssertFalse(UpgradePolicy.isValidInstalledVersion("١.2.3"))
+        XCTAssertTrue(UpgradePolicy.isMacOSUpdateLabel("macOS Tahoe 26.2"))
+        XCTAssertFalse(UpgradePolicy.isMacOSUpdateLabel("Command Line Tools"))
+        XCTAssertTrue(UpgradePolicy.isSafeMacOSUpdateLabel("macOS Tahoe 26.2-25C50"))
+        XCTAssertFalse(UpgradePolicy.isSafeMacOSUpdateLabel(nil))
+        XCTAssertFalse(UpgradePolicy.isSafeMacOSUpdateLabel(""))
+        XCTAssertFalse(UpgradePolicy.isSafeMacOSUpdateLabel("--all"))
+        XCTAssertFalse(UpgradePolicy.isSafeMacOSUpdateLabel("macOS\n26.2"))
+        XCTAssertFalse(UpgradePolicy.isSafeMacOSUpdateLabel("macOS\u{007F}26.2"))
+        XCTAssertFalse(UpgradePolicy.isSafeMacOSUpdateLabel("macOS\u{0085}26.2"))
+        XCTAssertFalse(UpgradePolicy.isSafeMacOSUpdateLabel("macOS\u{009B}26.2"))
     }
 }

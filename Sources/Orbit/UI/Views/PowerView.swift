@@ -202,7 +202,7 @@ struct PowerView: View {
                             metricBox("Restart after power cut", store.power.pmsetSnapshot.autoRestartOnPowerLoss)
                         }
 
-                        let readOnlyBlocksBackup = ConfigStore.readOnlyMessage != nil && !store.power.canRestoreSavedACSnapshot
+                        let readOnlyBlocksBackup = store.configReadOnlyMessage != nil && !store.power.canRestoreSavedACSnapshot
                         HStack(spacing: 10) {
                             Button {
                                 activeDialog = .alwaysOn
@@ -360,12 +360,12 @@ struct PowerView: View {
             let reason = hasSaved
                 ? "The saved backup could not be validated, so suggested defaults will be applied instead."
                 : "No prior backup was found."
-            return "When plugged in, the Mac, disks and screen will sleep after 10 minutes. Wake over network and automatic restart will be turned off. \(reason)"
+            return "Updates supported plugged-in power settings to suggested defaults (Mac, disks, and screen sleep after 10 minutes; wake over network and automatic restart off). Settings not reported by this Mac are left unchanged. \(reason)"
         }
         let parts: [String] = [
-            snapshot.sleep.map { "sleep \($0 == 0 ? "Never" : "\($0)m")" },
-            snapshot.disksleep.map { "disk \($0 == 0 ? "Never" : "\($0)m")" },
-            snapshot.displaysleep.map { "screen \($0 == 0 ? "Never" : "\($0)m")" },
+            snapshot.sleep.map { "Mac sleeps \($0 == 0 ? "Never" : "\($0)m")" },
+            snapshot.disksleep.map { "Disks sleep \($0 == 0 ? "Never" : "\($0)m")" },
+            snapshot.displaysleep.map { "Screen sleeps \($0 == 0 ? "Never" : "\($0)m")" },
             snapshot.womp.map { "wake on network \($0 == 1 ? "On" : "Off")" },
             snapshot.autorestart.map { "auto-restart \($0 == 1 ? "On" : "Off")" }
         ].compactMap { $0 }

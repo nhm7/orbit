@@ -33,8 +33,12 @@ struct UpgradeView: View {
         store.upgrade.enabledItems.filter { $0.source != .macOS }
     }
 
-    private var isNativeClaudeCode: Bool {
+    private var isManualClaudeCode: Bool {
         store.upgrade.claudeCodeInstallMethod != .npm
+    }
+
+    private var isConfirmedNativeClaudeCode: Bool {
+        store.upgrade.claudeCodeInstallMethod == .native
     }
 
     private var installableItems: [UpgradeItem] {
@@ -66,7 +70,7 @@ struct UpgradeView: View {
     }
 
     private var hasPinnedUpdates: Bool {
-        eligibleItems.contains { $0.source == .npmGlobal || $0.source == .uvTools || ($0.source == .claudeCode && !isNativeClaudeCode) }
+        eligibleItems.contains { $0.source == .npmGlobal || $0.source == .uvTools || ($0.source == .claudeCode && !isManualClaudeCode) }
     }
 
     private var isBusy: Bool {
@@ -89,7 +93,7 @@ struct UpgradeView: View {
     }
 
     private var emptyUpdatesMessage: String {
-        if isBusy { return "Checking for updates…" }
+        if isBusy { return store.serviceHealth(for: .upgrade).label }
         if !hasAnyEnabledSource { return "Select at least one tool below to check for updates." }
         if store.upgrade.lastCheckedAt == nil { return "Haven't checked yet. Click Check Now to see available updates." }
         if store.upgrade.statusIsWarning { return "Some checks may not have finished. See the message above." }
@@ -262,27 +266,34 @@ struct UpgradeView: View {
                                         Text(versionLine(for: item))
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
-                                        if item.source == .claudeCode && isNativeClaudeCode {
-                                            HStack(spacing: 6) {
-                                                Text("Orbit cannot update this install automatically. Run \"claude update\" in Terminal.")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                                Button(copiedClaudeCommand ? "Copied!" : "Copy") {
-                                                    NSPasteboard.general.clearContents()
-                                                    NSPasteboard.general.setString("claude update", forType: .string)
-                                                    copiedClaudeCommand = true
-                                                    AccessibilityNotification.Announcement("Copied claude update command").post()
-                                                    claudeCopyResetTask?.cancel()
-                                                    claudeCopyResetTask = Task { @MainActor in
-                                                        try? await Task.sleep(for: .seconds(2))
-                                                        if !Task.isCancelled {
-                                                            copiedClaudeCommand = false
+                                        if item.source == .claudeCode && isManualClaudeCode {
+                                            if isConfirmedNativeClaudeCode {
+                                                HStack(spacing: 6) {
+                                                    Text("Orbit cannot update this install automatically. Run \"claude update\" in Terminal.")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                    Button(copiedClaudeCommand ? "Copied!" : "Copy") {
+                                                        NSPasteboard.general.clearContents()
+                                                        NSPasteboard.general.setString("claude update", forType: .string)
+                                                        copiedClaudeCommand = true
+                                                        AccessibilityNotification.Announcement("Copied claude update command").post()
+                                                        claudeCopyResetTask?.cancel()
+                                                        claudeCopyResetTask = Task { @MainActor in
+                                                            try? await Task.sleep(for: .seconds(2))
+                                                            if !Task.isCancelled {
+                                                                copiedClaudeCommand = false
+                                                            }
                                                         }
                                                     }
+                                                    .buttonStyle(.link)
+                                                    .font(.caption2)
+                                                    .fixedSize()
+                                                    .accessibilityLabel(copiedClaudeCommand ? "Copied claude update command" : "Copy claude update command")
                                                 }
-                                                .buttonStyle(.link)
-                                                .font(.caption2)
-                                                .accessibilityLabel(copiedClaudeCommand ? "Copied claude update command" : "Copy claude update command")
+                                            } else {
+                                                Text("Orbit cannot update this install automatically. Update using the installer or package manager you originally used.")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
                                             }
                                         }
                                     }
@@ -332,8 +343,10 @@ struct UpgradeView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(source.label)
                                     .font(.subheadline.weight(.medium))
-                                Text(source == .claudeCode && isNativeClaudeCode
-                                     ? "Checks version updates read-only (update with claude update)"
+                                Text(source == .claudeCode && isManualClaudeCode
+                                     ? (isConfirmedNativeClaudeCode
+                                         ? "Checks version updates read-only (update with claude update)"
+                                         : "Checks version updates read-only (update manually)")
                                      : source.description)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)

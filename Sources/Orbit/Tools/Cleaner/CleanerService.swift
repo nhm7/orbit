@@ -401,6 +401,7 @@ final class CleanerService: ObservableObject {
             if rootFD < 0 {
                 let err = errno
                 if err == ELOOP {
+                    errorCount += 1
                     OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped \(rawRoot.path) because it is a symbolic link")
                 } else if err != ENOENT && err != ENOTDIR {
                     errorCount += 1
@@ -594,6 +595,7 @@ final class CleanerService: ObservableObject {
                 } else {
                     let err = errno
                     if err == ELOOP {
+                        errorCount += 1
                         OrbitLogger.shared.log(.warning, category: "Cleaner", "Skipped symbolic link folder \(name) in \(target.title)")
                     } else if err != ENOENT && err != ENOTDIR {
                         errorCount += 1
@@ -610,7 +612,7 @@ final class CleanerService: ObservableObject {
             guard CleanerPolicy.isEligibleForCleanup(lastUsed: modified, minUnusedDays: minUnusedDays, now: now) else {
                 continue
             }
-            let size: Int64 = st.st_blocks > 0 ? Int64(st.st_blocks) * 512 : max(0, Int64(st.st_size))
+            let size: Int64 = st.st_nlink > 1 ? 0 : (st.st_blocks > 0 ? Int64(st.st_blocks) * 512 : max(0, Int64(st.st_size)))
             guard !dryRun else {
                 eligibleBytes += size
                 eligibleFiles += 1
@@ -640,8 +642,6 @@ final class CleanerService: ObservableObject {
                     }
                     continue
                 }
-                eligibleBytes += size
-                eligibleFiles += 1
                 guard (freshSt.st_mode & S_IFMT) == S_IFREG,
                       freshSt.st_dev == st.st_dev,
                       freshSt.st_ino == st.st_ino,
@@ -654,9 +654,13 @@ final class CleanerService: ObservableObject {
                 }
                 do {
                     try fm.trashItem(at: fileURL, resultingItemURL: nil)
+                    eligibleBytes += size
+                    eligibleFiles += 1
                     cleanedBytes += size
                 } catch {
                     if !DriveHelpers.isNotFoundError(error) {
+                        eligibleBytes += size
+                        eligibleFiles += 1
                         errorCount += 1
                         OrbitLogger.shared.log(.warning, category: "Cleaner", "Could not remove \(name): \(error.localizedDescription)")
                     }

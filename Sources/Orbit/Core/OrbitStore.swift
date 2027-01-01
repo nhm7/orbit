@@ -74,15 +74,21 @@ final class OrbitStore: ObservableObject {
         power.onConfigPersist = { [weak self] updated in
             guard let self else { return false }
             if self.config.power == updated { return true }
-            self.config.power = updated
-            return ConfigStore.save(self.config)
+            var candidate = self.config
+            candidate.power = updated
+            guard ConfigStore.save(candidate) else { return false }
+            self.config = candidate
+            return true
         }
 
         upgrade.onConfigPersist = { [weak self] updated in
             guard let self else { return false }
             if self.config.upgrade == updated { return true }
-            self.config.upgrade = updated
-            return ConfigStore.save(self.config)
+            var candidate = self.config
+            candidate.upgrade = updated
+            guard ConfigStore.save(candidate) else { return false }
+            self.config = candidate
+            return true
         }
 
         upgrade.onItemsUpdated = { [weak self] _, succeededSources in
@@ -148,6 +154,22 @@ final class OrbitStore: ObservableObject {
             onOpenMainWindow()
         } else {
             pendingOpenMainWindow = true
+        }
+    }
+
+    var canRefreshActiveTool: Bool {
+        switch selectedSidebarItem {
+        case .tool(.cloudSync):
+            return !isBusy(for: .cloudSync) && cloudSync.auth.isSignedIn && cloudSync.iCloudFolderValid
+        case .tool(.power):
+            return true
+        case .tool(.upgrade):
+            let enabled = config.upgrade.enabledSourceIDs
+            return !isBusy(for: .upgrade) && upgrade.installedSources.contains(where: { enabled.contains($0.rawValue) })
+        case .tool(.cleaner):
+            return !isBusy(for: .cleaner) && cleaner.availableTargets.contains(where: { config.cleaner.isTargetEnabled($0) })
+        case .overview, .activity, .settings:
+            return true
         }
     }
 

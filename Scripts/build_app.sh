@@ -35,7 +35,7 @@ fi
 
 echo "Building ${APP_NAME} v${VERSION} (arm64, macOS 26+)..."
 swift build -c release --arch arm64
-BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path 2>/dev/null | tail -n 1)"
+BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path | tail -n 1 || true)"
 BINARY_PATH="${BIN_DIR}/${APP_NAME}"
 if [[ ! -f "${BINARY_PATH}" ]]; then
   BINARY_PATH=".build/arm64-apple-macosx/release/${APP_NAME}"

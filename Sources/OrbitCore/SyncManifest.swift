@@ -177,8 +177,16 @@ public struct SyncManifest: Codable, Equatable, Sendable {
         guard fm.fileExists(atPath: url.path) else {
             return .missing
         }
+        let data: Data
         do {
-            let data = try Data(contentsOf: url)
+            data = try Data(contentsOf: url)
+        } catch {
+            if DriveHelpers.isNotFoundError(error) {
+                return .missing
+            }
+            return .corrupt(error, backupURL: nil)
+        }
+        do {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .custom { dec in
                 let container = try dec.singleValueContainer()
@@ -227,8 +235,10 @@ public struct SyncManifest: Codable, Equatable, Sendable {
             }
             return .loaded(manifest)
         } catch {
-            if DriveHelpers.isNotFoundError(error) {
-                return .missing
+            struct VersionHeader: Decodable { let version: Int }
+            if let header = try? JSONDecoder().decode(VersionHeader.self, from: data),
+               header.version > currentVersion {
+                return .unsupportedVersion(header.version)
             }
             let backup = backupCorruptFile(at: url)
             return .corrupt(error, backupURL: backup)

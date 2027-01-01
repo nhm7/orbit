@@ -301,7 +301,7 @@ struct CloudSyncView: View {
                         }
                         .controlSize(.small)
                         .disabled(isBusy)
-                        .accessibilityLabel("Choose iCloud Drive folder…")
+                        .accessibilityLabel("Choose iCloud Drive folder")
                     }
 
                     if isAllICloud {

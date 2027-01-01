@@ -124,5 +124,7 @@ final class SyncRulesTests: XCTestCase {
 
         XCTAssertFalse(SyncRules.shouldExclude(name: "notes.md", patterns: ["", "   ", "\t"]))
         XCTAssertFalse(SyncRules.shouldExclude(name: "", patterns: ["", "   "]))
+        XCTAssertFalse(SyncRules.isConflictCopy(name: "Report (conflict ٢٠٢٣-١١-١٤ ٢٢.١٣.٢٠).pdf"))
+        XCTAssertFalse(SyncRules.isConflictCopy(name: "Report (conflict 2023-11-14 22.13.20-٢).pdf"))
     }
 }

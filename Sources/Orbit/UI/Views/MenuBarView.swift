@@ -228,7 +228,8 @@ private struct MenuBarToolRow: View {
                 return msg
             }
             if let summary = store.cloudSync.lastSummary,
-               summary.abortedMessage != nil || summary.errors > 0 {
+               !summary.wasCancelled,
+               (summary.abortedMessage != nil || summary.errors > 0) {
                 return summary.compactDescription
             }
             let currentDryRun = store.config.cloudSync.dryRun
@@ -238,7 +239,7 @@ private struct MenuBarToolRow: View {
                 case .warning(let msg), .error(let msg): return msg
                 default:
                     if let summary = store.cloudSync.lastSummary {
-                        return formattedCloudSyncSummary(summary, currentDryRun: currentDryRun, prefixWhenOff: true)
+                        return ToolSummaryFormatter.cloudSyncSummary(summary, currentDryRun: currentDryRun, prefixWhenOff: true)
                     }
                     return "Off · \(mode)"
                 }
@@ -246,9 +247,9 @@ private struct MenuBarToolRow: View {
             if case .warning(let msg) = rawHealth { return msg }
             if case .error(let msg) = rawHealth { return msg }
             if let summary = store.cloudSync.lastSummary {
-                return formattedCloudSyncSummary(summary, currentDryRun: currentDryRun, prefixWhenOff: false)
+                return ToolSummaryFormatter.cloudSyncSummary(summary, currentDryRun: currentDryRun, prefixWhenOff: false)
             }
-            return currentDryRun ? rawHealth.label : "Live · \(rawHealth.label)"
+            return currentDryRun ? (rawHealth == .idle ? "Test mode" : rawHealth.label) : "Live · \(rawHealth.label)"
         case .power:
             guard store.isEnabled(tool) else {
                 switch rawHealth {
@@ -269,22 +270,6 @@ private struct MenuBarToolRow: View {
             }
             return base
         }
-    }
-
-    private func formattedCloudSyncSummary(_ summary: SyncSummary, currentDryRun: Bool, prefixWhenOff: Bool) -> String {
-        let modePrefix = prefixWhenOff ? "Off · " : ""
-        if summary.wasDryRun == currentDryRun {
-            if summary.wasDryRun {
-                return "\(modePrefix)\(summary.compactDescription)"
-            }
-            return "\(modePrefix)Live · \(summary.compactDescription)"
-        }
-        // User switched Test/Live mode after the last run; clarify which mode produced the summary.
-        let body = summary.wasDryRun
-            ? summary.compactDescription
-            : "Last live sync: \(summary.compactDescription)"
-        let currentMode = currentDryRun ? "Test mode" : "Live"
-        return "\(modePrefix)\(currentMode) · \(body)"
     }
 
     private var hasEnabledUpgradeSource: Bool {
@@ -325,21 +310,27 @@ private struct MenuBarToolRow: View {
                     ? "Sign in to Google Drive first"
                     : (!store.cloudSync.iCloudFolderValid ? "Choose an iCloud Drive folder first" : nil))
             Button {
-                store.applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
-                Task { await store.cloudSync.syncNow(overrideConfig: store.config.cloudSync) }
+                if !store.config.cloudSync.dryRun {
+                    dismiss()
+                    store.requestOpenMainWindow(tab: .tool(.cloudSync))
+                } else {
+                    store.applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
+                    Task { await store.cloudSync.syncNow(overrideConfig: store.config.cloudSync) }
+                }
             } label: {
                 if busy {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Text(store.config.cloudSync.dryRun ? "Test" : "Sync")
+                    Text(store.config.cloudSync.dryRun ? "Test" : "Open…")
                         .font(.caption2.weight(.medium))
                 }
             }
             .controlSize(.small)
+            .fixedSize()
             .disabled(disabledReason != nil)
-            .help(disabledReason ?? (store.config.cloudSync.dryRun ? "Test Sync Now" : "Sync Now"))
-            .accessibilityLabel(busy ? "Syncing cloud folders" : (store.config.cloudSync.dryRun ? "Test cloud sync now" : "Sync cloud folders now"))
-            .accessibilityHint(disabledReason ?? "")
+            .help(disabledReason ?? (store.config.cloudSync.dryRun ? "Test Sync Now" : "Open Cloud Sync to confirm and start a live sync"))
+            .accessibilityLabel(busy ? "Syncing cloud folders" : (store.config.cloudSync.dryRun ? "Test cloud sync now" : "Open Cloud Sync"))
+            .accessibilityHint(disabledReason ?? (store.config.cloudSync.dryRun ? "" : "Opens Cloud Sync to review folders before syncing live"))
         case .upgrade:
             let disabledReason: String? = busy
                 ? "Update check is already running"

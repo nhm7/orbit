@@ -53,7 +53,7 @@ private struct OverviewToolCard: View {
         switch tool {
         case .cloudSync:
             if let summary = store.cloudSync.lastSummary {
-                return summary.compactDescription
+                return ToolSummaryFormatter.cloudSyncSummary(summary, currentDryRun: store.config.cloudSync.dryRun, prefixWhenOff: false)
             }
             return tool.subtitle
         case .power:
@@ -64,7 +64,11 @@ private struct OverviewToolCard: View {
         case .upgrade:
             return ToolSummaryFormatter.upgradeSummary(store: store, compact: false, fallback: tool.subtitle)
         case .cleaner:
-            return ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: tool.subtitle, fallbackWhenEmpty: "No old files found.")
+            let base = ToolSummaryFormatter.cleanerSummary(store: store, fallbackWhenOff: tool.subtitle, fallbackWhenEmpty: "No old files found.")
+            if !store.config.cleaner.moveToTrash && !store.isBusy(for: .cleaner) {
+                return "\(base) · Deletes permanently"
+            }
+            return base
         }
     }
 

@@ -304,12 +304,15 @@ final class CloudSyncService: ObservableObject {
                 if becameValid && targetPath == self.activeConfig.iCloudDrivePath && self.isEnabled && self.auth.isSignedIn && !self.isWatching {
                     self.startWatching(path: targetPath, excludes: self.activeConfig.excludePatterns)
                     if self.isWatching {
+                        let safeMinutes = min(max(5, self.activeConfig.sweepIntervalMinutes), 10_080)
+                        self.schedulePollTimerIfNeeded(interval: TimeInterval(safeMinutes) * 60.0)
                         self.retryPending = true
                         if !self.isSyncing {
                             self.health = .active(self.activeConfig.dryRun ? "Test mode" : "Watching")
                         }
                         self.scheduleDebouncedSync(bypassSuppression: true)
                     } else {
+                        self.cancelPollTimer()
                         self.health = .warning("Watch failed")
                     }
                 }
@@ -317,7 +320,25 @@ final class CloudSyncService: ObservableObject {
         }
     }
 
+    private func schedulePollTimerIfNeeded(interval: TimeInterval) {
+        guard scheduledIntervalSeconds != interval else { return }
+        scheduler.schedule(identifier: "cloudsync.poll", interval: interval, toleranceRatio: 0.25, qos: .background) { [weak self] in
+            await self?.pollRemoteChangesAndSync()
+        }
+        scheduledIntervalSeconds = interval
+    }
+
+    private func cancelPollTimer() {
+        scheduler.cancel(identifier: "cloudsync.poll")
+        scheduledIntervalSeconds = nil
+    }
+
     func handleSystemWake() {
+        auth.reloadFromKeychainIfNeeded()
+        if !isWatching && isEnabled && auth.isSignedIn {
+            refreshICloudFolderValidity()
+            return
+        }
         guard isEnabled, auth.isSignedIn, iCloudFolderValid, !isSyncing else { return }
         Task { [weak self] in
             await self?.pollRemoteChangesAndSync()
@@ -325,6 +346,7 @@ final class CloudSyncService: ObservableObject {
     }
 
     func apply(enabled: Bool, config: CloudSyncConfig, skipInitialSync: Bool = false) {
+        auth.reloadFromKeychainIfNeeded()
         var nextConfig = config
         let authSessionChanged: Bool
         if let previousLogin = lastKnownLoginGeneration {
@@ -422,15 +444,13 @@ final class CloudSyncService: ObservableObject {
             stopEventStreamOnly()
             startWatching(path: config.iCloudDrivePath, excludes: config.excludePatterns)
         }
-        if needSchedulerRestart {
-            scheduler.schedule(identifier: "cloudsync.poll", interval: interval, toleranceRatio: 0.25, qos: .background) { [weak self] in
-                await self?.pollRemoteChangesAndSync()
-            }
-            scheduledIntervalSeconds = interval
-        }
         if !isWatching {
+            cancelPollTimer()
             health = .warning("Watch failed")
             return
+        }
+        if needSchedulerRestart {
+            schedulePollTimerIfNeeded(interval: interval)
         }
         if !isSyncing {
             if case .warning("Sync errors") = health, !configurationChanged, !starting {
@@ -593,6 +613,7 @@ final class CloudSyncService: ObservableObject {
             return
         }
 
+        auth.reloadFromKeychainIfNeeded()
         guard auth.isSignedIn else {
             lastSummary = SyncSummary(wasDryRun: cfg.dryRun, abortedMessage: "Sign in to Google Drive first.")
             health = .warning("Sign in needed")
@@ -782,6 +803,7 @@ final class CloudSyncService: ObservableObject {
             && activeConfig.moveConflictsAside == cfg.moveConflictsAside
 
         // Persist baseline manifest after any non-dry-run sync matching current config (including completed entries before cancel).
+        var manifestSaved = true
         if !cfg.dryRun,
            (summary.abortedMessage == nil || wasCancelled),
            auth.isSignedIn,
@@ -800,12 +822,17 @@ final class CloudSyncService: ObservableObject {
                     try? FileManager.default.removeItem(at: legacyURL)
                 }
             } catch {
+                manifestSaved = false
+                if !wasCancelled {
+                    summary.errors += 1
+                }
                 OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not save sync baseline manifest: \(error.localizedDescription)")
             }
         }
         // Cache watched Drive folder and tracked file IDs so Changes API polling skips unrelated Drive edits.
         if !cfg.dryRun,
            summary.abortedMessage == nil,
+           manifestSaved,
            auth.isSignedIn,
            configMatches,
            let discoveredFolderIDs {
@@ -813,10 +840,11 @@ final class CloudSyncService: ObservableObject {
             lastKnownFolderIDs = discoveredFolderIDs
             lastKnownFileIDs = Set(updatedManifest?.entries.values.map(\.remoteID) ?? [])
         }
-        // Only persist the pre-sync token when a real (non-dry-run) sync completed cleanly for the exact same config/rules.
+        // Only persist the pre-sync token when a real (non-dry-run) sync completed cleanly (including manifest save) for the exact same config/rules.
         if !cfg.dryRun,
            summary.abortedMessage == nil,
            summary.errors == 0,
+           manifestSaved,
            auth.isSignedIn,
            rulesMatch,
            let preSyncToken {
@@ -870,15 +898,24 @@ final class CloudSyncService: ObservableObject {
             let paths = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue() as? [String] ?? []
             var shouldSync = false
             var rootChanged = false
+            let rescanFlags = FSEventStreamEventFlags(
+                kFSEventStreamEventFlagMustScanSubDirs
+                    | kFSEventStreamEventFlagUserDropped
+                    | kFSEventStreamEventFlagKernelDropped
+                    | kFSEventStreamEventFlagEventIdsWrapped
+            )
+            let rootFlags = FSEventStreamEventFlags(
+                kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagUnmount
+            )
             let count = min(numEvents, paths.count)
             for i in 0..<count {
                 let flag = eventFlags[i]
-                if (flag & FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged)) != 0 {
+                if (flag & rootFlags) != 0 {
                     rootChanged = true
                     shouldSync = true
                     break
                 }
-                if (flag & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs)) != 0 {
+                if (flag & rescanFlags) != 0 {
                     shouldSync = true
                     break
                 }
@@ -897,10 +934,15 @@ final class CloudSyncService: ObservableObject {
                     if service.isEnabled && service.auth.isSignedIn && CloudSyncService.isValidDirectory(atPath: service.activeConfig.iCloudDrivePath) {
                         service.startWatching(path: service.activeConfig.iCloudDrivePath, excludes: service.activeConfig.excludePatterns)
                         if !service.isWatching {
+                            service.cancelPollTimer()
                             service.health = .warning("Watch failed")
                             return
                         }
                     } else {
+                        let invalidPath = service.activeConfig.iCloudDrivePath
+                        let displayName = invalidPath.isEmpty ? "" : DriveHelpers.friendlyICloudDisplayName(for: invalidPath)
+                        service.applyICloudMetadata(path: invalidPath, valid: false, isAll: false, displayName: displayName)
+                        service.cancelPollTimer()
                         service.health = service.auth.isSignedIn ? .warning("Choose iCloud folder") : .warning("Sign in needed")
                         return
                     }

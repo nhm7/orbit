@@ -9,6 +9,10 @@ for script in Scripts/*.sh; do
   bash -n "${script}"
   echo "    OK: ${script}"
 done
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck Scripts/*.sh
+  echo "    OK: shellcheck passed"
+fi
 
 echo "==> 2. Validating Info.plist & platform constraints"
 python3 - <<'EOF'
@@ -36,6 +40,8 @@ if not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", str(data["CFBundleIden
     raise SystemExit(f"Info.plist CFBundleIdentifier must be reverse-DNS, got {data['CFBundleIdentifier']}")
 if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", str(data["CFBundleShortVersionString"])):
     raise SystemExit(f"Info.plist CFBundleShortVersionString must be semver, got {data['CFBundleShortVersionString']}")
+if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", str(data["CFBundleVersion"])):
+    raise SystemExit(f"Info.plist CFBundleVersion must match build_app.sh numeric format, got {data['CFBundleVersion']}")
 
 pkg_lines = [line.split("//", 1)[0] for line in pathlib.Path("Package.swift").read_text(encoding="utf-8").splitlines()]
 pkg_code = "\n".join(pkg_lines)
@@ -60,9 +66,12 @@ EOF
 
 echo "==> 3. Validating Asset Catalog JSON manifests"
 python3 - <<'EOF'
-import json, pathlib
+import json, pathlib, struct
+appicon_manifest = pathlib.Path("Sources/Orbit/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json")
+if not appicon_manifest.is_file():
+    raise SystemExit(f"Missing AppIcon manifest: {appicon_manifest}")
 for manifest in sorted(pathlib.Path("Sources/Orbit/Resources/Assets.xcassets").rglob("Contents.json")):
-    obj = json.loads(manifest.read_text())
+    obj = json.loads(manifest.read_text(encoding="utf-8"))
     if "info" not in obj:
         raise SystemExit(f"Invalid asset manifest (missing 'info'): {manifest}")
     print(f"    OK: {manifest}")
@@ -72,13 +81,27 @@ for manifest in sorted(pathlib.Path("Sources/Orbit/Resources/Assets.xcassets").r
             filename = img.get("filename")
             if not filename:
                 continue
+            rel = pathlib.PurePosixPath(filename)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise SystemExit(f"Unsafe asset filename '{filename}' in {manifest}")
             path = manifest.parent / filename
             if not path.is_file():
                 raise SystemExit(f"Missing referenced icon file: {path}")
+            raw = path.read_bytes()
+            if raw[:8] != b"\x89PNG\r\n\x1a\n" or len(raw) < 24 or raw[12:16] != b"IHDR":
+                raise SystemExit(f"Invalid PNG header in icon file: {path}")
+            w, h = struct.unpack(">II", raw[16:24])
+            size_str = img.get("size", "")
+            scale_str = img.get("scale", "1x")
+            if "x" in size_str and scale_str.endswith("x"):
+                bw, bh = (int(float(v)) for v in size_str.split("x", 1))
+                scale = int(scale_str[:-1])
+                if (w, h) != (bw * scale, bh * scale):
+                    raise SystemExit(f"Icon dimension mismatch for {path}: expected {bw * scale}x{bh * scale}, got {w}x{h}")
             checked += 1
         if manifest.parent.name == "AppIcon.appiconset" and checked == 0:
             raise SystemExit(f"AppIcon.appiconset must reference at least one PNG file: {manifest}")
-        print(f"    OK: all {checked} referenced icon files present")
+        print(f"    OK: all {checked} referenced icon files present and valid")
 EOF
 
 echo "==> 4. Validating Homebrew Cask syntax"
@@ -91,14 +114,17 @@ fi
 
 echo "==> 5. Checking GitHub Actions workflow YAML"
 if command -v ruby >/dev/null 2>&1; then
-  ruby -ryaml -e 'files = Dir[".github/workflows/*.{yml,yaml}"].sort; raise "No workflows found" if files.empty?; files.each { |f| d = YAML.safe_load_file(f); raise "Invalid #{f}" unless d.is_a?(Hash) && d["jobs"].is_a?(Hash) && !d["jobs"].empty?; puts "    OK: #{f}" }'
+  ruby -ryaml -e 'files = Dir[".github/workflows/*.{yml,yaml}"].sort; raise "No workflows found" if files.empty?; files.each { |f| d = YAML.safe_load(File.read(f)); has_on = d.is_a?(Hash) && (d.key?("on") || d.key?(true)); raise "Invalid #{f}" unless has_on && d["jobs"].is_a?(Hash) && !d["jobs"].empty?; puts "    OK: #{f}" }'
 elif python3 -c "import yaml" >/dev/null 2>&1; then
   python3 - <<'EOF'
 import pathlib, yaml
 files = sorted(list(pathlib.Path(".github/workflows").glob("*.yml")) + list(pathlib.Path(".github/workflows").glob("*.yaml")))
+if not files:
+    raise SystemExit("No workflows found")
 for wf in files:
-    data = yaml.safe_load(wf.read_text())
-    assert isinstance(data, dict) and isinstance(data.get("jobs"), dict) and len(data["jobs"]) > 0, f"Invalid workflow: {wf}"
+    data = yaml.safe_load(wf.read_text(encoding="utf-8"))
+    has_on = isinstance(data, dict) and ("on" in data or True in data)
+    assert has_on and isinstance(data.get("jobs"), dict) and len(data["jobs"]) > 0, f"Invalid workflow: {wf}"
     print(f"    OK: {wf}")
 EOF
 else
@@ -248,6 +274,10 @@ def scan_swift(src: str, path: pathlib.Path) -> int:
         stripped = raw_line.strip()
         if re.match(r'^#if\b', stripped):
             if_depth += 1
+        elif re.match(r'^#(?:else|elseif)\b', stripped):
+            if if_depth == 0:
+                print(f"    ERROR: Unmatched directive '{stripped.split()[0]}' at line {lineno} in {path}")
+                errors += 1
         elif re.match(r'^#endif\b', stripped):
             if_depth -= 1
             if if_depth < 0:

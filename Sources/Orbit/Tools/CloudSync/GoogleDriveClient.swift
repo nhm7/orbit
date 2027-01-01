@@ -69,7 +69,7 @@ struct DriveUploadError: LocalizedError, Sendable {
 enum GoogleDriveClient {
     static let folderMimeType = "application/vnd.google-apps.folder"
     typealias TokenProvider = @Sendable () -> String
-    typealias TokenRefresher = @Sendable () async throws -> String
+    typealias TokenRefresher = @Sendable (_ failedToken: String?) async throws -> String
 
     private static let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -723,36 +723,54 @@ enum GoogleDriveClient {
         return sessionURL
     }
 
-    private static func queryUploadProgress(sessionURL: URL, totalSize: Int64, attempt: Int) async throws -> UploadProgressResult {
+    private static func queryUploadProgress(
+        sessionURL: URL,
+        totalSize: Int64,
+        attempt: Int,
+        accessToken: String? = nil,
+        tokenRefresher: TokenRefresher? = nil
+    ) async throws -> UploadProgressResult {
         var statusRequest = URLRequest(url: sessionURL)
         statusRequest.httpMethod = "PUT"
         statusRequest.setValue("0", forHTTPHeaderField: "Content-Length")
         statusRequest.setValue("bytes */\(totalSize)", forHTTPHeaderField: "Content-Range")
-        let (data, response) = try await transferSession.upload(for: statusRequest, from: Data())
-        guard let http = response as? HTTPURLResponse else {
-            throw GoogleDriveAPIError.invalidResponse
+        if let accessToken, !accessToken.isEmpty {
+            statusRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         }
-        if (200...299).contains(http.statusCode) {
-            return .completed(try requireUploadedFileResponse(data))
-        }
-        if http.statusCode == 308 {
-            guard let rangeHeader = http.value(forHTTPHeaderField: "Range") else {
-                return .resumeAt(0)
-            }
-            guard let endByte = DriveHelpers.parseUploadedRangeEnd(rangeHeader),
-                  endByte < totalSize else {
+        var refreshedToken = false
+        while true {
+            let (data, response) = try await transferSession.upload(for: statusRequest, from: Data())
+            guard let http = response as? HTTPURLResponse else {
                 throw GoogleDriveAPIError.invalidResponse
             }
-            return .resumeAt(endByte + 1)
+            if http.statusCode == 401, !refreshedToken, let tokenRefresher {
+                refreshedToken = true
+                let fresh = try await tokenRefresher(bearerToken(from: statusRequest))
+                statusRequest.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
+                continue
+            }
+            if (200...299).contains(http.statusCode) {
+                return .completed(try requireUploadedFileResponse(data))
+            }
+            if http.statusCode == 308 {
+                guard let rangeHeader = http.value(forHTTPHeaderField: "Range") else {
+                    return .resumeAt(0)
+                }
+                guard let endByte = DriveHelpers.parseUploadedRangeEnd(rangeHeader),
+                      endByte < totalSize else {
+                    throw GoogleDriveAPIError.invalidResponse
+                }
+                return .resumeAt(endByte + 1)
+            }
+            if http.statusCode == 404 || http.statusCode == 410 {
+                return .expired
+            }
+            if isRetryable(statusCode: http.statusCode, data: data) {
+                return .retry(retryDelaySeconds(attempt: attempt, response: http))
+            }
+            let msg = parseErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw GoogleDriveAPIError.httpError(http.statusCode, msg)
         }
-        if http.statusCode == 404 || http.statusCode == 410 {
-            return .expired
-        }
-        if isRetryable(statusCode: http.statusCode, data: data) {
-            return .retry(retryDelaySeconds(attempt: attempt, response: http))
-        }
-        let msg = parseErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
-        throw GoogleDriveAPIError.httpError(http.statusCode, msg)
     }
 
     /// Uses Google Drive's resumable upload protocol with bounded 16 MiB chunks for large files,
@@ -843,6 +861,8 @@ enum GoogleDriveClient {
         var consecutiveFailures = 0
         var probeOnly = false
         var uploadBodyAttempted = false
+        var putAccessToken: String?
+        var refreshedPUTToken = false
         var chunkHandle: FileHandle?
         defer { try? chunkHandle?.close() }
 
@@ -901,7 +921,13 @@ enum GoogleDriveClient {
             if probeOnly && totalSize > 0 {
                 probeOnly = false
                 do {
-                    switch try await queryUploadProgress(sessionURL: sessionURL, totalSize: totalSize, attempt: max(1, consecutiveFailures + 1)) {
+                    switch try await queryUploadProgress(
+                        sessionURL: sessionURL,
+                        totalSize: totalSize,
+                        attempt: max(1, consecutiveFailures + 1),
+                        accessToken: putAccessToken,
+                        tokenRefresher: tokenRefresher
+                    ) {
                     case .completed(let parsed):
                         return parsed
                     case .resumeAt(let probed):
@@ -914,13 +940,17 @@ enum GoogleDriveClient {
                             try await Task.sleep(for: .seconds(delay))
                             probeOnly = true
                         } else {
-                            if probed > offset { consecutiveFailures = 0 }
+                            if probed > offset {
+                                consecutiveFailures = 0
+                                refreshedPUTToken = false
+                            }
                             offset = max(0, probed)
                         }
                     case .expired:
                         sessionURL = try await restartSessionAfterExpiry()
                         offset = 0
                         consecutiveFailures = 0
+                        refreshedPUTToken = false
                     case .retry(let delay):
                         consecutiveFailures += 1
                         guard consecutiveFailures < maxAttempts else {
@@ -950,6 +980,9 @@ enum GoogleDriveClient {
                     var uploadRequest = URLRequest(url: sessionURL)
                     uploadRequest.httpMethod = "PUT"
                     uploadRequest.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+                    if let token = putAccessToken, !token.isEmpty {
+                        uploadRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                    }
                     uploadBodyAttempted = true
                     let (data, response) = try await transferSession.upload(for: uploadRequest, fromFile: localURL)
                     guard let http = response as? HTTPURLResponse else {
@@ -988,6 +1021,9 @@ enum GoogleDriveClient {
                     chunkRequest.httpMethod = "PUT"
                     chunkRequest.setValue(mimeType, forHTTPHeaderField: "Content-Type")
                     chunkRequest.setValue("bytes \(offset)-\(end)/\(totalSize)", forHTTPHeaderField: "Content-Range")
+                    if let token = putAccessToken, !token.isEmpty {
+                        chunkRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                    }
                     uploadBodyAttempted = true
                     let (data, response) = try await transferSession.upload(for: chunkRequest, from: chunk)
                     guard let http = response as? HTTPURLResponse else {
@@ -1013,6 +1049,11 @@ enum GoogleDriveClient {
             if (200...299).contains(resultHTTP.statusCode) {
                 return try requireUploadedFileResponse(resultData)
             }
+            if resultHTTP.statusCode == 401, !refreshedPUTToken, let tokenRefresher {
+                refreshedPUTToken = true
+                putAccessToken = try await tokenRefresher(putAccessToken)
+                continue
+            }
             if resultHTTP.statusCode == 308 {
                 if totalSize > 0,
                    let endByte = DriveHelpers.parseUploadedRangeEnd(resultHTTP.value(forHTTPHeaderField: "Range")),
@@ -1031,6 +1072,7 @@ enum GoogleDriveClient {
                     if nextOffset > offset {
                         offset = nextOffset
                         consecutiveFailures = 0
+                        refreshedPUTToken = false
                     } else {
                         consecutiveFailures += 1
                         guard consecutiveFailures < maxAttempts else {
@@ -1061,6 +1103,7 @@ enum GoogleDriveClient {
                 sessionURL = try await restartSessionAfterExpiry()
                 offset = 0
                 consecutiveFailures = 0
+                refreshedPUTToken = false
                 continue
             }
             if isRetryable(statusCode: resultHTTP.statusCode, data: resultData) && consecutiveFailures + 1 < maxAttempts {
@@ -1114,6 +1157,12 @@ enum GoogleDriveClient {
         return try await performWithRetry(request, tokenRefresher: tokenRefresher)
     }
 
+    private static func bearerToken(from request: URLRequest) -> String? {
+        guard let value = request.value(forHTTPHeaderField: "Authorization"),
+              value.hasPrefix("Bearer ") else { return nil }
+        return String(value.dropFirst(7))
+    }
+
     private static func downloadWithRetry(
         _ initialRequest: URLRequest,
         maxAttempts: Int = 3,
@@ -1149,7 +1198,7 @@ enum GoogleDriveClient {
             try? FileManager.default.removeItem(at: tempURL)
             if http.statusCode == 401, !refreshedToken, let tokenRefresher {
                 refreshedToken = true
-                let fresh = try await tokenRefresher()
+                let fresh = try await tokenRefresher(bearerToken(from: request))
                 request.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
                 attempt -= 1
                 continue
@@ -1196,7 +1245,7 @@ enum GoogleDriveClient {
             }
             if http.statusCode == 401, !refreshedToken, let tokenRefresher {
                 refreshedToken = true
-                let fresh = try await tokenRefresher()
+                let fresh = try await tokenRefresher(bearerToken(from: request))
                 request.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
                 attempt -= 1
                 continue

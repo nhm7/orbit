@@ -191,6 +191,21 @@ extension ToolID {
 
 @MainActor
 enum ToolSummaryFormatter {
+    static func cloudSyncSummary(_ summary: SyncSummary, currentDryRun: Bool, prefixWhenOff: Bool) -> String {
+        let modePrefix = prefixWhenOff ? "Off · " : ""
+        if summary.wasDryRun == currentDryRun {
+            if summary.wasDryRun {
+                return "\(modePrefix)\(summary.compactDescription)"
+            }
+            return "\(modePrefix)Live · \(summary.compactDescription)"
+        }
+        let body = summary.wasDryRun
+            ? summary.compactDescription
+            : "Last live sync: \(summary.compactDescription)"
+        let currentMode = currentDryRun ? "Test mode" : "Live"
+        return "\(modePrefix)\(currentMode) · \(body)"
+    }
+
     static func upgradeSummary(store: OrbitStore, compact: Bool, fallback: String) -> String {
         let rawHealth = store.serviceHealth(for: .upgrade)
         if rawHealth.isBusy { return rawHealth.label }

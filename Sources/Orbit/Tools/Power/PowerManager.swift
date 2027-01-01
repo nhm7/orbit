@@ -469,14 +469,32 @@ final class PowerManager: ObservableObject {
                 restoringSnapshot = false
                 clearingCorruptSnapshot = true
                 let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
-                let liveSnapshot = current.succeeded ? PmsetACSnapshot.parseCustomOutput(current.stdout) : nil
+                guard current.succeeded, let liveSnapshot = PmsetACSnapshot.parseCustomOutput(current.stdout) else {
+                    let msg = "Couldn't read your current plugged-in power settings, so no changes were made."
+                    let detail = !current.succeeded
+                        ? (current.stderr.isEmpty ? "exit \(current.exitCode)" : current.stderr)
+                        : "missing or invalid AC Power section"
+                    systemProfileIsError = true
+                    systemProfileFeedback = msg
+                    OrbitLogger.shared.log(.warning, category: "Keep Awake", "\(msg) (\(detail))")
+                    return
+                }
                 argList = Self.scopedNormalArgs(for: liveSnapshot)
             }
         } else {
             restoringSnapshot = false
             clearingCorruptSnapshot = false
             let current = await ProcessRunner.run("/usr/bin/pmset", arguments: ["-g", "custom"], timeout: 10)
-            let liveSnapshot = current.succeeded ? PmsetACSnapshot.parseCustomOutput(current.stdout) : nil
+            guard current.succeeded, let liveSnapshot = PmsetACSnapshot.parseCustomOutput(current.stdout) else {
+                let msg = "Couldn't read your current plugged-in power settings, so no changes were made."
+                let detail = !current.succeeded
+                    ? (current.stderr.isEmpty ? "exit \(current.exitCode)" : current.stderr)
+                    : "missing or invalid AC Power section"
+                systemProfileIsError = true
+                systemProfileFeedback = msg
+                OrbitLogger.shared.log(.warning, category: "Keep Awake", "\(msg) (\(detail))")
+                return
+            }
             argList = Self.scopedNormalArgs(for: liveSnapshot)
         }
 

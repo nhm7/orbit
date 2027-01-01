@@ -75,6 +75,7 @@ final class GoogleDriveAuth: ObservableObject {
     private var activeTokenOwnerGeneration: UInt64 = 0
     private var cachedAccessToken: String?
     private var cachedExpiresEpoch: TimeInterval?
+    private var needsKeychainReload = false
 
     private static let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -84,8 +85,30 @@ final class GoogleDriveAuth: ObservableObject {
     }()
 
     init() {
-        accountEmail = KeychainStore.load(account: Keys.email)
-        accountID = KeychainStore.load(account: Keys.accountID)
+        loadFromKeychain()
+    }
+
+    func reloadFromKeychainIfNeeded() {
+        guard needsKeychainReload, !isSigningIn else { return }
+        let wasSignedIn = isSignedIn
+        loadFromKeychain()
+        if !wasSignedIn && isSignedIn {
+            loginGeneration &+= 1
+        }
+    }
+
+    private func loadFromKeychain() {
+        var sawFailure = false
+        switch KeychainStore.loadResult(account: Keys.email) {
+        case .found(let email): accountEmail = email
+        case .notFound: accountEmail = nil
+        case .failure: sawFailure = true
+        }
+        switch KeychainStore.loadResult(account: Keys.accountID) {
+        case .found(let id): accountID = id
+        case .notFound: accountID = nil
+        case .failure: sawFailure = true
+        }
         let hasRefresh: Bool
         switch KeychainStore.loadResult(account: Keys.refreshToken) {
         case .found(let token):
@@ -93,18 +116,24 @@ final class GoogleDriveAuth: ObservableObject {
         case .notFound:
             hasRefresh = false
         case .failure(let status):
-            OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not read refresh token from Keychain at launch (status \(status))")
+            sawFailure = true
+            OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not read refresh token from Keychain (status \(status))")
             hasRefresh = false
         }
         let hasUnexpiredAccess: Bool = {
-            guard case .found(let token) = KeychainStore.loadResult(account: Keys.accessToken),
+            let tokenResult = KeychainStore.loadResult(account: Keys.accessToken)
+            let expiresResult = KeychainStore.loadResult(account: Keys.expiresAt)
+            if case .failure = tokenResult { sawFailure = true }
+            if case .failure = expiresResult { sawFailure = true }
+            guard case .found(let token) = tokenResult,
                   !token.isEmpty,
-                  let expiresStr = KeychainStore.load(account: Keys.expiresAt),
+                  case .found(let expiresStr) = expiresResult,
                   let expiresEpoch = TimeInterval(expiresStr) else { return false }
             cachedAccessToken = token
             cachedExpiresEpoch = expiresEpoch
             return Date().timeIntervalSince1970 < expiresEpoch - 60
         }()
+        needsKeychainReload = sawFailure
         isSignedIn = hasRefresh || hasUnexpiredAccess
     }
 
@@ -146,9 +175,9 @@ final class GoogleDriveAuth: ObservableObject {
         let provider: GoogleDriveClient.TokenProvider = {
             tokenBox.withLock { $0 }
         }
-        let refresher: GoogleDriveClient.TokenRefresher = { [weak self] in
+        let refresher: GoogleDriveClient.TokenRefresher = { [weak self] failedToken in
             guard let self else { throw GoogleAuthError.cancelled }
-            let failed = tokenBox.withLock { $0 }
+            let failed = failedToken ?? tokenBox.withLock { $0 }
             let refreshed = try await self.validAccessToken(forceRefresh: true, failedToken: failed)
             tokenBox.withLock { $0 = refreshed }
             return refreshed
@@ -238,7 +267,7 @@ final class GoogleDriveAuth: ObservableObject {
         }(), generation: generation, clearOnInvalidGrant: false, clearRefreshIfOmitted: true)
 
         guard generation == sessionGeneration else {
-            if activeTokenOwnerGeneration == generation { clearTokensOnly() }
+            if activeTokenOwnerGeneration == generation { clearTokensOnly(bumpGeneration: false) }
             throw GoogleAuthError.cancelled
         }
 
@@ -266,7 +295,7 @@ final class GoogleDriveAuth: ObservableObject {
             }
         }
         guard generation == sessionGeneration else {
-            if activeTokenOwnerGeneration == generation { clearTokensOnly() }
+            if activeTokenOwnerGeneration == generation { clearTokensOnly(bumpGeneration: false) }
             throw GoogleAuthError.cancelled
         }
         loginGeneration &+= 1
@@ -354,7 +383,15 @@ final class GoogleDriveAuth: ObservableObject {
             case .failure(let status):
                 throw GoogleAuthError.keychainReadFailed(status)
             }
-            let clientSecret = savedClientSecret
+            let clientSecret: String
+            switch KeychainStore.loadResult(account: Keys.clientSecret) {
+            case .found(let value):
+                clientSecret = value
+            case .notFound:
+                clientSecret = ""
+            case .failure(let status):
+                throw GoogleAuthError.keychainReadFailed(status)
+            }
             let generation = sessionGeneration
             refreshGeneration &+= 1
             let capturedRefreshGen = refreshGeneration
@@ -408,12 +445,14 @@ final class GoogleDriveAuth: ObservableObject {
 
     // MARK: - Token Management
 
-    private func clearTokensOnly() {
+    private func clearTokensOnly(bumpGeneration: Bool = true) {
         let keys = [Keys.accessToken, Keys.refreshToken, Keys.expiresAt, Keys.email, Keys.accountID]
         for key in keys where !KeychainStore.delete(account: key) {
             OrbitLogger.shared.log(.warning, category: "Cloud Sync", "Could not delete Keychain item '\(key)' while clearing sign-in")
         }
-        sessionGeneration &+= 1
+        if bumpGeneration {
+            sessionGeneration &+= 1
+        }
         activeTokenOwnerGeneration = 0
         cachedAccessToken = nil
         cachedExpiresEpoch = nil
