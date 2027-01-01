@@ -27,16 +27,17 @@ public enum DriveHelpers {
                 let afterDot = raw[raw.index(after: dotIdx)...]
                 let digits = afterDot.prefix { $0.isASCII && $0.isNumber }
                 let tz = afterDot.dropFirst(digits.count)
-                if !digits.isEmpty && (tz == "Z" || tz == "z" || tz.hasPrefix("+") || tz.hasPrefix("-")) {
-                    let whole = String(raw[..<dotIdx]) + String(tz)
-                    lock.lock()
-                    let base = standard.date(from: whole)
-                    lock.unlock()
-                    if let base, let fraction = Double("0." + digits) {
-                        return base.addingTimeInterval(fraction)
-                    }
+                guard !digits.isEmpty && (tz == "Z" || tz == "z" || tz.hasPrefix("+") || tz.hasPrefix("-")) else {
                     return nil
                 }
+                let whole = String(raw[..<dotIdx]) + String(tz)
+                lock.lock()
+                let base = standard.date(from: whole)
+                lock.unlock()
+                if let base, let fraction = Double("0." + digits) {
+                    return base.addingTimeInterval(fraction)
+                }
+                return nil
             }
             lock.lock()
             defer { lock.unlock() }

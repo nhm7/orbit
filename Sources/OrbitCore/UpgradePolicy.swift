@@ -99,10 +99,15 @@ public enum UpgradePolicy {
         return .unknown
     }
 
+    private static let claudeVersionRegex = try! NSRegularExpression(pattern: #"\b[vV]?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\b"#)
+
     /// Extracts the semantic version string from `claude --version` output.
     public static func parseClaudeVersion(from output: String) -> String? {
-        let pattern = #"\b(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\b"#
-        guard let range = output.range(of: pattern, options: .regularExpression) else { return nil }
+        guard let match = claudeVersionRegex.firstMatch(in: output, range: NSRange(output.startIndex..., in: output)),
+              match.numberOfRanges >= 2,
+              let range = Range(match.range(at: 1), in: output) else {
+            return nil
+        }
         let version = String(output[range])
         return isSafeVersion(version) ? version : nil
     }
