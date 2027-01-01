@@ -56,12 +56,12 @@ public enum CleanerPolicy {
         }
         var start = untrimmed.startIndex
         var end = untrimmed.endIndex
-        while start < end && (untrimmed[start] == " " || untrimmed[start] == "\t") {
+        while start < end && untrimmed[start] == " " {
             start = untrimmed.index(after: start)
         }
         while end > start {
             let prev = untrimmed.index(before: end)
-            if untrimmed[prev] == " " || untrimmed[prev] == "\t" {
+            if untrimmed[prev] == " " {
                 end = prev
             } else {
                 break

@@ -109,8 +109,10 @@ final class CleanerPolicyTests: XCTestCase {
         XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/Library", fallback: fallback, homeDirectory: home), fallback)
         XCTAssertEqual(CleanerPolicy.validatedEnvDirectory(rawValue: "/etc/cargo", fallback: fallback, homeDirectory: home), fallback)
 
-        let custom = CleanerPolicy.validatedEnvDirectory(rawValue: " \t/Volumes/External/cargo\t ", fallback: fallback, homeDirectory: home)
+        let custom = CleanerPolicy.validatedEnvDirectory(rawValue: "  /Volumes/External/cargo  ", fallback: fallback, homeDirectory: home)
         XCTAssertEqual(custom.path, "/Volumes/External/cargo")
+        let tabbed = CleanerPolicy.validatedEnvDirectory(rawValue: "\t/Volumes/External/cargo\t", fallback: fallback, homeDirectory: home)
+        XCTAssertEqual(tabbed, fallback)
         let libSub = CleanerPolicy.validatedEnvDirectory(rawValue: "/Users/example/Library/Caches/cargo", fallback: fallback, homeDirectory: home)
         XCTAssertEqual(libSub.path, "/Users/example/Library/Caches/cargo")
         // Non-ASCII whitespace (NBSP) must not be trimmed away.
