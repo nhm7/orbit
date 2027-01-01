@@ -311,8 +311,7 @@ private struct MenuBarToolRow: View {
                     : (!store.cloudSync.iCloudFolderValid ? "Choose an iCloud Drive folder first" : nil))
             Button {
                 if !store.config.cloudSync.dryRun {
-                    dismiss()
-                    store.requestOpenMainWindow(tab: .tool(.cloudSync))
+                    onOpen()
                 } else {
                     store.applyCloudSyncExclusionsDraftIfDirty(skipInitialSync: true)
                     Task { await store.cloudSync.syncNow(overrideConfig: store.config.cloudSync) }
